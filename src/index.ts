@@ -17,7 +17,7 @@ import { saveImages } from './images.ts';
 import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
-import { memoryTools } from './tools.ts';
+import { botsTool, memoryTools, peerMemories } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
 import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS, type ReportOptions } from './agents.ts';
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
@@ -626,8 +626,9 @@ export default function optchat(pi: ExtensionAPI) {
   registerConnectedRenderer(pi);
   registerReportRenderer(pi);
   const memory = () => rpcWindow?.memory() ?? required().memory;
-  const [zoom, date] = memoryTools(memory, id => rpcWindow ? rpcWindow.transcript(id) : required().children.transcript(id));
-  pi.registerTool(zoom); pi.registerTool(date);
+  const peers = peerMemories(() => active?.name);
+  const [zoom, date] = memoryTools(memory, id => rpcWindow ? rpcWindow.transcript(id) : required().children.transcript(id), peers);
+  pi.registerTool(zoom); pi.registerTool(date); pi.registerTool({ ...botsTool(memory, peers), defaultActive: true });
   pi.registerTool({ ...searchTool(memory), defaultActive: false });
   // The tool and its prompt line change together, once per toggle, so the cached prefix is otherwise stable.
   const syncSearch = ({ memorySearch }: ProfileConfig) => {
