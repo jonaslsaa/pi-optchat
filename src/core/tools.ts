@@ -26,8 +26,9 @@ const zoomParameters = Type.Object({ id: Type.Union([Type.Integer({ minimum: 0 }
   offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })), bot: Type.Optional(Type.String({ minLength: 1 })) });
 const dateParameters = Type.Object({ id: Type.Integer({ minimum: 0 }), bot: Type.Optional(Type.String({ minLength: 1 })) });
 
-/** Other OptChat profiles' memories on this machine, openable read-only. A host without peers leaves them out. */
-export interface Peers { names(): string[]; open(name: string): Promise<Memory | undefined> }
+/** Other OptChat profiles' memories on this machine, openable read-only. A host without peers leaves them out. `note` appends one
+ * message to a peer's memory as a knowledge-base entry; a host that can't write leaves it out. */
+export interface Peers { names(): string[]; open(name: string): Promise<Memory | undefined>; note?(name: string, text: string): Promise<string> }
 
 /** A page of a run's transcript, saying where the next one starts. */
 export function runPage(text: string, offset = 0, limit = PAGE) {
@@ -79,6 +80,9 @@ export function memoryTools(memory: () => Memory, runs?: (id: string) => string 
         }
         return result(lines.join('\n') || 'No other OptChat profiles on this machine.');
       } }] : []),
+    ...(peers?.note ? [{ name: 'note', label: 'Note to a bot memory', description: 'Append one message to another OptChat profile\'s memory tree on this machine, as a knowledge-base entry (an imported-history note whose origin names this bot; its tree shows it as "[IMP <day>] note"). The bots tool lists the profiles. Writes are refused while that profile\'s own Pi is running, so aim at a dedicated knowledge-base profile (say "shared") that no bot owns.',
+      parameters: Type.Object({ bot: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1 }) }),
+      async execute(_id: string, args: { bot: string; text: string }) { return result(await peers.note!(args.bot, args.text)); } }] : []),
   ] as const;
 }
 
