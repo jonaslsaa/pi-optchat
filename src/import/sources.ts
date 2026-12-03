@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { record } from '../core/cache.ts';
 import { bytes, type Kind, type Origin } from '../core/memory.ts';
 import type { ImportedEntry } from '../core/import.ts';
-import { stripSkillBlocks } from '../skill-tokens.ts';
+import { parseSkillBlocks } from '../skill-tokens.ts';
 export type { ImportedEntry };
 
 /** The histories Pi's OptChat imports, as their entries' `origin.source`. */
@@ -100,8 +100,15 @@ function piUserText(v: Record<string, unknown>): string | undefined {
     return string(v.details.prompt)?.trim() || `/skill:${v.details.name} ${string(v.details.args) ?? ''}`.trimEnd();
   const m = v.type === 'message' ? v.message : undefined;
   if (!record(m)) return undefined;
-  // Pi expands `/skill:name args` into the skill's body followed by the args; OptChat may prepend multiple `<skill>` blocks.
-  if (piTyped(m)) return stripSkillBlocks(text(m.content));
+  // Pi expands `/skill:name args` into the skill's body followed by the args. Since OptChat sessions are skipped during
+  // discovery, a single leading `<skill>` block always preserves Pi's native `/skill:<name> <args>` interpretation.
+  if (piTyped(m)) {
+    const typed = text(m.content), skills = parseSkillBlocks(typed);
+    if (!skills) return typed;
+    const rest = skills.body.trim();
+    if (skills.names.length === 1) return `/skill:${skills.names[0]} ${rest}`.trimEnd();
+    return rest || skills.names.map(name => `/skill:${name}`).join(' ');
+  }
   // `!cmd` and `$code` the user ran: the command as typed, never its output. `!!` and `$$` kept them from the model, so they stay out.
   if (m.excludeFromContext === true) return undefined;
   if (m.role === 'bashExecution' && typeof m.command === 'string') return `!${m.command}`;

@@ -109,14 +109,3 @@ export function parseSkillBlocks(text: string): ParsedSkillBlocks | null {
   if (!names.length) return null;
   return { names, body: text.slice(at) };
 }
-
-/** Reconstructs what the user typed from a message with leading `<skill>` blocks (Pi's native single-leading or OptChat's multi/mid-message expansion). */
-export function stripSkillBlocks(typed: string): string {
-  const parsed = parseSkillBlocks(typed);
-  if (!parsed) return typed;
-  const inline = new Set(scanSkillTokens(parsed.body));
-  const missing = parsed.names.filter(name => !inline.has(name));
-  const rest = parsed.body.trim();
-  if (!missing.length) return rest;
-  return [...missing.map(name => `/skill:${name}`), rest].filter(Boolean).join(' ');
-}

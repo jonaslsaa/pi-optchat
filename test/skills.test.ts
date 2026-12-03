@@ -7,7 +7,6 @@ import { createAssistantMessageEventStream, type AssistantMessage } from '@earen
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type SlashCommandInfo } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { expandSkills, parseSkillBlocks, scanSkillTokens } from '../src/skills.ts';
-import { stripSkillBlocks } from '../src/skill-tokens.ts';
 import { Inbox } from '../src/inbox.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
 import { textContent } from '../src/transcript.ts';
@@ -182,21 +181,6 @@ test('Inbox.claimSkillBlocks claims both native single-leading and multi/mid-mes
     assert.equal(inbox.claimSkillBlocks(['review'], 'plain only'), undefined);
     assert.equal(inbox.claim('plain only'), plainOnly);
   } finally { removeDir(dir); }
-});
-
-test('stripSkillBlocks reconstructs native single-leading skills even when args contain prefix-similar or code-quoted tokens', () => {
-  assert.equal(
-    stripSkillBlocks('<skill name="review" location="/s/review/SKILL.md">\nBODY\n</skill>\n\ncompare this with /skill:reviewer'),
-    '/skill:review compare this with /skill:reviewer',
-  );
-  assert.equal(
-    stripSkillBlocks('<skill name="review" location="/s/review/SKILL.md">\nBODY\n</skill>\n\nexplain `/skill:review` in backticks'),
-    '/skill:review explain `/skill:review` in backticks',
-  );
-  assert.equal(
-    stripSkillBlocks('<skill name="review" location="/s/review/SKILL.md">\nBODY\n</skill>\n\nplease /skill:review this'),
-    'please /skill:review this',
-  );
 });
 
 test('real Pi session expands mid-message, multiple, and cited skills, keeps single leading unchanged, and claims inbox receipts', async () => {
