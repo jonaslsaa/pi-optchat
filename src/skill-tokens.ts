@@ -1,7 +1,10 @@
 /** Pi's skill name grammar (`validateName` in Pi's `core/skills.ts`): lowercase letters, digits and hyphens. */
 const SKILL_TOKEN = /(?<=^|\s)\/skill:([a-z0-9][a-z0-9-]*)(?![\w-])/g;
-/** Opening of a CommonMark fenced code block (3+ backticks or tildes, up to 3 leading spaces). */
-const FENCE_OPEN = / {0,3}(`{3,}|~{3,})([^\r\n]*)/y;
+/** Opening and closing of a CommonMark fenced code block (3+ backticks or tildes, up to 3 leading spaces). */
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+/** A blank line separating Markdown paragraphs (inline code spans cannot cross one). */
+const BLANK_LINE = /\r?\n[ \t]*\r?\n/;
 /** Leading `<cite>` / `<comment>` head produced by `optchat-app`: quoted `/skill:` tokens inside citations must not load skills. */
 const CITE_HEAD = /^(?:<cite(?: zoom="[\d+]+")?(?:\/>|>[\s\S]*?<\/cite>)(?:\r?\n<comment>[\s\S]*?<\/comment>)?(?:\r?\n)?)+/;
 /** One expanded `<skill>` block, matching Pi's `_expandSkillCommand` / `parseSkillBlock`. */
@@ -12,69 +15,45 @@ export interface ParsedSkillBlocks {
   body: string;
 }
 
-/** Ranges of fenced code blocks (CommonMark ``` / ~~~) and single-line inline backtick spans in `text`. */
+/** Ranges of fenced code blocks (CommonMark ``` / ~~~) and inline backtick spans (within a paragraph) in `text`. */
 function codeRanges(text: string): [number, number][] {
   const ranges: [number, number][] = [];
-  let i = 0;
-  while (i < text.length) {
-    if (i === 0 || text[i - 1] === '\n') {
-      FENCE_OPEN.lastIndex = i;
-      const open = FENCE_OPEN.exec(text);
+  const scanInline = (from: number, to: number) => {
+    if (from >= to) return;
+    const runs = [...text.slice(from, to).matchAll(/`+/g)];
+    for (let k = 0; k < runs.length; k++) {
+      const open = runs[k];
+      const close = runs.findIndex((run, m) => m > k && run[0].length === open[0].length);
+      if (close < 0) continue;
+      const openEnd = from + open.index + open[0].length;
+      const closeStart = from + runs[close].index;
+      if (BLANK_LINE.test(text.slice(openEnd, closeStart))) continue;
+      ranges.push([from + open.index, closeStart + runs[close][0].length]);
+      k = close;
+    }
+  };
+  let fence: { char: string; len: number; start: number } | undefined;
+  let prose = 0, at = 0;
+  for (const line of text.split('\n')) {
+    const end = at + line.length, bare = line.replace(/\r$/, '');
+    if (fence) {
+      const close = FENCE_CLOSE.exec(bare)?.[1];
+      if (close && close[0] === fence.char && close.length >= fence.len) {
+        ranges.push([fence.start, end]);
+        fence = undefined;
+        prose = end + 1;
+      }
+    } else {
+      const open = FENCE_OPEN.exec(bare);
       if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
-        const fenceChar = open[1][0], fenceLen = open[1].length;
-        const start = i;
-        const firstNl = text.indexOf('\n', FENCE_OPEN.lastIndex);
-        if (firstNl < 0) {
-          ranges.push([start, text.length]);
-          break;
-        }
-        let lineStart = firstNl + 1, closed = false;
-        while (lineStart < text.length) {
-          const nl = text.indexOf('\n', lineStart);
-          const lineEnd = nl < 0 ? text.length : nl;
-          const line = text.slice(lineStart, lineEnd).replace(/\r$/, '');
-          const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-          if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-            i = nl < 0 ? text.length : nl + 1;
-            ranges.push([start, i]);
-            closed = true;
-            break;
-          }
-          if (nl < 0) break;
-          lineStart = nl + 1;
-        }
-        if (!closed) {
-          ranges.push([start, text.length]);
-          break;
-        }
-        continue;
+        scanInline(prose, at);
+        fence = { char: open[1][0], len: open[1].length, start: at };
       }
     }
-    if (text[i] === '`') {
-      let end = i;
-      while (text[end] === '`') end++;
-      const len = end - i;
-      let j = end, found = false;
-      while (j < text.length && text[j] !== '\n' && text[j] !== '\r') {
-        if (text[j] === '`') {
-          let closeEnd = j;
-          while (text[closeEnd] === '`') closeEnd++;
-          if (closeEnd - j === len) {
-            ranges.push([i, closeEnd]);
-            i = closeEnd;
-            found = true;
-            break;
-          }
-          j = closeEnd;
-        } else {
-          j++;
-        }
-      }
-      if (!found) i = end;
-      continue;
-    }
-    i++;
+    at = end + 1;
   }
+  if (fence) ranges.push([fence.start, text.length]);
+  else scanInline(prose, text.length);
   return ranges;
 }
 

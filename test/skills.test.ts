@@ -65,6 +65,16 @@ test('scanSkillTokens finds unique skill tokens outside code spans and respects 
   assert.deepEqual(scanSkillTokens('```ts\nline 1\n/skill:unclosed\n/skill:still-in'), []);
   assert.deepEqual(scanSkillTokens('```/skill:inline-triple``` and /skill:after-triple'), ['after-triple']);
   assert.deepEqual(scanSkillTokens('``/skill:a ` /skill:b`` and /skill:c'), ['c']);
+  // Multiline inline backtick spans within a paragraph are skipped; blank lines interrupt them, and closing backtick on a new line (column 0 or indented) still closes.
+  assert.deepEqual(scanSkillTokens('see `example\n /skill:sol-loop end` and /skill:real'), ['real']);
+  assert.deepEqual(scanSkillTokens('see `foo\n /skill:sol-loop\n` and /skill:col0'), ['col0']);
+  assert.deepEqual(scanSkillTokens('see `foo\n` /skill:col0-short `bar`'), ['col0-short']);
+  assert.deepEqual(scanSkillTokens('see `foo\n/skill:inside\n ` and /skill:after'), ['after']);
+  assert.deepEqual(scanSkillTokens('see `foo\n/skill:inside\n\t` and /skill:after-tab'), ['after-tab']);
+  assert.deepEqual(scanSkillTokens('unclosed `start\n\nnext /skill:next-para` and /skill:more'), ['next-para', 'more']);
+  assert.deepEqual(scanSkillTokens('unclosed `start\n \nnext /skill:space-blank`'), ['space-blank']);
+  // Inline backtick span never crosses into a fenced code block interrupting the paragraph.
+  assert.deepEqual(scanSkillTokens('foo `bar\n```ts\n/skill:fenced\n```\nbaz` /skill:after-fence'), ['after-fence']);
   assert.deepEqual(scanSkillTokens('path/skill:nope foo/skill:nope /skill:BadCase /skill:a_b'), []);
   assert.deepEqual(scanSkillTokens('<cite zoom="1">quote</cite>\n\nPlease use /skill:review on this.'), ['review']);
   assert.deepEqual(
@@ -117,6 +127,8 @@ test('expandSkills leaves single leading /skill:name to Pi native expansion unle
 
     // Already-expanded output is idempotent (not re-expanded).
     assert.equal(expandSkills(punctuated, cmds), undefined);
+    // Multiline inline code spans within a paragraph never trigger expansion.
+    assert.equal(expandSkills('see `example\n /skill:alpha end`', cmds), undefined);
 
     // Leading registered prompt templates are left untouched so Pi expands them.
     const planTemplate: SlashCommandInfo = {
