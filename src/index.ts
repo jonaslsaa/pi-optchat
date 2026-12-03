@@ -472,6 +472,7 @@ export default function optchat(pi: ExtensionAPI) {
         try { await joinBusy(rpcWindow.profile, ctx); }
         catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       }
+      if (event.source === 'extension') return { action: 'continue' };
       const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
       return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
     }
@@ -488,10 +489,9 @@ export default function optchat(pi: ExtensionAPI) {
       ctx.ui.notify(fault ?? 'Select a profile with /optchat profile before chatting.', 'error'); return { action: 'handled' };
     }
     if (importing || pendingImport(active.dir)) { ctx.ui.notify('This profile has an import in progress. Use /optchat import to resume or discard it, or switch profiles.', 'info'); return { action: 'handled' }; }
-    if (event.source !== 'extension') {
-      try { active.inbox.record(event.text, event.streamingBehavior !== undefined); }
-      catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
-    }
+    if (event.source === 'extension') return { action: 'continue' };
+    try { active.inbox.record(event.text, event.streamingBehavior !== undefined); }
+    catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
     const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
     return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
   });

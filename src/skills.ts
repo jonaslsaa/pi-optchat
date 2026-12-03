@@ -1,60 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { stripFrontmatter, type SlashCommandInfo } from '@earendil-works/pi-coding-agent';
+import { findSkillTokens, parseSkillBlocks, scanSkillTokens, type ParsedSkillBlocks } from './skill-tokens.ts';
+
+export { parseSkillBlocks, scanSkillTokens, type ParsedSkillBlocks };
 
 const SKILL_PREFIX = 'skill:';
-/** Pi's skill name grammar (`validateName` in Pi's `core/skills.ts`): lowercase letters, digits and hyphens. */
-const SKILL_TOKEN = /(?<=^|\s)\/skill:([a-z0-9][a-z0-9-]*)(?![\w-])/g;
-/** Fenced code blocks (3+ backticks or tildes on a line) and inline backtick spans, so code naming `/skill:foo` is skipped. */
-const CODE_SPAN = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n {0,3}\1[ \t]*(?=\n|$)|$)|(`+)[^\n]*?\2/gm;
-/** Leading `<cite>` / `<comment>` head produced by `optchat-app`: quoted `/skill:` tokens inside citations must not load skills. */
-const CITE_HEAD = /^(?:<cite(?: zoom="[\d+]+")?(?:\/>|>[\s\S]*?<\/cite>)(?:\r?\n<comment>[\s\S]*?<\/comment>)?(?:\r?\n)?)+/;
-/** One expanded `<skill>` block, matching Pi's `_expandSkillCommand` / `parseSkillBlock`. */
-const SKILL_BLOCK = /<skill name="([^"]+)" location="([^"]+)">\n([\s\S]*?)\n<\/skill>(?:\n\n|$)/y;
-
-export interface ParsedSkillBlocks {
-  names: string[];
-  body: string;
-}
-
-/** Ranges of fenced code blocks and inline backtick spans in `text`. */
-function codeRanges(text: string): [number, number][] {
-  const ranges: [number, number][] = [];
-  for (const match of text.matchAll(CODE_SPAN)) ranges.push([match.index, match.index + match[0].length]);
-  return ranges;
-}
-
-/** All `/skill:<name>` occurrences in `text` after any leading `<cite>`/`<comment>` head and outside code spans, in order. */
-function findSkillTokens(text: string): string[] {
-  const head = CITE_HEAD.exec(text)?.[0];
-  const prose = head ? text.slice(head.length) : text;
-  const afterSpace = !head || /\s$/.test(head);
-  const skipped = codeRanges(prose);
-  const names: string[] = [];
-  for (const match of prose.matchAll(SKILL_TOKEN)) {
-    const start = match.index;
-    if (start === 0 && !afterSpace) continue;
-    if (skipped.some(([from, to]) => start >= from && start < to)) continue;
-    names.push(match[1]);
-  }
-  return names;
-}
-
-/** Unique `/skill:<name>` names referenced in `text` outside leading citations and code spans, in order of first appearance. */
-export function scanSkillTokens(text: string): string[] {
-  return [...new Set(findSkillTokens(text))];
-}
-
-/** Leading `<skill name="..." location="...">...</skill>` blocks emitted by Pi or `expandSkills`, plus the remaining body. */
-export function parseSkillBlocks(text: string): ParsedSkillBlocks | null {
-  const names: string[] = [];
-  let at = 0;
-  for (let match: RegExpExecArray | null; SKILL_BLOCK.lastIndex = at, (match = SKILL_BLOCK.exec(text)); at = SKILL_BLOCK.lastIndex) {
-    names.push(match[1]);
-  }
-  if (!names.length) return null;
-  return { names, body: text.slice(at) };
-}
 
 /** True when `text` is a single leading `/skill:<name>` whose token appears only once (so Pi's native expansion matches verbatim). */
 function isNativeSingleLeading(text: string, name: string, count: number): boolean {
@@ -65,10 +16,18 @@ function isNativeSingleLeading(text: string, name: string, count: number): boole
 
 /**
  * Expands mid-message and multi-skill `/skill:<name>` invocations into leading `<skill>` blocks matching Pi's own format.
- * Returns `undefined` when nothing needs rewriting (no known skills, or a single leading `/skill:<name>` left to Pi).
+ * Returns `undefined` when nothing needs rewriting (no known skills, already expanded, a leading registered prompt template,
+ * or a single leading `/skill:<name>` left to Pi).
  */
 export function expandSkills(text: string, commands: readonly SlashCommandInfo[], options?: { onError?: (path: string, error: unknown) => void; expandLeading?: boolean }): string | undefined {
   if (!text.includes('/skill:')) return undefined;
+  if (parseSkillBlocks(text)) return undefined;
+  // Don't prepend `<skill>` in front of a leading registered prompt template (`/plan ...`), which Pi expands right after input hooks.
+  if (text.startsWith('/')) {
+    const first = /^\/([^\s]+)/.exec(text)?.[1];
+    if (first && commands.some(cmd => cmd.source === 'prompt' && cmd.name === first)) return undefined;
+  }
+
   const byName = new Map<string, SlashCommandInfo>();
   for (const cmd of commands) {
     if (cmd.source === 'skill' && cmd.name.startsWith(SKILL_PREFIX)) {

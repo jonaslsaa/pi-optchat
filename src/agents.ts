@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type ModelRegistry } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type InputSource, type ModelRegistry } from '@earendil-works/pi-coding-agent';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
@@ -352,8 +352,10 @@ export class Children {
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
+        // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
         // For a child's first prompt (`<chat>...\n\nYour task:\n...`), only scan the task after `TASK_HEADER` so historical `/skill:` lines in `<chat>` aren't expanded.
         pi.on('input', event => {
+          if (event.source === 'extension') return { action: 'continue' };
           const onError = (path: string, error: unknown) => this.warn(`Could not read skill ${path}: ${String(error)}`);
           if (isView(event.text)) {
             const at = event.text.indexOf(TASK_ANCHOR);
@@ -456,7 +458,7 @@ export class Children {
     if (this.history.records.get(parentId)?.window) { await this.toWindow(parentId, text); return true; }
     const parent = this.running.get(parentId);
     if (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state)) return false;
-    if (parent.info.state === 'running' && parent.session.isStreaming) await this.steer(parent, text);
+    if (parent.info.state === 'running' && parent.session.isStreaming) await this.steer(parent, text, 'extension');
     else { parent.pendingReports.push(text); parent.wake?.(); } // A paused parent keeps it until the user resumes it.
     this.changed();
     return true;
@@ -479,14 +481,14 @@ export class Children {
    * `tell()` / `say` calls behind `before_agent_start` or pre-run compaction. If the callback finishes before `steer()`
    * runs, we fall through to `session.prompt()` instead of stranding the message in an idle session's steering queue.
    */
-  private async prompt(live: LiveRun, text: string, guidance?: Guidance) {
+  private async prompt(live: LiveRun, text: string, guidance?: Guidance, source?: InputSource) {
     const { session } = live;
-    const isCommand = text.startsWith('/') && !!session.extensionRunner.getCommand(text.slice(1).split(' ', 1)[0]);
+    const isCommand = source !== 'extension' && text.startsWith('/') && !!session.extensionRunner.getCommand(text.slice(1).split(' ', 1)[0]);
     if (session.isStreaming && !isCommand) {
       let sent: string | undefined, outcome: 'queued' | 'handled' | undefined;
       const attempt = live.steering.then(async () => {
         if (!session.isStreaming || live.info.state === 'stopping' || live.interruption) return;
-        outcome = await session.steer(text);
+        outcome = await session.steer(text, undefined, source ? { source } : undefined);
         if (outcome === 'queued') sent = session.getSteeringMessages().at(-1);
       });
       live.steering = attempt.catch(() => undefined);
@@ -504,7 +506,7 @@ export class Children {
           const rest = session.clearQueue().steering.filter((_, i) => i !== at);
           if (rest.length) await this.requeue(live, rest);
           live.prompting = guidance;
-          try { await session.prompt(queuedText, { expandPromptTemplates: false, streamingBehavior: 'steer' }); }
+          try { await session.prompt(queuedText, { expandPromptTemplates: false, streamingBehavior: 'steer', source: 'extension' }); }
           finally { live.prompting = undefined; }
           await session.waitForIdle();
         }
@@ -514,7 +516,7 @@ export class Children {
     }
     if (!isCommand) live.prompting = guidance;
     try {
-      await session.prompt(text, { streamingBehavior: 'steer' });
+      await session.prompt(text, { streamingBehavior: 'steer', ...(source ? { source } : {}), ...(source === 'extension' ? { expandPromptTemplates: false } : {}) });
       // If a callback started streaming while prompt() awaited async input hooks, Pi queued it instead of starting a
       // run; capture any expanded text before clearing live.prompting so an earlier queued message cannot claim it.
       if (live.prompting && session.isStreaming) {
@@ -565,7 +567,7 @@ export class Children {
           if (!transition(info, 'running')) continue; // A stop during the cleanup wins.
           for (const g of guidance) g.state = 'delivered';
           this.save(info);
-          await this.prompt(live, interruptedWith(guidance.map(sentText)));
+          await this.prompt(live, interruptedWith(guidance.map(sentText)), undefined, 'extension');
           continue;
         }
         const paused = info.state === 'paused';
@@ -584,7 +586,7 @@ export class Children {
         }
         if (live.pendingReports.length) {
           transition(info, 'running'); this.save(info);
-          await this.prompt(live, live.pendingReports.splice(0).join('\n\n'));
+          await this.prompt(live, live.pendingReports.splice(0).join('\n\n'), undefined, 'extension');
           continue;
         }
         if (session.isStreaming) { await session.waitForIdle(); continue; }
@@ -748,15 +750,16 @@ export class Children {
     return guidance.text;
   }
   /** Pi's steer(), returning what Pi queued, which may differ from `text` (a /skill: line becomes the skill): that is what the agent receives. */
-  private steer(live: LiveRun, text: string) {
+  private steer(live: LiveRun, text: string, source?: InputSource) {
     // One at a time, so the newest entry in Pi's queue is this one's.
-    const sent = live.steering.then(async () => await live.session.steer(text) === 'queued' ? live.session.getSteeringMessages().at(-1) : undefined);
+    const sent = live.steering.then(async () => await live.session.steer(text, undefined, source ? { source } : undefined) === 'queued' ? live.session.getSteeringMessages().at(-1) : undefined);
     live.steering = sent.catch(() => undefined);
     return sent;
   }
   private requeue(live: LiveRun, texts: string[]) {
     const work: Promise<void> = (async () => {
-      try { for (const text of texts) await this.steer(live, text); }
+      // Queue items taken from `clearQueue()` are already expanded, so pass `source: 'extension'` to skip re-expanding them.
+      try { for (const text of texts) await this.steer(live, text, 'extension'); }
       catch (error) { this.warn(`Could not requeue a message for ${live.info.id}: ${String(error)}`); }
     })().finally(() => { if (live.requeueing === work) live.requeueing = undefined; });
     live.requeueing = work;
@@ -1019,7 +1022,7 @@ export class Children {
     const abort = () => { void session.abort(); };
     limit.addEventListener('abort', abort, { once: true });
     // A tool that ignores the abort must not hold up closing or the fallback: the wait ends with `limit`, and the caller disposes the session.
-    const prompting = session.prompt(windowHandoff(run.handoff?.reason ?? 'failed', { undelivered: undelivered(run), unread: run.handoff?.unread ?? [], stopped }));
+    const prompting = session.prompt(windowHandoff(run.handoff?.reason ?? 'failed', { undelivered: undelivered(run), unread: run.handoff?.unread ?? [], stopped }), { expandPromptTemplates: false, source: 'extension' });
     prompting.catch(() => {});
     try { await abortable(prompting, limit); limit.throwIfAborted(); await prompting; }
     finally {

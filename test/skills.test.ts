@@ -7,6 +7,7 @@ import { createAssistantMessageEventStream, type AssistantMessage } from '@earen
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type SlashCommandInfo } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { expandSkills, parseSkillBlocks, scanSkillTokens } from '../src/skills.ts';
+import { stripSkillBlocks } from '../src/skill-tokens.ts';
 import { Inbox } from '../src/inbox.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
 import { textContent } from '../src/transcript.ts';
@@ -47,6 +48,24 @@ test('scanSkillTokens finds unique skill tokens outside code spans and respects 
     scanSkillTokens('```ts\n/skill:fenced\n```\n~~~sh\n/skill:tilde\n~~~\nRun /skill:real!'),
     ['real'],
   );
+  // Multiline fenced blocks (``` and ~~~): line 2+ inside the fence stays skipped and prose after the closing fence is still scanned.
+  assert.deepEqual(
+    scanSkillTokens('```ts\nconst a = 1;\n/skill:line2\n/skill:line3\n```\nAfter /skill:outside.'),
+    ['outside'],
+  );
+  assert.deepEqual(
+    scanSkillTokens('~~~\nline 1\n/skill:tilde2\n~~~\nThen /skill:after-tilde.'),
+    ['after-tilde'],
+  );
+  // 4-backtick outer fence is not closed by an inner 3-backtick line.
+  assert.deepEqual(
+    scanSkillTokens('````md\n```\n/skill:nested\n```\n````\nNow /skill:outer.'),
+    ['outer'],
+  );
+  // Unclosed fence swallows to EOF; single-line triple-backtick span and double-backtick containing single backtick stay inline.
+  assert.deepEqual(scanSkillTokens('```ts\nline 1\n/skill:unclosed\n/skill:still-in'), []);
+  assert.deepEqual(scanSkillTokens('```/skill:inline-triple``` and /skill:after-triple'), ['after-triple']);
+  assert.deepEqual(scanSkillTokens('``/skill:a ` /skill:b`` and /skill:c'), ['c']);
   assert.deepEqual(scanSkillTokens('path/skill:nope foo/skill:nope /skill:BadCase /skill:a_b'), []);
   assert.deepEqual(scanSkillTokens('<cite zoom="1">quote</cite>\n\nPlease use /skill:review on this.'), ['review']);
   assert.deepEqual(
@@ -96,6 +115,20 @@ test('expandSkills leaves single leading /skill:name to Pi native expansion unle
       forced,
       `<skill name="alpha" location="${alpha.sourceInfo.path}">\nReferences are relative to ${alpha.sourceInfo.baseDir}.\n\nALPHA_BODY\n</skill>\n\ndo the thing`,
     );
+
+    // Already-expanded output is idempotent (not re-expanded).
+    assert.equal(expandSkills(punctuated, cmds), undefined);
+
+    // Leading registered prompt templates are left untouched so Pi expands them.
+    const planTemplate: SlashCommandInfo = {
+      name: 'plan',
+      description: 'Plan template.',
+      source: 'prompt',
+      sourceInfo: { path: join(dir, 'plan.md'), source: 'local', scope: 'user', origin: 'top-level' },
+    };
+    assert.equal(expandSkills('/plan use /skill:alpha', [...cmds, planTemplate]), undefined);
+    assert.equal(expandSkills('/plan\nuse /skill:alpha', [...cmds, planTemplate]), undefined);
+    assert.ok(expandSkills('/plan-other use /skill:alpha', [...cmds, planTemplate]), 'prefix-similar non-template still expands');
   } finally { removeDir(dir); }
 });
 
@@ -120,7 +153,7 @@ test('expandSkills prepends deduped <skill> blocks in order of first appearance,
   } finally { removeDir(dir); }
 });
 
-test('Inbox.claimSkillBlocks claims both native single-leading and multi/mid-message expanded inputs', () => {
+test('Inbox.claimSkillBlocks claims both native single-leading and multi/mid-message expanded inputs without colliding with plain messages', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oc-inbox-skills-'));
   try {
     const inbox = new Inbox(dir);
@@ -132,7 +165,38 @@ test('Inbox.claimSkillBlocks claims both native single-leading and multi/mid-mes
     assert.equal(inbox.claimSkillBlocks(['alpha'], 'run it'), undefined, 'claimed once');
     assert.equal(inbox.claimSkillBlocks(['alpha', 'beta'], 'please /skill:alpha and /skill:beta now'), mid);
     assert.equal(inbox.claimSkillBlocks(['alpha'], '<cite zoom="1">hi</cite>\n\nuse /skill:alpha'), cited);
+
+    // Native expansion `/skill:review check this` must never steal a pending plain `check this` receipt (in either arrival order).
+    const plainFirst = inbox.record('check this');
+    const nativeSecond = inbox.record('/skill:review check this');
+    assert.equal(inbox.claimSkillBlocks(['review'], 'check this'), nativeSecond);
+    assert.equal(inbox.claim('check this'), plainFirst);
+
+    const nativeFirst = inbox.record('/skill:review check that');
+    const plainSecond = inbox.record('check that');
+    assert.equal(inbox.claimSkillBlocks(['review'], 'check that'), nativeFirst);
+    assert.equal(inbox.claim('check that'), plainSecond);
+
+    // A plain message alone is never claimed by a native single-leading skill expansion.
+    const plainOnly = inbox.record('plain only');
+    assert.equal(inbox.claimSkillBlocks(['review'], 'plain only'), undefined);
+    assert.equal(inbox.claim('plain only'), plainOnly);
   } finally { removeDir(dir); }
+});
+
+test('stripSkillBlocks reconstructs native single-leading skills even when args contain prefix-similar or code-quoted tokens', () => {
+  assert.equal(
+    stripSkillBlocks('<skill name="review" location="/s/review/SKILL.md">\nBODY\n</skill>\n\ncompare this with /skill:reviewer'),
+    '/skill:review compare this with /skill:reviewer',
+  );
+  assert.equal(
+    stripSkillBlocks('<skill name="review" location="/s/review/SKILL.md">\nBODY\n</skill>\n\nexplain `/skill:review` in backticks'),
+    '/skill:review explain `/skill:review` in backticks',
+  );
+  assert.equal(
+    stripSkillBlocks('<skill name="review" location="/s/review/SKILL.md">\nBODY\n</skill>\n\nplease /skill:review this'),
+    'please /skill:review this',
+  );
 });
 
 test('real Pi session expands mid-message, multiple, and cited skills, keeps single leading unchanged, and claims inbox receipts', async () => {
@@ -218,6 +282,61 @@ test('real Pi session expands mid-message, multiple, and cited skills, keeps sin
     // Every input was claimed from the inbox (nothing left to recover on restart).
     assert.deepEqual(JSON.parse(readFileSync(join(dir, 'profiles', 'fixture', 'pending-inputs.json'), 'utf8')), []);
     assert.equal(seenPrompts.length, 4);
+  } finally {
+    if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
+  }
+});
+
+test('a leading registered Pi prompt template still expands when its arguments mention /skill:', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-skills-template-'));
+  const oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = dir;
+  let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
+  const seenPrompts: string[] = [];
+  try {
+    createProfile('fixture');
+    const config = loadConfig(profilePath('fixture'));
+    saveConfig(profilePath('fixture'), { ...config, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
+    const skillsRoot = join(dir, 'skills');
+    skillDir(skillsRoot, 'alpha', 'ALPHA_BODY');
+    const templatesRoot = join(dir, 'prompts');
+    mkdirSync(templatesRoot, { recursive: true });
+    writeFileSync(join(templatesRoot, 'plan.md'), 'TEMPLATE_EXPANDED: $@\n');
+
+    const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
+      modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+    runtime.registerProvider('fixture', {
+      baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
+      models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
+      streamSimple(model, context) {
+        const isCompaction = context.messages.some(m => m.role === 'system' && m.content === COMPACT);
+        if (!isCompaction) {
+          const last = context.messages.findLast(m => m.role === 'user');
+          if (last) seenPrompts.push(textContent(last.content));
+        }
+        const reply = answer('Done.'); reply.api = model.api; reply.provider = model.provider; reply.model = model.id;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message: reply }); stream.end(); });
+        return stream;
+      },
+    });
+    const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
+    const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager, noExtensions: true, noContextFiles: true,
+      noSkills: true, additionalSkillPaths: [skillsRoot], noPromptTemplates: true, additionalPromptTemplatePaths: [templatesRoot], extensionFactories: [optchat] });
+    await loader.reload();
+    const manager = SessionManager.inMemory(dir);
+    manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
+    session = (await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
+      resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom', 'date'] })).session;
+    await session.bindExtensions({});
+
+    await session.prompt('/plan use /skill:alpha');
+    assert.equal(seenPrompts.length, 1);
+    assert.ok(seenPrompts[0].includes('TEMPLATE_EXPANDED: use /skill:alpha'), 'prompt template expanded');
+    assert.ok(!seenPrompts[0].includes('<skill name="alpha"'), 'did not prepend <skill> ahead of /plan');
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;

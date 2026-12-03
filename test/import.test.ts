@@ -251,6 +251,7 @@ test('Pi / OMP imports what the user typed and the replies that ended a turn, an
     { type: 'custom_message', id: 'k3', customType: 'skill-prompt', attribution: 'user', display: true, content: 'SKILL BODY',
       details: { name: 'grill-me', path: '/skills/grill-me/SKILL.md', args: 'the plan', prompt: 'first read this, then /skill:grill-me the plan', lineCount: 3 } },
     piUser('k2', '<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\ncheck the PR'),
+    piUser('k5', '<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\ncompare this with /skill:reviewer'),
     piUser('k4', '<skill name="design" location="/skills/design/SKILL.md">\nDESIGN BODY\n</skill>\n\n<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\nfirst /skill:design then /skill:review'),
     piUser('u2', 'why are you adding redis? I just wanted the refactor'),
     piReply('a4', 'aborted', [{ type: 'text', text: 'ABORTED REPLY' }]),
@@ -270,6 +271,7 @@ test('Pi / OMP imports what the user typed and the replies that ended a turn, an
       ['user', '[alternate branch]\n!git status'], ['user', '[alternate branch]\n$print(1)'],
       ['user', '[alternate branch]\n/skill:grill-me one question at a time'], ['user', '[alternate branch]\nfirst read this, then /skill:grill-me the plan'],
       ['user', '[alternate branch]\n/skill:review check the PR'],
+      ['user', '[alternate branch]\n/skill:review compare this with /skill:reviewer'],
       ['user', '[alternate branch]\nfirst /skill:design then /skill:review'],
       ['user', '[alternate branch]\nwhy are you adding redis? I just wanted the refactor'],
       ['user', 'do only the refactor'], ['talk', 'long answer, cut off']]);

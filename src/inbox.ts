@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { record } from './core/cache.ts';
+import { scanSkillTokens } from './skill-tokens.ts';
 import { atomicWrite } from './store.ts';
 import type { Memory } from './memory.ts';
 
@@ -41,10 +42,13 @@ export class Inbox {
     const command = `/skill:${name}`;
     return this.claimWhere(i => i.text.startsWith(command) && /^(\s|$)/.test(i.text.slice(command.length)) && i.text.slice(command.length).trim() === args);
   }
-  /** Claims a journaled input whose `<skill>` blocks were expanded: either OptChat's expansion (body is the exact typed text)
-   * or Pi's native single-leading `/skill:name args` expansion. */
+  /** Claims a journaled input whose `<skill>` blocks were expanded: either OptChat's expansion (body is the exact typed text,
+   * containing every expanded `/skill:<name>` token) or Pi's native single-leading `/skill:name args` expansion. */
   claimSkillBlocks(names: readonly string[], body: string) {
-    return this.claim(body) ?? (names.length === 1 ? this.claimSkill(names[0], body.trim()) : undefined);
+    if (!names.length) return undefined;
+    const inline = new Set(scanSkillTokens(body));
+    if (names.every(name => inline.has(name))) return this.claim(body);
+    return names.length === 1 ? this.claimSkill(names[0], body.trim()) : undefined;
   }
   private claimWhere(match: (item: Arrival) => boolean) {
     const item = this.items.find(i => !this.claimed.has(i.id) && match(i));

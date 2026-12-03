@@ -827,6 +827,39 @@ test('a multi-skill message steered into a running subagent can be withdrawn and
   } finally { await children.close(); removeDir(dir); }
 });
 
+test('withdrawing a later steer or interrupting never re-expands an already-expanded mid-message /skill: steer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-requeue-skill-'));
+  reviewSkill(dir);
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    // 1. Requeue after withdrawing a second message keeps the first steer's single <skill> block intact and withdrawable/deliverable.
+    const [id] = await children.spawn([{ task: 'slow tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    const first = 'apply /skill:review here';
+    await children.tell(id, first, 'user');
+    await children.tell(id, 'second note', 'user');
+    assert.equal(children.withdraw(id), 'second note');
+    const session = children.live(id)!.session;
+    await until(() => session.getSteeringMessages().length === 1);
+    const requeued = session.getSteeringMessages()[0];
+    assert.equal(requeued.match(/<skill name="review"/g)?.length, 1, 'requeue does not duplicate <skill> blocks');
+    assert.equal(requeued, children.history.records.get(id)?.guidance[0].sent, 'requeued text still matches guidance.sent');
+    // Still withdrawable after requeue!
+    assert.equal(children.withdraw(id), first);
+    await until(() => session.getSteeringMessages().length === 0);
+
+    // 2. Interrupting with a queued mid-message /skill: steer continues once without duplicating <skill> blocks or breaking INTERRUPTED prefix.
+    await children.tell(id, first, 'user');
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => reports.length === 1);
+    const lastTurn = asked.at(-1)?.find(t => t.includes('REVIEW_SKILL_BODY')) ?? '';
+    assert.ok(lastTurn.startsWith('Interrupted by the user:\n\n'), 'interrupted prompt keeps INTERRUPTED prefix');
+    assert.equal(lastTurn.match(/<skill name="review"/g)?.length, 1, 'interrupt does not duplicate <skill> blocks');
+    assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.state), ['delivered']);
+  } finally { await children.close(); removeDir(dir); }
+});
+
 test('an interrupt during a tool call continues with the queued message, not a request the abort cancels', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-tool-interrupt-'));
   const reports: string[] = [];

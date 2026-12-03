@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { record } from '../core/cache.ts';
 import { bytes, type Kind, type Origin } from '../core/memory.ts';
 import type { ImportedEntry } from '../core/import.ts';
+import { stripSkillBlocks } from '../skill-tokens.ts';
 export type { ImportedEntry };
 
 /** The histories Pi's OptChat imports, as their entries' `origin.source`. */
@@ -73,18 +74,6 @@ const codexTyped = (content: unknown) => (Array.isArray(content) ? content : [co
 const piTyped = (m: Record<string, unknown>) => m.role === 'user' && m.attribution !== 'agent' && m.synthetic !== true;
 /** OptChat writes `optchat.*` entries into every session it runs; those messages are already in a profile's memory. */
 const optchatEntry = (v: Record<string, unknown>) => v.type === 'custom' && String(v.customType).startsWith('optchat.');
-/** The skill and what followed it in a `/skill:name args` Pi expanded, or multiple leading `<skill>` blocks OptChat expanded. */
-const SKILL_BLOCK = /<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n|$)/y;
-function stripSkillBlocks(typed: string): string {
-  const names: string[] = [];
-  let at = 0;
-  for (let m: RegExpExecArray | null; SKILL_BLOCK.lastIndex = at, (m = SKILL_BLOCK.exec(typed)); at = SKILL_BLOCK.lastIndex) names.push(m[1]);
-  if (!names.length) return typed;
-  const rest = typed.slice(at).trim();
-  // OptChat keeps `/skill:<name>` tokens in the body for mid-message/multi-skill expansions; Pi strips a single leading `/skill:<name>`.
-  if (names.length === 1 && !rest.includes(`/skill:${names[0]}`)) return `/skill:${names[0]} ${rest}`.trimEnd();
-  return rest || `/skill:${names[0]}`;
-}
 /**
  * Where each source keeps its history under `home`: Pi's sessions (in Pi's agent directory, which PI_CODING_AGENT_DIR moves when `home`
  * is the user's own), then OMP's, its default profile in ~/.omp/agent/sessions and others in ~/.omp/profiles/<name>/agent/sessions. An app
