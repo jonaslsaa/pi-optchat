@@ -20,7 +20,7 @@ export interface Entry { i: number; kind: Kind; text: string; date: string; rece
 export type Message = Omit<Entry, 'text'>;
 /** A message's head as the model reads it, in its leaf, zoom and search: its kind, after `[IMP <day>]` for imported history (#201).
  * The day costs 11 bytes, and in the A/B it kept dates in the summaries and saved most date() calls. */
-export const head = ({ kind, origin, date }: Message) => origin ? `[IMP ${date.slice(0, 10)}] ${kind}` : kind;
+export const head = ({ kind, origin, date }: Pick<Message, 'kind' | 'origin' | 'date'>) => origin ? `[IMP ${date.slice(0, 10)}] ${kind}` : kind;
 export interface Part { l: number; i: number }
 /** A summary node as stores save it. `size` is its line's bytes in a view. */
 export interface Summary extends Part { text: string; size: number }

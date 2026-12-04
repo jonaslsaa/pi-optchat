@@ -5,7 +5,7 @@ import { Memory, readMemory } from '../memory.ts';
 import { isEntry, type Entry, type Compressor } from '../core/memory.ts';
 import { deduplicate as dedupe, planImport, runImport as build, type ImportMode } from '../core/import.ts';
 import { atomicWrite } from '../store.ts';
-import { ACTIVE_MEMORY, generationPath, memoryDirectory, profileOwner } from '../profiles.ts';
+import { ACTIVE_MEMORY, generationPath, isModelChoice, memoryDirectory, profileOwner, type ModelChoice } from '../profiles.ts';
 import { record } from '../core/cache.ts';
 import { copyKey, type ImportedEntry } from './sources.ts';
 import { DEFAULT_SETTINGS } from '../settings.ts';
@@ -14,6 +14,7 @@ export type { ImportMode };
 export interface ImportJob {
   id: string; mode: ImportMode; previous: string; target: string; created: string;
   added: number; skipped: number; total: number; inputBytes: number;
+  model?: ModelChoice;
 }
 const pendingFile = (dir: string) => join(dir, 'imports', 'pending.json');
 /** The pending import's progress as its run last wrote it, for `readImport`: its numbers, and whether it ran, paused or failed. */
@@ -25,17 +26,20 @@ export function pendingImport(dir: string): ImportJob | undefined {
   const j: unknown = JSON.parse(readFileSync(pendingFile(dir), 'utf8'));
   if (!record(j) || typeof j.id !== 'string' || !/^[a-f0-9-]{36}$/.test(j.id)
     || !['append', 'rebuild'].includes(String(j.mode)) || typeof j.previous !== 'string' || j.target !== `memories/${j.id}`
-    || typeof j.created !== 'string' || !['added', 'skipped', 'total', 'inputBytes'].every(k => Number.isSafeInteger(j[k]) && Number(j[k]) >= 0))
+    || typeof j.created !== 'string' || !['added', 'skipped', 'total', 'inputBytes'].every(k => Number.isSafeInteger(j[k]) && Number(j[k]) >= 0)
+    || j.model !== undefined && !isModelChoice(j.model))
     throw new Error('Invalid import journal. Refusing to change profile memory.');
   generationPath(dir, j.previous);
   return { id: j.id, mode: j.mode === 'append' ? 'append' : 'rebuild', previous: j.previous, target: `memories/${j.id}`,
-    created: j.created, added: Number(j.added), skipped: Number(j.skipped), total: Number(j.total), inputBytes: Number(j.inputBytes) };
+    created: j.created, added: Number(j.added), skipped: Number(j.skipped), total: Number(j.total), inputBytes: Number(j.inputBytes),
+    ...j.model && { model: { provider: j.model.provider, model: j.model.model, thinking: j.model.thinking } } };
 }
 /** Pi also drops a Claude message copied into a forked session (`copyKey`). */
 export const deduplicate = (existing: readonly Entry[], incoming: readonly ImportedEntry[]) => dedupe(existing, incoming, copyKey);
 /** Call only while holding the profile lock, after closing its old Memory worker. `skipped`: duplicates already left out of `incoming`. */
-export function prepareImport(dir: string, old: Memory, incoming: readonly ImportedEntry[], mode: ImportMode, skipped = 0): ImportJob | undefined {
+export function prepareImport(dir: string, old: Memory, incoming: readonly ImportedEntry[], mode: ImportMode, skipped = 0, model?: ModelChoice): ImportJob | undefined {
   if (pendingImport(dir)) throw new Error('Resume or discard the pending import first.');
+  if (model !== undefined && !isModelChoice(model)) throw new Error('Invalid import model.');
   const plan = planImport(old.entries(), incoming, mode, copyKey);
   if (!plan) return undefined;
   const { entries, kept } = plan, id = randomUUID(), target = `memories/${id}`, path = generationPath(dir, target);
@@ -48,7 +52,8 @@ export function prepareImport(dir: string, old: Memory, incoming: readonly Impor
     if (existsSync(join(old.directory, 'view.json'))) cpSync(join(old.directory, 'view.json'), join(path, 'view.json'));
   }
   const job: ImportJob = { id, mode, previous: relative(dir, old.directory).split(sep).join('/') || '.', target,
-    created: new Date().toISOString(), added: plan.added, skipped: plan.skipped + skipped, total: entries.length, inputBytes: plan.inputBytes };
+    created: new Date().toISOString(), added: plan.added, skipped: plan.skipped + skipped, total: entries.length, inputBytes: plan.inputBytes,
+    ...model && { model: { provider: model.provider, model: model.model, thinking: model.thinking } } };
   atomicWrite(pendingFile(dir), JSON.stringify(job, null, 2));
   return job;
 }
@@ -68,7 +73,7 @@ const isSaved = (v: unknown): v is Saved => record(v) && typeof v.id === 'string
 export async function readImport(dir: string): Promise<ImportStatus> {
   const job = pendingImport(dir);
   if (!job) { const last = finished(dir); return { state: 'idle', ...last && { last } }; }
-  const { mode, created, added, skipped, total } = job;
+  const { mode, created, added, skipped, total, model } = job;
   let saved: unknown;
   try { saved = JSON.parse(readFileSync(statusFile(dir), 'utf8')); } catch { saved = undefined; }
   if (isSaved(saved) && saved.id === job.id) {
@@ -76,11 +81,11 @@ export async function readImport(dir: string): Promise<ImportStatus> {
     // Held by another kind of process (or not answering): not this run's Pi, unless it is too busy to answer, so the file stays the word.
     const owner = saved.state === 'running' ? await profileOwner(dir).catch(() => ({ pid: saved.pid })) : undefined;
     const state = saved.state === 'running' && owner?.pid !== saved.pid ? 'paused' : saved.state;
-    return { state, mode, created, added, skipped, messages, total, summaries, ...error !== undefined && { error } };
+    return { state, mode, created, added, skipped, messages, total, summaries, ...error !== undefined && { error }, ...model && { model } };
   }
   // Staged by a version that wrote no status, or never run: count what its memory has built.
   const memory = await readMemory(generationPath(dir, job.target));
-  return { state: 'paused', mode, created, added, skipped, messages: memory.root.length - memory.pending, total, summaries: memory.tree.size };
+  return { state: 'paused', mode, created, added, skipped, messages: memory.root.length - memory.pending, total, summaries: memory.tree.size, ...model && { model } };
 }
 /** The latest finished import, from the record each one leaves in `imports/<id>.json` when it switches memory. */
 function finished(dir: string) {
@@ -94,7 +99,8 @@ function finished(dir: string) {
   }
   return last;
 }
-export type ImportStatus = { state: 'idle'; last?: ReturnType<typeof finished> } | ({ state: Saved['state']; mode: ImportMode; created: string; added: number; skipped: number } & ImportProgress);
+export type ImportStatus = { state: 'idle'; last?: ReturnType<typeof finished> }
+  | ({ state: Saved['state']; mode: ImportMode; created: string; added: number; skipped: number; model?: ModelChoice } & ImportProgress);
 export async function runImport(dir: string, compress: Compressor, signal: AbortSignal, jobs = DEFAULT_SETTINGS.jobs,
   progress: (state: ImportProgress) => void = () => {}): Promise<ImportJob> {
   const job = pendingImport(dir); if (!job) throw new Error('No pending import.');

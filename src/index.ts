@@ -100,8 +100,9 @@ export default function optchat(pi: ExtensionAPI) {
   let importTask: Promise<void> | undefined;
   /** Where an import's choices come from (the terminal pickers or an app) and how it is followed once it runs. `ended`: it is over,
    * or never started, with `failure` if it failed. */
+  type ImportPlan = Awaited<ReturnType<typeof stageSelection>>;
   type ImportStart = {
-    choose: (job: ImportJob | undefined, signal: AbortSignal) => Promise<'resume' | Awaited<ReturnType<typeof chooseImport>>>;
+    choose: (job: ImportJob | undefined, signal: AbortSignal) => Promise<'resume' | ImportPlan | undefined>;
     follow: (job: ImportJob, run: (signal: AbortSignal, progress?: (value: ImportProgress) => void) => Promise<unknown>, signal: AbortSignal) => Promise<boolean>;
     ended?: (failure?: unknown) => void;
   };
@@ -666,15 +667,15 @@ export default function optchat(pi: ExtensionAPI) {
   const settingsOptions = (ctx: ExtensionContext, a: Active) => ({ profile: a.name, config: a.config,
     models: ctx.modelRegistry.getAvailable().map(m => ({ name: `${m.provider}/${m.id}`, thinking: getSupportedThinkingLevels(m) })).sort((x, y) => x.name.localeCompare(y.name)),
     dir: a.dir });
+  const checkModel = (ctx: ExtensionContext, label: string, choice: ModelChoice) => {
+    // The models the settings page lists, matched by provider and ID apart: a model ID may contain a slash.
+    if (!ctx.modelRegistry.getAvailable().some(m => m.provider === choice.provider && m.id === choice.model && getSupportedThinkingLevels(m).includes(choice.thinking)))
+      throw new Error(`${label}: ${choice.provider}/${choice.model} with thinking ${choice.thinking} is not offered by this Pi; it lists the models it is logged in to.`);
+  };
   /** Another app's settings change, through the profile socket: what the settings page offers and does, without the page. */
   const configure = (ctx: ExtensionContext, patch: ConfigPatch) => {
     const a = required();
-    for (const role of ['compactor', 'subagent'] as const) {
-      const choice = patch[role];
-      // The models the settings page lists, matched by provider and ID apart: a model ID may contain a slash.
-      if (choice && !ctx.modelRegistry.getAvailable().some(m => m.provider === choice.provider && m.id === choice.model && getSupportedThinkingLevels(m).includes(choice.thinking)))
-        throw new Error(`${role}: ${choice.provider}/${choice.model} with thinking ${choice.thinking} is not offered by this Pi; it lists the models it is logged in to.`);
-    }
+    for (const role of ['compactor', 'subagent'] as const) if (patch[role]) checkModel(ctx, role, patch[role]);
     applyConfig(a.dir, a.config, patch);
   };
   /** Another app's import, through the profile socket: what /optchat import does, with the app's choices instead of the pickers. */
@@ -688,6 +689,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (importing || appImport) throw new Error('An import is already open in this profile.');
     if (action === 'import-discard') { discardImport(a.dir); status(ctx); return; }
     const selection = action === 'import-start' ? parseSelection(text) : undefined;
+    if (selection?.model) checkModel(ctx, 'import model', selection.model);
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     let answered = false;
     const answer = (error?: unknown) => { if (answered) return; answered = true; if (error === undefined) resolve(); else reject(error); };
@@ -743,11 +745,12 @@ export default function optchat(pi: ExtensionAPI) {
         signal.throwIfAborted();
         flush(); a.inbox.recover(a.memory); await checkpoints; await a.memory.close(); closed = true;
         signal.throwIfAborted();
-        job = prepareImport(a.dir, a.memory, plan.entries, plan.mode, plan.skipped);
+        job = prepareImport(a.dir, a.memory, plan.entries, plan.mode, plan.skipped, plan.model);
       }
       if (!job) return;
+      const model = job.model;
       if (!closed) { await a.memory.close(); closed = true; }
-      const compress = createCompressor(ctx.modelRegistry, () => a.config.compactor, { onUsage: message => {
+      const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
       }, limits: a.dir, accepted: () => a.config.summaryAcceptBytes });
       const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress), signal);

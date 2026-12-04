@@ -71,13 +71,14 @@ export function applyConfig(dir: string, config: ProfileConfig, patch: Partial<P
   saveConfig(dir, { ...config, ...patch });
   Object.assign(config, patch);
 }
-function modelChoice(value: unknown): value is ModelChoice {
-  return record(value) && typeof value.provider === 'string' && typeof value.model === 'string'
+export function isModelChoice(value: unknown): value is ModelChoice {
+  return record(value) && typeof value.provider === 'string' && value.provider.length > 0
+    && typeof value.model === 'string' && value.model.length > 0
     && THINKING.some(level => level === value.thinking);
 }
 export const loadConfig = (dir: string) => parseConfig(dir, JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')));
 function parseConfig(dir: string, value: unknown): ProfileConfig {
-  if (!record(value) || !modelChoice(value.compactor) || !modelChoice(value.subagent) || value.main !== undefined && !modelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
+  if (!record(value) || !isModelChoice(value.compactor) || !isModelChoice(value.subagent) || value.main !== undefined && !isModelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
   const { compactor, subagent, main } = value;
   try { return { compactor, subagent, ...main && { main }, ...readSettings(value) }; }
   catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
@@ -90,7 +91,7 @@ export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'main') throw new Error('The main model follows Pi: pick it there (RPC set_model), and Pi saves it to the profile.');
     if (key === 'compactor' || key === 'subagent') {
-      if (!modelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);
+      if (!isModelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);
       continue;
     }
     const setting = SETTING_KEYS.find(known => known === key);

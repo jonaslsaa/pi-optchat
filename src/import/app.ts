@@ -34,9 +34,9 @@ async function ask(profileDirectory: string, action: ImportAction, text?: string
  * or nothing is new. When the import ends (finished, paused or failed) that Pi starts a new session, as `/optchat import` does.
  */
 export async function startImport(profileDirectory: string, selection: ImportSelection) {
-  const { conversations, mode, chatgpt } = selection;
+  const { conversations, mode, chatgpt, model } = selection;
   // A ChatGPT conversation's contents stay out: the owner reads them from `chatgpt` again.
-  return ask(profileDirectory, 'import-start', JSON.stringify({ mode, chatgpt, conversations: conversations.map(({ exported: _, ...c }) => c) }));
+  return ask(profileDirectory, 'import-start', JSON.stringify({ mode, chatgpt, ...model !== undefined && { model }, conversations: conversations.map(({ exported: _, ...c }) => c) }));
 }
 
 /** Pauses the running import, resumes a paused or failed one, or discards a pending one, then reads the import back. With no Pi on the

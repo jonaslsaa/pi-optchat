@@ -171,7 +171,9 @@ test('updateConfig with no Pi on the profile writes config.json under its lock, 
     await assert.rejects(updateConfig(dir, { maxAgents: 0 }), /Max active agents must be a whole number of 1 or more/);
     assert.equal(readFileSync(file, 'utf8'), before, 'a refused change writes nothing');
     for (const [patch, reason] of [[{ groupReports: 'yes' }, /true or false/], [{ nope: 1 }, /Unknown setting: nope/], [{ main: subagent }, /main model follows Pi/],
-      [{ compactor: { provider: 'p', model: 'm', thinking: 'huge' } }, /compactor must be/], [[], /must be an object/]] as const)
+      [{ compactor: { provider: 'p', model: 'm', thinking: 'huge' } }, /compactor must be/],
+      [{ compactor: { provider: '', model: 'm', thinking: 'off' } }, /compactor must be/],
+      [{ subagent: { provider: 'p', model: '', thinking: 'off' } }, /subagent must be/], [[], /must be an object/]] as const)
       assert.throws(() => checkPatch(patch), reason);
     // Held by a Pi that takes no changes (pi -p serves no socket).
     const unlock = await lockProfile(dir, describeOwner({ profile: 'work', pid: 1, host: 'h', cwd: '/' }));

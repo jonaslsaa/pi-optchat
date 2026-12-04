@@ -1,6 +1,6 @@
-import { bytes } from '../core/memory.ts';
+import { bytes, head, NODE } from '../core/memory.ts';
 import { readMemory, type Memory } from '../memory.ts';
-import { memoryDirectory } from '../profiles.ts';
+import { isModelChoice, memoryDirectory, type ModelChoice } from '../profiles.ts';
 import { record } from '../core/cache.ts';
 import { readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
 import { deduplicate, type ImportMode } from './job.ts';
@@ -22,15 +22,20 @@ export async function select(memory: Memory, conversations: readonly Conversatio
   return { added: added.length, skipped, staged: withNotes(added), warnings };
 }
 
-export interface ImportEstimate { bytes: number; tokens: number; summaries: number }
-/** The text an import indexes (rebuild indexes the existing log again), as rough source tokens, and up to how many new summary nodes it builds. */
+export interface ImportEstimate { bytes: number; tokens: number; summaries: number; longLeaves: number }
+/** The text an import indexes (rebuild indexes the existing log again), as rough source tokens, up to how many new summary nodes it builds,
+ * and how many affected leaf entries exceed NODE bytes and need a compactor call. */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
   const affected = mode === 'rebuild' ? [...memory.entries(), ...staged] : staged;
-  const size = affected.reduce((n, e) => n + bytes(e.text), 0);
+  let size = 0, longLeaves = 0;
+  for (const e of affected) {
+    size += bytes(e.text);
+    if (bytes(`${head(e)}: ${e.text}`) > NODE) longLeaves++;
+  }
   let summaries = 0;
   for (let n = memory.root.length + staged.length; n > 0; n = Math.floor(n / 2)) summaries += n;
   if (mode === 'append') summaries -= memory.tree.size;
-  return { bytes: size, tokens: Math.ceil(size / 4), summaries };
+  return { bytes: size, tokens: Math.ceil(size / 4), summaries, longLeaves };
 }
 
 /** What importing `conversations` into a profile would bring, for an app's footer before anything starts. Reads the profile's memory and the
@@ -44,8 +49,9 @@ export async function previewImport(profileDirectory: string, conversations: rea
 export type ImportPreview = Awaited<ReturnType<typeof previewImport>>;
 
 /** An app's choice: conversations from one or several sources, in one run. `chatgpt` is the path `scanChatGPT` read, which the Pi that
- * runs the import reads again for the conversations' contents: they stay out of the request. */
-export interface ImportSelection { conversations: Conversation[]; mode: ImportMode; chatgpt?: string }
+ * runs the import reads again for the conversations' contents: they stay out of the request. `model` overrides the profile's compactor
+ * just for this import, without changing `config.json`. */
+export interface ImportSelection { conversations: Conversation[]; mode: ImportMode; chatgpt?: string; model?: ModelChoice }
 const isConversation = (c: unknown): c is Conversation => record(c) && SOURCES.some(s => s === c.source)
   && ['id', 'file', 'title', 'project', 'date'].every(k => typeof c[k] === 'string') && Number.isSafeInteger(c.size);
 /** An app's selection as the profile socket carries it, checked. */
@@ -53,13 +59,19 @@ export function parseSelection(text: string): ImportSelection {
   let value: unknown;
   try { value = JSON.parse(text); } catch { value = undefined; }
   if (!record(value) || !Array.isArray(value.conversations) || !value.conversations.every(isConversation)
-    || value.mode !== 'append' && value.mode !== 'rebuild' || value.chatgpt !== undefined && typeof value.chatgpt !== 'string') throw new Error('Invalid import selection');
-  return { conversations: value.conversations.map(({ source, id, file, title, project, date, size }) => ({ source, id, file, title, project, date, size })),
-    mode: value.mode, ...typeof value.chatgpt === 'string' && { chatgpt: value.chatgpt } };
+    || value.mode !== 'append' && value.mode !== 'rebuild'
+    || value.chatgpt !== undefined && typeof value.chatgpt !== 'string'
+    || value.model !== undefined && !isModelChoice(value.model)) throw new Error('Invalid import selection');
+  return {
+    conversations: value.conversations.map(({ source, id, file, title, project, date, size }) => ({ source, id, file, title, project, date, size })),
+    mode: value.mode,
+    ...typeof value.chatgpt === 'string' && { chatgpt: value.chatgpt },
+    ...value.model && { model: { provider: value.model.provider, model: value.model.model, thinking: value.model.thinking } },
+  };
 }
 /** What an app's selection stages in `memory`, as the terminal picker's would: refuses when nothing is new. ChatGPT conversations get
  * their contents from the export again; one no longer in it is left out. */
-export async function stageSelection(memory: Memory, { conversations, mode, chatgpt }: ImportSelection, signal?: AbortSignal) {
+export async function stageSelection(memory: Memory, { conversations, mode, chatgpt, model }: ImportSelection, signal?: AbortSignal) {
   let chosen = conversations;
   if (chosen.some(c => c.source === 'chatgpt')) {
     if (!chatgpt) throw new Error('ChatGPT conversations need the export path they were scanned from.');
@@ -68,5 +80,5 @@ export async function stageSelection(memory: Memory, { conversations, mode, chat
   }
   const { added, skipped, staged } = await select(memory, chosen, signal);
   if (!added) throw new Error(`Nothing new to import (${skipped} messages already present).`);
-  return { entries: staged, mode, skipped };
+  return { entries: staged, mode, skipped, ...model && { model } };
 }
