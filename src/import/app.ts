@@ -40,8 +40,8 @@ export async function startImport(profileDirectory: string, selection: ImportSel
   return model !== undefined ? askWithModel(profileDirectory, 'import-start-model', 'starting', payload) : ask(profileDirectory, 'import-start', payload);
 }
 
-/** An import with a model override uses its own actions, so an older Pi (<=0.12.9), which drops the override and would run on the profile's
- * compactor instead, closes the connection: it fails closed. */
+/** An import with a model override uses its own actions, so an older Pi, which would drop the override and run on the profile's compactor
+ * instead, closes the connection: it fails closed. `import-start-model` needs pi-optchat 0.12.10 or newer, `import-resume-model` 0.12.11. */
 async function askWithModel(profileDirectory: string, action: 'import-start-model' | 'import-resume-model', doing: string, text?: string) {
   try { return await ask(profileDirectory, action, text); }
   catch (error) {

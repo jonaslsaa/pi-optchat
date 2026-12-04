@@ -1,4 +1,4 @@
-import { bytes, cap, head, NODE, SOURCE, type Part } from '../core/memory.ts';
+import { bytes, cap, flat, head, NODE, SOURCE, type Part } from '../core/memory.ts';
 import { planImport } from '../core/import.ts';
 import { readMemory, type Memory } from '../memory.ts';
 import { isModelChoice, memoryDirectory, type ModelChoice } from '../profiles.ts';
@@ -26,22 +26,23 @@ export async function select(memory: Memory, conversations: readonly Conversatio
 export interface ImportEstimate { bytes: number; tokens: number; summaries: number; longLeaves: number; merges: number }
 /** The text an import sends the compactor (rebuild indexes the existing log again; each message at most SOURCE characters, as Memory
  * sends it), as rough source tokens, how many new summary nodes it builds, and how many of them call the compactor: `longLeaves`, unbuilt
- * messages over NODE bytes, and `merges`, unbuilt merges whose two lines joined exceed NODE bytes (shorter ones are kept as they are,
- * for free). A compactor's line is taken to be NODE bytes, about what it writes; retries add variance. */
+ * messages over NODE bytes, and `merges`, unbuilt merges whose two lines, flattened and joined, exceed NODE bytes (shorter ones are kept
+ * as they are, for free). A compactor's line is taken to be NODE bytes, about what it writes; retries add variance. */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
   const plan = planImport(memory.entries(), staged, mode, copyKey);
   if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
   // In append mode the existing tree stays: its nodes are free and their saved sizes feed the merges above them.
   const built = (part: Part) => mode === 'append' ? memory.node(part) : undefined;
   let size = 0, longLeaves = 0, merges = 0, summaries = 0;
-  // Each node's line bytes, level by level, as Memory.build() would leave them.
+  // Each node's line bytes, flattened as a merge sends them (saved sizes already are), level by level, as Memory.build() would leave them.
   let level = plan.entries.map(e => {
     const node = built({ l: 0, i: e.i });
     if (node) return node.size;
     summaries++;
     size += bytes(cap(e.text, SOURCE));
-    const source = bytes(`${head(e)}: ${e.text}`);
-    if (source <= NODE) return source;
+    // A message is at least as many bytes as characters: a long paste needs no encoding to be known long.
+    const source = e.text.length <= NODE && `${head(e)}: ${e.text}`;
+    if (source && bytes(source) <= NODE) return bytes(flat(source));
     longLeaves++;
     return NODE;
   });
@@ -50,6 +51,7 @@ export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode:
       const node = built({ l, i });
       if (node) return node.size;
       summaries++;
+      // A merge sends its halves' lines flattened, and the compactor keeps one within NODE bytes as it is.
       const source = level[2 * i] + 1 + level[2 * i + 1];
       if (source <= NODE) return source;
       merges++;

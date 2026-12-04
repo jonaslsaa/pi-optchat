@@ -16,6 +16,7 @@ import type { ImportedEntry } from '../src/import/sources.ts';
 import { estimate, parseSelection, select } from '../src/import/plan.ts';
 import { createProfile, describeOwner, loadConfig, lockProfile, memoryDirectory, profilePath, profileSocket, saveConfig, type ModelChoice } from '../src/profiles.ts';
 import { COMPACT } from '../src/core/prompts.ts';
+import { createCompressor as createCoreCompressor } from '../src/core/compactor.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
 
@@ -205,6 +206,36 @@ test('estimate counts the compactor calls Memory makes: short pairs join for fre
     assert.ok(hugeEstimate.bytes <= SOURCE && hugeEstimate.bytes > SOURCE - 100, `bytes ${hugeEstimate.bytes}`);
     assert.ok(Math.abs(hugeEstimate.bytes - bytes(leaf.source)) < 100);
     assert.equal(hugeEstimate.tokens, Math.ceil(hugeEstimate.bytes / 4));
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('estimate counts the provider calls of multiline messages, whose lines merges send flattened', async () => {
+  const dir = temp('oc-import-crlf-');
+  let provided = 0;
+  // The real compactor on a stub provider that answers with a NODE-byte line: it calls the provider only for a merge whose flattened
+  // source passes NODE bytes, though Memory hands it any whose raw source does.
+  const compress = createCoreCompressor({ retryable: () => false, model: () => ({
+    model: { id: 'compactor', name: 'compactor', api: 'openai-completions', provider: 'host', baseUrl: 'https://invalid.local', reasoning: false,
+      input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 1000 },
+    stream: model => {
+      provided++;
+      const stream = createAssistantMessageEventStream(), message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(NODE) }],
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
+      stream.push({ type: 'done', reason: 'stop', message }); stream.end();
+      return stream;
+    } }) });
+  const memory = new Memory(dir, compress);
+  try {
+    // Short Markdown messages with CRLF paragraph breaks: each break is 4 bytes raw and 1 flattened.
+    const staged: ImportedEntry[] = Array.from({ length: 256 }, (_, i) => ({ kind: i % 2 ? 'talk' : 'user',
+      text: Array.from({ length: 8 + i % 12 }, (_, k) => `p${k}`).join('\r\n\r\n'), date: new Date(Date.UTC(2026, 2, 1, 0, i)).toISOString(),
+      receipt: `import:${i}`, origin: { source: 'claude', conversation: 'c', message: String(i), title: 't' } }));
+    const predicted = estimate(memory, staged, 'append');
+    for (const e of staged) memory.append(e.kind, e.text, e.date, e.receipt, e.origin);
+    await memory.settle(undefined, 'tree');
+    assert.equal(predicted.longLeaves, 0);
+    assert.equal(predicted.merges, provided);
+    assert.ok(provided > 0 && provided < 127, `provider calls ${provided}`);
   } finally { await memory.close(); removeDir(dir); }
 });
 
