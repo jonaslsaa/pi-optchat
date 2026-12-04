@@ -1,4 +1,4 @@
-import { bytes, head, NODE } from '../core/memory.ts';
+import { bytes, cap, head, NODE, SOURCE, type Part } from '../core/memory.ts';
 import { planImport } from '../core/import.ts';
 import { readMemory, type Memory } from '../memory.ts';
 import { isModelChoice, memoryDirectory, type ModelChoice } from '../profiles.ts';
@@ -24,28 +24,38 @@ export async function select(memory: Memory, conversations: readonly Conversatio
 }
 
 export interface ImportEstimate { bytes: number; tokens: number; summaries: number; longLeaves: number; merges: number }
-const totalMerges = (n: number) => {
-  let merges = 0;
-  for (let count = Math.floor(n / 2); count > 0; count = Math.floor(count / 2)) merges += count;
-  return merges;
-};
-/** The text an import indexes (rebuild indexes the existing log again), as rough source tokens, how many new summary nodes it builds,
- * how many unbuilt leaves exceed NODE bytes (and need a compactor call), and how many internal merges it creates (`merges` are potential
- * compactor calls: pairs whose combined lines stay within NODE bytes skip compression, and retries add variance). */
+/** The text an import sends the compactor (rebuild indexes the existing log again; each message at most SOURCE characters, as Memory
+ * sends it), as rough source tokens, how many new summary nodes it builds, and how many of them call the compactor: `longLeaves`, unbuilt
+ * messages over NODE bytes, and `merges`, unbuilt merges whose two lines joined exceed NODE bytes (shorter ones are kept as they are,
+ * for free). A compactor's line is taken to be NODE bytes, about what it writes; retries add variance. */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
   const plan = planImport(memory.entries(), staged, mode, copyKey);
   if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
-  let size = 0, longLeaves = 0;
-  for (const e of plan.entries) {
-    if (mode === 'append' && e.i < plan.kept && memory.node({ l: 0, i: e.i })) continue;
-    size += bytes(e.text);
-    if (bytes(`${head(e)}: ${e.text}`) > NODE) longLeaves++;
+  // In append mode the existing tree stays: its nodes are free and their saved sizes feed the merges above them.
+  const built = (part: Part) => mode === 'append' ? memory.node(part) : undefined;
+  let size = 0, longLeaves = 0, merges = 0, summaries = 0;
+  // Each node's line bytes, level by level, as Memory.build() would leave them.
+  let level = plan.entries.map(e => {
+    const node = built({ l: 0, i: e.i });
+    if (node) return node.size;
+    summaries++;
+    size += bytes(cap(e.text, SOURCE));
+    const source = bytes(`${head(e)}: ${e.text}`);
+    if (source <= NODE) return source;
+    longLeaves++;
+    return NODE;
+  });
+  for (let l = 1; level.length > 1; l++) {
+    level = Array.from({ length: Math.floor(level.length / 2) }, (_, i) => {
+      const node = built({ l, i });
+      if (node) return node.size;
+      summaries++;
+      const source = level[2 * i] + 1 + level[2 * i + 1];
+      if (source <= NODE) return source;
+      merges++;
+      return NODE;
+    });
   }
-  const total = plan.entries.length;
-  let builtMerges = 0;
-  if (mode === 'append') for (const node of memory.tree.values()) if (node.l > 0) builtMerges++;
-  const merges = totalMerges(total) - builtMerges;
-  const summaries = total + totalMerges(total) - (mode === 'append' ? memory.tree.size : 0);
   return { bytes: size, tokens: Math.ceil(size / 4), summaries, longLeaves, merges };
 }
 

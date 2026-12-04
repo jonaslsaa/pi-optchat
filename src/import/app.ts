@@ -1,7 +1,7 @@
 import { record } from '../core/cache.ts';
 import { connectWindow, type ImportAction } from '../window-client.ts';
 import { lockProfile, ProfileBusyError, profileOwner } from '../profiles.ts';
-import { discardImport, readImport } from './job.ts';
+import { discardImport, pendingImport, readImport } from './job.ts';
 import type { ImportSelection } from './plan.ts';
 
 // Another app's import, through the Pi that owns the profile: it alone may write the profile, and only it has the compactor. Pi-free.
@@ -36,13 +36,17 @@ async function ask(profileDirectory: string, action: ImportAction, text?: string
 export async function startImport(profileDirectory: string, selection: ImportSelection) {
   const { conversations, mode, chatgpt, model } = selection;
   // A ChatGPT conversation's contents stay out: the owner reads them from `chatgpt` again.
-  // An explicit model override uses a newer action so an older Pi (<=0.12.9) closes the connection instead of silently running on config.compactor.
-  const action: ImportAction = model !== undefined ? 'import-start-model' : 'import-start';
   const payload = JSON.stringify({ mode, chatgpt, ...model !== undefined && { model }, conversations: conversations.map(({ exported: _, ...c }) => c) });
-  try { return await ask(profileDirectory, action, payload); }
+  return model !== undefined ? askWithModel(profileDirectory, 'import-start-model', 'starting', payload) : ask(profileDirectory, 'import-start', payload);
+}
+
+/** An import with a model override uses its own actions, so an older Pi (<=0.12.9), which drops the override and would run on the profile's
+ * compactor instead, closes the connection: it fails closed. */
+async function askWithModel(profileDirectory: string, action: 'import-start-model' | 'import-resume-model', doing: string, text?: string) {
+  try { return await ask(profileDirectory, action, text); }
   catch (error) {
-    if (action === 'import-start-model' && error instanceof Error && error.message === 'Connection to the original Pi window was lost')
-      throw new Error('The Pi holding this profile closed the connection before starting the import. It may run an older pi-optchat that does not support per-import model overrides. Update pi-optchat and restart that session.', { cause: error });
+    if (error instanceof Error && error.message === 'Connection to the original Pi window was lost')
+      throw new Error(`The Pi holding this profile closed the connection before ${doing} the import. It may run an older pi-optchat that does not support per-import model overrides. Update pi-optchat and restart that session.`, { cause: error });
     throw error;
   }
 }
@@ -61,5 +65,6 @@ export async function controlImport(profileDirectory: string, action: 'pause' | 
   }
   // A holder that doesn't answer still counts as one.
   if (action === 'pause' && !await profileOwner(profileDirectory).catch(() => true)) return readImport(profileDirectory);
+  if (action === 'resume' && pendingImport(profileDirectory)?.model) return askWithModel(profileDirectory, 'import-resume-model', 'resuming');
   return ask(profileDirectory, `import-${action}`);
 }

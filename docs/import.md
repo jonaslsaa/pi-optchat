@@ -30,7 +30,7 @@ Nothing is classified as work or personal for you.
 
 ## Cost
 
-The preview shows rough source tokens along with the counts of new summary nodes (`summaries`), unbuilt leaves over 512 bytes (`longLeaves`), and unbuilt internal merges (`merges`). Each compactor call also sends the memory view as (mostly cached) context, so actual spend depends on caching and model pricing. `merges` are potential model calls: pairs whose combined lines stay within 512 bytes skip compression, and retries add variance.
+The preview shows rough source tokens (each message counted up to the 100,000 characters a summarizer is sent) along with the counts of new summary nodes (`summaries`), unbuilt leaves over 512 bytes (`longLeaves`), and the unbuilt internal merges that call the compactor (`merges`): a pair whose two lines joined stay within 512 bytes is kept as it is, for free, so short messages share calls. The preview takes a compactor's line to be 512 bytes, about what it writes, and the existing tree's lines at their saved sizes. Each compactor call also sends the memory view as (mostly cached) context, so actual spend depends on caching and model pricing; retries add variance.
 
 ## What gets imported
 
