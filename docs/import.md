@@ -30,7 +30,7 @@ Nothing is classified as work or personal for you.
 
 ## Cost
 
-The preview shows a rough token estimate. This is not a price quote: a big import costs about 3x that estimate in compactor input, because every message is summarized and then re-read in merges, each with the memory view as (mostly cached) context.
+The preview shows rough source tokens along with the counts of new summary nodes (`summaries`), unbuilt leaves over 512 bytes (`longLeaves`), and unbuilt internal merges (`merges`). Each compactor call also sends the memory view as (mostly cached) context, so actual spend depends on caching and model pricing. `merges` are potential model calls: pairs whose combined lines stay within 512 bytes skip compression, and retries add variance.
 
 ## What gets imported
 

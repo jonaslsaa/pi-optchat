@@ -1,8 +1,9 @@
 import { bytes, head, NODE } from '../core/memory.ts';
+import { planImport } from '../core/import.ts';
 import { readMemory, type Memory } from '../memory.ts';
 import { isModelChoice, memoryDirectory, type ModelChoice } from '../profiles.ts';
 import { record } from '../core/cache.ts';
-import { readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
+import { copyKey, readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
 import { deduplicate, type ImportMode } from './job.ts';
 
 // What choosing an import computes, for Pi's terminal picker and for another app through pi-optchat/files. Pi-free.
@@ -22,24 +23,33 @@ export async function select(memory: Memory, conversations: readonly Conversatio
   return { added: added.length, skipped, staged: withNotes(added), warnings };
 }
 
-export interface ImportEstimate { bytes: number; tokens: number; summaries: number; longLeaves: number }
-/** The text an import indexes (rebuild indexes the existing log again), as rough source tokens, up to how many new summary nodes it builds,
- * and how many affected leaf entries exceed NODE bytes and need a compactor call. */
+export interface ImportEstimate { bytes: number; tokens: number; summaries: number; longLeaves: number; merges: number }
+const totalMerges = (n: number) => {
+  let merges = 0;
+  for (let count = Math.floor(n / 2); count > 0; count = Math.floor(count / 2)) merges += count;
+  return merges;
+};
+/** The text an import indexes (rebuild indexes the existing log again), as rough source tokens, how many new summary nodes it builds,
+ * how many unbuilt leaves exceed NODE bytes (and need a compactor call), and how many internal merges it creates (`merges` are potential
+ * compactor calls: pairs whose combined lines stay within NODE bytes skip compression, and retries add variance). */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
-  const affected = mode === 'rebuild' ? [...memory.entries(), ...staged] : staged;
-  let size = 0, longLeaves = 0;
-  for (const e of affected) {
-    size += bytes(e.text);
+  const plan = planImport(memory.entries(), staged, mode, copyKey);
+  if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
+  let longLeaves = 0;
+  for (const e of plan.entries) {
+    if (mode === 'append' && e.i < plan.kept && memory.node({ l: 0, i: e.i })) continue;
     if (bytes(`${head(e)}: ${e.text}`) > NODE) longLeaves++;
   }
-  let summaries = 0;
-  for (let n = memory.root.length + staged.length; n > 0; n = Math.floor(n / 2)) summaries += n;
-  if (mode === 'append') summaries -= memory.tree.size;
-  return { bytes: size, tokens: Math.ceil(size / 4), summaries, longLeaves };
+  const total = plan.entries.length;
+  let builtMerges = 0;
+  if (mode === 'append') for (const node of memory.tree.values()) if (node.l > 0) builtMerges++;
+  const merges = totalMerges(total) - builtMerges;
+  const summaries = total + totalMerges(total) - (mode === 'append' ? memory.tree.size : 0);
+  return { bytes: plan.inputBytes, tokens: Math.ceil(plan.inputBytes / 4), summaries, longLeaves, merges };
 }
 
 /** What importing `conversations` into a profile would bring, for an app's footer before anything starts. Reads the profile's memory and the
- * sources, writes nothing. A big import costs about 3x `tokens` in compactor input (docs/import.md, Cost). */
+ * sources, writes nothing (docs/import.md, Cost). */
 export async function previewImport(profileDirectory: string, conversations: readonly Conversation[], signal?: AbortSignal) {
   const memory = await readMemory(memoryDirectory(profileDirectory));
   const { added, skipped, staged, warnings } = await select(memory, conversations, signal);

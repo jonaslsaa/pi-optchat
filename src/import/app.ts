@@ -36,7 +36,15 @@ async function ask(profileDirectory: string, action: ImportAction, text?: string
 export async function startImport(profileDirectory: string, selection: ImportSelection) {
   const { conversations, mode, chatgpt, model } = selection;
   // A ChatGPT conversation's contents stay out: the owner reads them from `chatgpt` again.
-  return ask(profileDirectory, 'import-start', JSON.stringify({ mode, chatgpt, ...model !== undefined && { model }, conversations: conversations.map(({ exported: _, ...c }) => c) }));
+  // An explicit model override uses a newer action so an older Pi (<=0.12.9) closes the connection instead of silently running on config.compactor.
+  const action: ImportAction = model !== undefined ? 'import-start-model' : 'import-start';
+  const payload = JSON.stringify({ mode, chatgpt, ...model !== undefined && { model }, conversations: conversations.map(({ exported: _, ...c }) => c) });
+  try { return await ask(profileDirectory, action, payload); }
+  catch (error) {
+    if (action === 'import-start-model' && error instanceof Error && error.message === 'Connection to the original Pi window was lost')
+      throw new Error('The Pi holding this profile closed the connection before starting the import. It may run an older pi-optchat that does not support per-import model overrides. Update pi-optchat and restart that session.', { cause: error });
+    throw error;
+  }
 }
 
 /** Pauses the running import, resumes a paused or failed one, or discards a pending one, then reads the import back. With no Pi on the

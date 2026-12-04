@@ -70,8 +70,8 @@ export async function chooseImport(ctx: ImportUI, profile: string, memory: Memor
     if (!selected) return;
     mode = selected.startsWith('Rebuild') ? 'rebuild' : 'append';
   }
-  const { bytes: inputBytes, tokens, summaries: nodes } = estimate(memory, staged, mode);
-  const preview = `${profile} · ${mode}\n${source === 'claude-memory' ? 'Each memory file as one note, marked [IMP <day>]; MEMORY.md indexes excluded.' : 'User messages and final replies, marked [IMP <day>], one note per conversation; tool activity excluded.'}\n${conversations.length} ${unit} selected · ${added} new ${source === 'claude-memory' ? 'notes' : 'messages'} · ${skipped} duplicates skipped\n${size(inputBytes)} text to index (~${tokens.toLocaleString()} source tokens; rough estimate)\nCompactor: ${model}\nUp to ${nodes} new summary nodes; small nodes need no model call. A big import costs about 3x the source tokens in compactor input, plus cached context and retries.\nChatting in this profile pauses until completion or discard. You can pause and resume compression. The previous memory is retained.`;
+  const { bytes: inputBytes, tokens, summaries: nodes, longLeaves, merges } = estimate(memory, staged, mode);
+  const preview = `${profile} · ${mode}\n${source === 'claude-memory' ? 'Each memory file as one note, marked [IMP <day>]; MEMORY.md indexes excluded.' : 'User messages and final replies, marked [IMP <day>], one note per conversation; tool activity excluded.'}\n${conversations.length} ${unit} selected · ${added} new ${source === 'claude-memory' ? 'notes' : 'messages'} · ${skipped} duplicates skipped\n${size(inputBytes)} text to index (~${tokens.toLocaleString()} source tokens; rough estimate)\nCompactor: ${model}\nUp to ${nodes} new summary nodes (${longLeaves} long leaves + up to ${merges} merges; short nodes within 512 bytes need no model call, plus cached context and retries).\nChatting in this profile pauses until completion or discard. You can pause and resume compression. The previous memory is retained.`;
   if (!await ctx.ui.confirm('Start import?', preview, { signal })) return;
   return { entries: staged, mode, skipped };
 }

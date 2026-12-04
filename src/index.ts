@@ -688,7 +688,9 @@ export default function optchat(pi: ExtensionAPI) {
     }
     if (importing || appImport) throw new Error('An import is already open in this profile.');
     if (action === 'import-discard') { discardImport(a.dir); status(ctx); return; }
-    const selection = action === 'import-start' ? parseSelection(text) : undefined;
+    const starting = action === 'import-start' || action === 'import-start-model';
+    const selection = starting ? parseSelection(text) : undefined;
+    if (action === 'import-start-model' && !selection?.model) throw new Error('Invalid import selection');
     if (selection?.model) checkModel(ctx, 'import model', selection.model);
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     let answered = false;
@@ -741,7 +743,10 @@ export default function optchat(pi: ExtensionAPI) {
       let job = pendingImport(a.dir);
       const plan = await start.choose(job, signal);
       if (!plan) return;
-      if (plan !== 'resume') {
+      if (plan === 'resume') {
+        if (job?.model) checkModel(ctx, 'import model', job.model);
+      } else {
+        if (plan.model) checkModel(ctx, 'import model', plan.model);
         signal.throwIfAborted();
         flush(); a.inbox.recover(a.memory); await checkpoints; await a.memory.close(); closed = true;
         signal.throwIfAborted();
