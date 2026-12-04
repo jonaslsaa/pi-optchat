@@ -133,18 +133,20 @@ test('estimate and previewImport match staging for longLeaves, merges, unbuilt l
     const stagedJob = prepareImport(extendProfile, extendMem, extendedStaged.staged, 'append');
     assert.equal(stagedJob?.total, 4, 'staged job total matches preview (duplicate note dropped)');
 
-    // Appending a tiny message onto existing unsummarized long entries counts those unbuilt leaves and merges in append mode.
+    // Appending a tiny message onto existing unsummarized long entries counts those unbuilt leaves, their bytes/tokens, and merges in append mode.
     createProfile('unbuilt');
     const unbuiltProfile = profilePath('unbuilt');
+    const firstUnsummarized = long('first unsummarized'), secondUnsummarized = long('second unsummarized');
     lines(join(unbuiltProfile, 'main/2026-03-01.jsonl'), [
-      { i: 0, kind: 'user', text: long('first unsummarized'), date: '2026-03-01T00:00:00.000Z' },
-      { i: 1, kind: 'talk', text: long('second unsummarized'), date: '2026-03-01T00:01:00.000Z' },
+      { i: 0, kind: 'user', text: firstUnsummarized, date: '2026-03-01T00:00:00.000Z' },
+      { i: 1, kind: 'talk', text: secondUnsummarized, date: '2026-03-01T00:01:00.000Z' },
     ]);
     const unbuiltMem = await readMemory(unbuiltProfile);
     assert.equal(unbuiltMem.tree.size, 0);
     const tiny = [{ kind: 'user' as const, text: 'hi', date: '2026-03-02T00:00:00.000Z', receipt: 'import:tiny' }];
-    assert.deepEqual(estimate(unbuiltMem, tiny, 'append'), { bytes: 2, tokens: 1, summaries: 4, longLeaves: 2, merges: 1 });
-    assert.deepEqual([estimate(unbuiltMem, tiny, 'rebuild').summaries, estimate(unbuiltMem, tiny, 'rebuild').longLeaves, estimate(unbuiltMem, tiny, 'rebuild').merges], [4, 2, 1]);
+    const unbuiltBytes = bytes(firstUnsummarized) + bytes(secondUnsummarized) + 2;
+    assert.deepEqual(estimate(unbuiltMem, tiny, 'append'), { bytes: unbuiltBytes, tokens: Math.ceil(unbuiltBytes / 4), summaries: 4, longLeaves: 2, merges: 1 });
+    assert.deepEqual(estimate(unbuiltMem, tiny, 'rebuild'), { bytes: unbuiltBytes, tokens: Math.ceil(unbuiltBytes / 4), summaries: 4, longLeaves: 2, merges: 1 });
 
     // claude-memory: each memory file is one note (no extra conversation wrapper note).
     createProfile('mem-only');

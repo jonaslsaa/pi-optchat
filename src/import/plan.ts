@@ -35,9 +35,10 @@ const totalMerges = (n: number) => {
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
   const plan = planImport(memory.entries(), staged, mode, copyKey);
   if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
-  let longLeaves = 0;
+  let size = 0, longLeaves = 0;
   for (const e of plan.entries) {
     if (mode === 'append' && e.i < plan.kept && memory.node({ l: 0, i: e.i })) continue;
+    size += bytes(e.text);
     if (bytes(`${head(e)}: ${e.text}`) > NODE) longLeaves++;
   }
   const total = plan.entries.length;
@@ -45,7 +46,7 @@ export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode:
   if (mode === 'append') for (const node of memory.tree.values()) if (node.l > 0) builtMerges++;
   const merges = totalMerges(total) - builtMerges;
   const summaries = total + totalMerges(total) - (mode === 'append' ? memory.tree.size : 0);
-  return { bytes: plan.inputBytes, tokens: Math.ceil(plan.inputBytes / 4), summaries, longLeaves, merges };
+  return { bytes: size, tokens: Math.ceil(size / 4), summaries, longLeaves, merges };
 }
 
 /** What importing `conversations` into a profile would bring, for an app's footer before anything starts. Reads the profile's memory and the

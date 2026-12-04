@@ -163,7 +163,7 @@ Pick the destination profile, then run `/optchat import`.
 1. **Source**: Claude Code, Claude Code memories, Codex, Pi / OMP, or a ChatGPT export (ZIP, folder, or `conversations.json`). Scanning is local and makes no model calls.
 2. **Select**: for the local sources, pick projects (busiest first), optionally filter by start date, then take all conversations or pick some.
 3. **Mode** (only if the profile already has history): **Append** keeps existing summaries and adds the import (faster, cheaper); **Rebuild by conversation start date** regenerates the whole tree.
-4. **Preview**: destination, new and duplicate counts, text size, rough token estimate, and compactor. A big import costs about 3x that estimate in compactor input.
+4. **Preview**: destination, new and duplicate counts, text size, rough token estimate, summary/merge counts, and compactor.
 
 - Only user messages and final assistant replies come in, with original dates, one note per conversation, marked `[IMP <day>]` so old requests are not treated as new instructions. Tool calls, reasoning and file bytes are left out.
 - Re-importing skips messages already present.
