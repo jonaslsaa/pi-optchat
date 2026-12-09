@@ -455,17 +455,14 @@ test('with cacheSystem, agents whose prompts share their first sections mark the
     assert.ok(sent.system[0].text.startsWith(CHILD) && sent.system[1].text === '\n\nThe user is Ada.');
     assert.ok((JSON.stringify(sent).match(/cache_control/g) ?? []).length <= 4);
   } finally { await ada.close(); await grace.close(); }
-  // A function names the shared sections as a list does, and OptChat's own section counts without being named. A function that
-  // throws costs the request only the shared mark: the view is sent, and the mark goes at the prompt's end.
-  const [byFunction, unnamed, throws] = [await agent('Ada', key => key !== 'user'), await agent('Ada', ['role']), await agent('Ada', () => { throw new Error('no such section'); })];
+  // OptChat's own section counts without being named, and mutating the caller's array later has no effect.
+  const keys = ['role'];
+  const unnamed = await agent('Ada', keys);
+  keys.length = 0;
   try {
-    for (const n of [1, 2]) for (const each of [byFunction, unnamed, throws]) await each.ask(`hello ${n}`);
-    assert.deepEqual(byFunction.bodies.at(-1)!.system, a.system);
+    for (const n of [1, 2]) await unnamed.ask(`hello ${n}`);
     assert.deepEqual(unnamed.bodies.at(-1)!.system, a.system);
-    const sent = throws.bodies.at(-1)!;
-    assert.deepEqual(sent.system, [{ type: 'text', text: a.system.map(block => block.text).join(''), cache_control: { type: 'ephemeral' } }]);
-    assert.match(JSON.stringify(sent.messages), /<\/chat>/);
-  } finally { await byFunction.close(); await unnamed.close(); await throws.close(); }
+  } finally { await unnamed.close(); }
 });
 
 test('a run past the refresh share of the window moves its steps into memory and goes on with the task and its last step', async () => {

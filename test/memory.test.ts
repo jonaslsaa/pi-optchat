@@ -341,6 +341,11 @@ test('a mark on the system prompt takes the place of the view mark 40 blocks bac
   assert.ok([4, 100, 160].every(found) && !found(240), 'the next call finds the last one\'s view after up to 40 blocks of new lines');
   const unended = cachePayload(payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), { system: true, end: false }) as ReturnType<typeof payload>;
   assert.deepEqual(unended.messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 42, pieces - 22, pieces - 2], 'with no mark at the end, the view keeps its three');
+  for (const empty of [undefined, '', [{ type: 'text', text: '' }]]) {
+    const out = cachePayload({ ...payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), system: structuredClone(empty) }, { system: true }) as { system?: unknown; messages: [{ content: { cache_control?: unknown }[] }] };
+    assert.deepEqual(out.system, empty, 'missing or empty system prompt is left untouched, never marked');
+    assert.deepEqual(out.messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 42, pieces - 22, pieces - 2, out.messages[0].content.length - 1], 'view keeps all three marks when no system mark is placed');
+  }
   const plain = payload([{ type: 'text', text: 'no view here' }]);
   assert.deepEqual(cachePayload(structuredClone(plain), { system: 'sys' }), plain);
 });

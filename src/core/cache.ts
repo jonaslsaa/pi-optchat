@@ -93,10 +93,13 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
  * block of its own. The split leaves the prompt's text as it was, and the cache reads a prefix block by block, so requests
  * whose prompts start with the same text share the entry that ends there. */
 function systemBlock(payload: Record<string, unknown>, shared: true | string) {
-  if (typeof payload.system === 'string') payload.system = [{ type: 'text', text: payload.system }];
+  if (typeof payload.system === 'string') {
+    if (!payload.system) return undefined;
+    payload.system = [{ type: 'text', text: payload.system }];
+  }
   if (!Array.isArray(payload.system)) return undefined;
   const blocks: unknown[] = payload.system, last = blocks.at(-1);
-  if (!record(last)) return undefined;
+  if (!record(last) || (typeof last.text === 'string' && !last.text)) return undefined;
   if (shared === true || typeof last.text !== 'string' || last.text === shared || !last.text.startsWith(shared)) return last;
   const head = { ...last, text: shared };
   blocks.splice(-1, 1, head, { ...last, text: last.text.slice(shared.length) });
