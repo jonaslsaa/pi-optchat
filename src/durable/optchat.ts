@@ -53,6 +53,15 @@ export interface OptChatOptions {
    * view, and after a restart, so it may be called more than once per context: keep it cheap. Never logged, so the model sees only
    * the latest; label it as current ("Now: …"). If it throws, the request goes without it. */
   afterView?: (ctx: Context) => string | undefined | Promise<string | undefined>;
+  /** Marks the system prompt for Anthropic's cache as well as the view, in every conversation that selects the extension. The
+   * tools and the prompt then have a cache entry of their own, which a request reads when the view's is out of reach: the
+   * conversation is new, a merge rewrote the view, or the provider answers from more than one cache (a multi-region endpoint).
+   * `true` marks the end of the prompt. A list of section keys marks the end of the prompt's leading sections that are in the
+   * list, for an app whose conversations share their first sections and differ in later ones (a user's name, a tenant's data):
+   * put the shared sections first, OptChat's own (`optchat`) among them, and the conversations read one another's entry for the
+   * tools and those sections. Off by default: it takes one of the view's marks, so a turn then reads the last one's view after
+   * up to 160 new lines, not 240. */
+  cacheSystem?: boolean | readonly string[];
 }
 
 /** OptChat's memory for one Pi Durable conversation. Install `extension` in the registry Harness.open gets, then `attach` the opened
@@ -60,7 +69,7 @@ export interface OptChatOptions {
  * never sees Pi's older transcript. When the conversation goes idle, OptChat resets Pi's context and a background task logs what the
  * reset ended into memory and builds its summaries; Pi Durable runs that task, and wakes the Durable Object for it after an eviction.
  * Turn Pi's own compaction off (`settings.compaction.enabled: false`); the extension also declines any that starts. */
-export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, prompt, search = false, previousExchangeBytes = 16_000, refreshAt = 0.3, afterView }: OptChatOptions) {
+export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, prompt, search = false, previousExchangeBytes = 16_000, refreshAt = 0.3, afterView, cacheSystem = false }: OptChatOptions) {
   const attached = attachment('OptChat'), opened = attached.get;
   /** The Pi entry logging resumes after: messages before the context's head are logged, the rest are sent as they are. On open it is
    * the one before the newest entry in memory, which is read again: a restart may have cut it off between its records (an answer
@@ -201,16 +210,33 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
     if (cut && await logThrough(cut.entry.id)) keep = cut.i;
     return { system: messages.slice(0, at), previous: shared.previous, run: keep ? refreshedRun(own, keep, TURN_REFRESHED) : whole, view: shared.view };
   };
+  /** The shared start of a conversation's system prompt, kept from its request's messages until its answer: the hook that marks
+   * the request's body sees only the body. */
+  const sharedPrompts = new Map<ConversationId, string>();
+  const sharedSections = Array.isArray(cacheSystem) ? new Set<string>(cacheSystem) : undefined;
+  /** pi-ai sends the first system message as the prompt: its content, then its sections in order, a blank line between them
+   * (its getSystemMessageText). Should pi-ai write it another way, the prompt no longer starts with this text and cachePayload
+   * marks its end. */
+  const sharedPrompt = ([first]: readonly Message[]) => {
+    if (!sharedSections || first?.role !== 'system') return undefined;
+    const sections = Object.entries(first.sections ?? {}), end = sections.findIndex(([key]) => !sharedSections.has(key));
+    if (!end) return undefined;
+    return [textContent(first.content), ...sections.slice(0, end < 0 ? sections.length : end).map(([, text]) => text ?? '')].filter(Boolean).join('\n\n');
+  };
   const beforeRequest: GenerationHooks['beforeRequest'] = async (request, api, ctx) => {
+    const shared = sharedPrompt(request.messages);
+    if (shared) sharedPrompts.set(api.conversationId, shared);
     if (api.conversationId !== id) return undefined;
     const { system, previous, run, view } = await compose(ctx, { messages: request.messages, models: api.models });
     // Images go back in last, into only what is sent: a refresh drops older steps' refs unread.
     return system.length < request.messages.length ? { messages: withView(await restore(memory.store, [...system, ...previous, ...run]), view) } : undefined;
   };
   /** OptChat's cache marks on every Anthropic request body, a child's too: in blocks of 4 lines, so a view that grows at its end is
-   * read from the cache (pi-ai's own marks miss it). A request without a view keeps pi-ai's marks. */
-  const beforeProviderRequest: GenerationHooks['beforeProviderRequest'] = ({ model, payload }) =>
-    model.api === 'anthropic-messages' ? { payload: cachePayload(payload) } : undefined;
+   * read from the cache (pi-ai's own marks miss it), and on the system prompt when `cacheSystem` asks. A request without a view
+   * keeps pi-ai's marks. */
+  const beforeProviderRequest: GenerationHooks['beforeProviderRequest'] = ({ model, payload }, api) =>
+    model.api === 'anthropic-messages' ? { payload: cachePayload(payload, { system: sharedPrompts.get(api.conversationId) ?? !!cacheSystem }) } : undefined;
+  const afterResponse: GenerationHooks['afterResponse'] = (_answer, api) => void sharedPrompts.delete(api.conversationId);
 
   const Remember = defineTask<Record<string, never>, { phase: 'remember' }, null>({
     name: 'optchat.remember', version: 1,
@@ -264,7 +290,7 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
       name: 'optchat',
       tools,
       sections: [section('optchat', ({ conversationId }) => conversationId === id ? text : childPrompt, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
+      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest, afterResponse }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
       tasks: [Remember],
     }),
     /** The first input of a child conversation that sees OptChat's memory as the conversation's next request would: the view (with

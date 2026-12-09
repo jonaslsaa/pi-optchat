@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configure, createRegistry, defineExtension, defineTool, Harness, type ConversationId, type Extension } from '@earendil-works/pi-durable';
+import { configure, createRegistry, defineExtension, defineTool, Harness, section, type ConversationId, type Extension } from '@earendil-works/pi-durable';
 import { Type } from 'typebox';
 import { SqliteStorage } from '@earendil-works/pi-durable/storage/sqlite';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
@@ -27,9 +27,9 @@ const text = (content: unknown) => typeof content === 'string' ? content
 /** `importing` builds an import's summaries (`compress` by default). With `fetch`, the agent talks to pi-ai's real Anthropic provider,
  * which builds each request body as for Anthropic and sends it through `fetch` (`replies` go unused). */
 async function open(file: string, replies: FauxResponseStep[], compress: Compressor = async ({ part }) => `line ${part.l}/${part.i}`,
-  { contextWindow, images, importing = compress, afterView, search, extensions = () => [], fetch }:
+  { contextWindow, images, importing = compress, afterView, search, cacheSystem, extensions = () => [], fetch }:
     { contextWindow?: number; importing?: Compressor; extensions?: (chat: ReturnType<typeof optchat>) => Extension[]; fetch?: typeof globalThis.fetch }
-    & SqliteStoreOptions & Pick<OptChatOptions, 'afterView' | 'search'> = {}) {
+    & SqliteStoreOptions & Pick<OptChatOptions, 'afterView' | 'search' | 'cacheSystem'> = {}) {
   const sync = new DatabaseSync(file), db = new NodeSqliteDatabase(sync);
   const faux = fauxProvider(contextWindow ? { models: [{ id: 'small', contextWindow }] } : {});
   const models = createModels({ authContext: { env: async name => name === 'ANTHROPIC_API_KEY' ? 'test' : undefined, fileExists: async () => false } });
@@ -48,7 +48,7 @@ async function open(file: string, replies: FauxResponseStep[], compress: Compres
   }));
   const query: Read = (sql, ...params) => sync.prepare(sql).iterate(...params);
   const memory = await openMemory(new SqliteStore(db, query, { images }), compress);
-  const memoryExtension = optchat({ memory, afterView, search });
+  const memoryExtension = optchat({ memory, afterView, search, cacheSystem });
   // Resolves when an import goes live, and rejects when a task fails, so a failed import doesn't leave a test waiting.
   let activate = () => {}, fault = (_: unknown) => {};
   const activated = new Promise<void>((resolve, reject) => { activate = resolve; fault = reject; });
@@ -392,21 +392,22 @@ test('a step a refresh dropped has its image read once more, for its summary, no
   } finally { await agent.close(); }
 });
 
-test('an Anthropic request carries the cache marks on the view', async () => {
-  type Block = { text?: string; cache_control?: unknown };
-  const bodies: { messages: { content: string | Block[] }[] }[] = [];
-  // A one-word Anthropic reply, as server-sent events.
-  const events = [
+// A one-word Anthropic reply, as server-sent events.
+const anthropicReply = [
     { type: 'message_start', message: { id: 'msg', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
     { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
     { type: 'content_block_stop', index: 0 },
     { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
     { type: 'message_stop' },
-  ].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+
+test('an Anthropic request carries the cache marks on the view', async () => {
+  type Block = { text?: string; cache_control?: unknown };
+  const bodies: { messages: { content: string | Block[] }[] }[] = [];
   const agent = await open(file(), [], undefined, { fetch: async (_url, init) => {
     bodies.push(JSON.parse(String(init?.body)));
-    return new Response(events, { headers: { 'content-type': 'text/event-stream' } });
+    return new Response(anthropicReply, { headers: { 'content-type': 'text/event-stream' } });
   } });
   try {
     // The third request's view holds the first two runs: its first block of 4 lines, `<chat>` and 3 of them, is marked.
@@ -420,6 +421,38 @@ test('an Anthropic request carries the cache marks on the view', async () => {
     assert.equal(bodies.length, 4);
     assert.deepEqual(view(), marked);
   } finally { await agent.close(); }
+});
+
+test('with cacheSystem, agents whose prompts share their first sections mark the end of those sections, and a child does too', async () => {
+  type Block = { text: string; cache_control?: unknown };
+  const agent = async (user: string) => {
+    const bodies: { system: Block[]; messages: { content: string | Block[] }[] }[] = [];
+    const opened = await open(file(), [], undefined, {
+      cacheSystem: ['optchat', 'role'],
+      extensions: () => [defineExtension({ name: 'app', sections: [section('role', () => 'You answer in one word.', { tag: false }), section('user', () => `The user is ${user}.`, { tag: false })] })],
+      fetch: async (_url, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Response(anthropicReply, { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    return { ...opened, bodies };
+  };
+  const [ada, grace] = [await agent('Ada'), await agent('Grace')];
+  try {
+    for (const n of [1, 2]) { await ada.ask(`hello ${n}`); await grace.ask(`hi ${n}`); }
+    const [a, g] = [ada.bodies.at(-1)!, grace.bodies.at(-1)!];
+    assert.deepEqual(a.system.map(block => 'cache_control' in block), [true, false]);
+    assert.match(a.system[0].text, /You answer in one word\.$/);
+    assert.deepEqual(a.system[0], g.system[0], 'both agents send the same marked block');
+    assert.deepEqual([a.system[1].text, g.system[1].text], ['\n\nThe user is Ada.', '\n\nThe user is Grace.']);
+    // A child that selects the extension has its own first section (CHILD), and marks where its shared sections end.
+    const child = await ada.harness.createConversation({ ownership: { kind: 'ownerless' }, agent: { model: { provider: 'anthropic', modelId: 'claude-sonnet-5-5' } } }, context);
+    await (await child.submit({ type: 'input', content: await ada.chat.snapshot('check', context) }, context)).wait(context);
+    const sent = ada.bodies.at(-1)!;
+    assert.deepEqual(sent.system.map(block => 'cache_control' in block), [true, false]);
+    assert.ok(sent.system[0].text.startsWith(CHILD) && sent.system[1].text === '\n\nThe user is Ada.');
+    assert.ok((JSON.stringify(sent).match(/cache_control/g) ?? []).length <= 4);
+  } finally { await ada.close(); await grace.close(); }
 });
 
 test('a run past the refresh share of the window moves its steps into memory and goes on with the task and its last step', async () => {

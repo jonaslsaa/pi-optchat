@@ -323,6 +323,42 @@ test('after a turn adds up to 60 blocks of lines, a mark of the next call still 
   assert.ok(!found(400), 'beyond 60 blocks the last entry is out of reach');
 });
 
+test('a mark on the system prompt takes the place of the view mark 40 blocks back, and a request with no view keeps its own marks', () => {
+  const line = '0+1|summary of a decision\n', view = '<chat>\n' + line.repeat(1000) + '</chat>', mark = { type: 'ephemeral' };
+  const payload = (content: { type: string, text: string }[]) => ({
+    system: [{ type: 'text', text: 'identity', cache_control: mark }, { type: 'text', text: 'system', cache_control: mark }],
+    tools: [{ name: 'zoom', cache_control: mark }], messages: [{ role: 'user', content }],
+  });
+  const output = cachePayload(payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), { system: true }) as ReturnType<typeof payload>;
+  assert.equal((JSON.stringify(output).match(/cache_control/g) ?? []).length, 4, 'Anthropic\'s limit');
+  assert.deepEqual(output.system.map(block => 'cache_control' in block), [false, true], 'the prompt\'s last block, which the tools come before');
+  assert.ok(!('cache_control' in output.tools[0]));
+  const blocks = output.messages[0].content, pieces = splitView(view).length;
+  assert.deepEqual(blocks.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 22, pieces - 2, blocks.length - 1]);
+  const marks = (lines: number) => (cachePayload(payload([{ type: 'text', text: '<chat>\n' + line.repeat(lines) + '</chat>' }]), { system: true }) as ReturnType<typeof payload>)
+    .messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []);
+  const found = (added: number) => marks(1000 + added).some(next => marks(1000).some(last => next >= last && next - last <= 20));
+  assert.ok([4, 100, 160].every(found) && !found(240), 'the next call finds the last one\'s view after up to 40 blocks of new lines');
+  const plain = payload([{ type: 'text', text: 'no view here' }]);
+  assert.deepEqual(cachePayload(structuredClone(plain), { system: 'sys' }), plain);
+});
+
+test('a mark after the shared start of the system prompt lets requests whose prompts go on differently read one entry', () => {
+  const view = '<chat>\n' + '0+1|summary of a decision\n'.repeat(200) + '</chat>', shared = 'You are a helpful agent.\n\nHow to use the tools.';
+  const request = (own: string, system: unknown = [{ type: 'text', text: 'identity' }, { type: 'text', text: shared + own }]) =>
+    cachePayload({ tools: [{ name: 'zoom' }], system, messages: [{ role: 'user', content: [{ type: 'text', text: view }] }] }, { system: shared }) as
+      { tools: unknown[], system: { type: string, text: string, cache_control?: unknown }[] };
+  const [ada, grace] = [request('\n\nThe user is Ada.'), request('\n\nThe user is Grace.')];
+  // Anthropic caches tools, then system, then messages, and an entry is the request up to a mark.
+  const entry = ({ tools, system }: typeof ada) => JSON.stringify([tools, system.slice(0, system.findIndex(block => 'cache_control' in block) + 1)]);
+  assert.equal(entry(ada), entry(grace));
+  assert.deepEqual(ada.system.slice(1), [{ type: 'text', text: shared, cache_control: { type: 'ephemeral' } }, { type: 'text', text: '\n\nThe user is Ada.' }]);
+  assert.equal(ada.system.slice(1).map(block => block.text).join(''), shared + '\n\nThe user is Ada.', 'the prompt reads as it did');
+  assert.deepEqual(request('', 'Another prompt.').system, [{ type: 'text', text: 'Another prompt.', cache_control: { type: 'ephemeral' } }],
+    'a prompt that starts differently, here given as a string, is marked at its end');
+  assert.deepEqual(request('').system.map(block => 'cache_control' in block), [false, true], 'so is a prompt that is only the shared text');
+});
+
 test('the most due pair is the one that ended longest ago in its own line size, so the view merges as Taelin\'s rollback push', () => {
   // Recipe §3.2: at T=10 the old rule, measured from a pair's first message, merged 0-7; push merges 8-9.
   assert.equal(mostDue([{ l: 2, i: 0 }, { l: 2, i: 1 }, { l: 0, i: 8 }, { l: 0, i: 9 }], 10, () => true), 2);

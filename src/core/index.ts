@@ -4,7 +4,7 @@
 export { isEntry, Memory, openMemory, Refused, VIEW, type Compression, type Compressor, type Entry, type Kind, type MemoryOptions, type Origin, type Part, type Summary } from './memory.ts';
 export { isMime, type ImageStore, type Lease, type Mime, type Saved, type Store } from './store.ts';
 export { ACCEPTED_BYTES, createCompressor, type CompactorModel, type CompressorOptions, type Retryable } from './compactor.ts';
-export { cachePayload } from './cache.ts';
+export { cachePayload, type CacheOptions } from './cache.ts';
 export { allowSearch, CHILD, COMPACT, CONTINUITY, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
 export { boundedMessage, childInput, completedExchange, logMessage, refreshBudget, refreshedRun, refreshPoint, said, textContent, withView, type AnyMessage, type ImageRef } from './messages.ts';
 export { memoryTools, searchTool } from './tools.ts';
