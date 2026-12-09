@@ -1,6 +1,6 @@
 import {
   AssistantEntry, CompactionTask, defineExtension, defineTask, defineTool, GenerationTask, hook, InboxDoc, LiveDoc, ResetEntry, ROOT_CONVERSATION_ID,
-  section, ToolResultEntry, ToolTask, UserEntry, type Conversation, type ConversationId, type EntryId, type EntryRecord, type GenerationHooks, type Harness,
+  section, ToolResultEntry, ToolTask, UserEntry, type Conversation, type ConversationId, type EntryId, type EntryRecord, type GenerationHooks, type Harness, type HookApi,
   type HarnessOptions, type ToolExecutionResult, type ToolHooks, type ToolRegistration, type UserInput,
 } from '@earendil-works/pi-durable';
 import type { TSchema } from 'typebox';
@@ -212,26 +212,25 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
     if (cut && await logThrough(cut.entry.id)) keep = cut.i;
     return { system: messages.slice(0, at), previous: shared.previous, run: keep ? refreshedRun(own, keep, TURN_REFRESHED) : whole, view: shared.view };
   };
-  /** `cacheSystem` as a list or a function: the shared start of each conversation's system prompt, kept from its request's
-   * messages until its answer, because the hook that marks the request's body sees only the body. In a hook of its own, so that
-   * a function that throws costs the request this text only, never its view: Pi Durable reports the error, and cachePayload
-   * marks the prompt's end. */
-  const sharedPrompts = new Map<ConversationId, string>();
+  /** `cacheSystem` as a list or a function: the shared start of a request's system prompt, kept from the request's messages
+   * for the hook that marks its body, which sees only the body. Kept under the task's `api`, the one object Pi Durable gives
+   * both hooks, so a request that is cancelled leaves nothing behind. In a hook of its own, so that a function that throws
+   * costs the request this text only, never its view: Pi Durable reports the error, and cachePayload marks the prompt's end. */
+  const sharedPrompts = new WeakMap<HookApi, string>();
   const listed = typeof cacheSystem === 'function' ? cacheSystem : Array.isArray(cacheSystem) ? (key: string) => cacheSystem.includes(key) : undefined;
-  const sharedPrompt: Partial<GenerationHooks> | undefined = listed && {
+  const sharedPrompt: Pick<GenerationHooks, 'beforeRequest'> | undefined = listed && {
     // pi-ai sends the first system message as the prompt: its content, then its sections in order, a blank line between them.
     // This repeats pi-ai's getSystemMessageText, which src/durable may not import. Should the prompt not start with this text
     // (pi-ai writes it another way, or cleans a broken character out of it), cachePayload marks the prompt's end.
     beforeRequest: ({ messages: [first] }, api) => {
-      sharedPrompts.delete(api.conversationId);
+      sharedPrompts.delete(api);
       if (first?.role !== 'system') return undefined;
       const content = typeof first.content === 'string' ? first.content : first.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
       const sections = Object.entries(first.sections ?? {}), end = sections.findIndex(([key]) => key !== 'optchat' && !listed(key));
       const text = [content, ...sections.slice(0, end < 0 ? sections.length : end).map(([, text]) => text ?? '')].filter(Boolean).join('\n\n');
-      if (text) sharedPrompts.set(api.conversationId, text);
+      if (text) sharedPrompts.set(api, text);
       return undefined;
     },
-    afterResponse: (_answer, api) => void sharedPrompts.delete(api.conversationId),
   };
   const beforeRequest: GenerationHooks['beforeRequest'] = async (request, api, ctx) => {
     if (api.conversationId !== id) return undefined;
@@ -243,7 +242,7 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
    * read from the cache (pi-ai's own marks miss it), and on the system prompt when `cacheSystem` asks. A request without a view
    * keeps pi-ai's marks. */
   const beforeProviderRequest: GenerationHooks['beforeProviderRequest'] = ({ model, payload }, api) =>
-    model.api === 'anthropic-messages' ? { payload: cachePayload(payload, { system: sharedPrompts.get(api.conversationId) ?? !!cacheSystem }) } : undefined;
+    model.api === 'anthropic-messages' ? { payload: cachePayload(payload, { system: sharedPrompts.get(api) ?? !!cacheSystem }) } : undefined;
 
   const Remember = defineTask<Record<string, never>, { phase: 'remember' }, null>({
     name: 'optchat.remember', version: 1,
