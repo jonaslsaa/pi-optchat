@@ -425,10 +425,10 @@ test('an Anthropic request carries the cache marks on the view', async () => {
 
 test('with cacheSystem, agents whose prompts share their first sections mark the end of those sections, and a child does too', async () => {
   type Block = { text: string; cache_control?: unknown };
-  const agent = async (user: string) => {
+  const agent = async (user: string, cacheSystem: OptChatOptions['cacheSystem'] = ['optchat', 'role']) => {
     const bodies: { system: Block[]; messages: { content: string | Block[] }[] }[] = [];
     const opened = await open(file(), [], undefined, {
-      cacheSystem: ['optchat', 'role'],
+      cacheSystem,
       extensions: () => [defineExtension({ name: 'app', sections: [section('role', () => 'You answer in one word.', { tag: false }), section('user', () => `The user is ${user}.`, { tag: false })] })],
       fetch: async (_url, init) => {
         bodies.push(JSON.parse(String(init?.body)));
@@ -438,9 +438,11 @@ test('with cacheSystem, agents whose prompts share their first sections mark the
     return { ...opened, bodies };
   };
   const [ada, grace] = [await agent('Ada'), await agent('Grace')];
+  let a: (typeof ada.bodies)[number];
   try {
     for (const n of [1, 2]) { await ada.ask(`hello ${n}`); await grace.ask(`hi ${n}`); }
-    const [a, g] = [ada.bodies.at(-1)!, grace.bodies.at(-1)!];
+    const g = grace.bodies.at(-1)!;
+    a = ada.bodies.at(-1)!;
     assert.deepEqual(a.system.map(block => 'cache_control' in block), [true, false]);
     assert.match(a.system[0].text, /You answer in one word\.$/);
     assert.deepEqual(a.system[0], g.system[0], 'both agents send the same marked block');
@@ -453,6 +455,13 @@ test('with cacheSystem, agents whose prompts share their first sections mark the
     assert.ok(sent.system[0].text.startsWith(CHILD) && sent.system[1].text === '\n\nThe user is Ada.');
     assert.ok((JSON.stringify(sent).match(/cache_control/g) ?? []).length <= 4);
   } finally { await ada.close(); await grace.close(); }
+  // A function names the shared sections as a list does. A prompt whose first section is not shared is marked at its end.
+  const [byFunction, unlisted] = [await agent('Ada', key => key !== 'user'), await agent('Ada', ['role'])];
+  try {
+    for (const n of [1, 2]) { await byFunction.ask(`hello ${n}`); await unlisted.ask(`hello ${n}`); }
+    assert.deepEqual(byFunction.bodies.at(-1)!.system, a.system);
+    assert.deepEqual(unlisted.bodies.at(-1)!.system, [{ type: 'text', text: a.system.map(block => block.text).join(''), cache_control: { type: 'ephemeral' } }]);
+  } finally { await byFunction.close(); await unlisted.close(); }
 });
 
 test('a run past the refresh share of the window moves its steps into memory and goes on with the task and its last step', async () => {
