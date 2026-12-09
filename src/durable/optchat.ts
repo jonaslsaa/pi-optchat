@@ -56,12 +56,13 @@ export interface OptChatOptions {
   /** Marks the system prompt for Anthropic's cache as well as the view, in every conversation that selects the extension. The
    * tools and the prompt then have a cache entry of their own, which a request reads when the view's is out of reach: the
    * conversation is new, a merge rewrote the view, or the provider answers from more than one cache (a multi-region endpoint).
-   * `true` marks the end of the prompt. A list of section keys, or a function that says whether a key is shared, marks the end
-   * of the prompt's leading shared sections, for an app whose conversations share their first sections and differ in later ones
-   * (a user's name, a tenant's data): put the shared sections first, OptChat's own (`optchat`) among them, and the conversations
-   * read one another's entry for the tools and those sections. A prompt whose first section is not shared is marked at its end.
-   * The function is asked at each request, so it may know sections of extensions made after this one. Off by default: it takes
-   * one of the view's marks, so a turn then reads the last one's view after up to 160 new lines, not 240. */
+   * `true` marks the end of the prompt. A list of section keys, or a function that says whether a key is shared, is for an app
+   * whose conversations share the start of their prompt and differ after it (a user's name, a tenant's data): the mark goes
+   * where the prompt's leading shared sections end, and the conversations read one another's entry for the tools and those
+   * sections. Put the shared sections first. OptChat's own section always counts as shared, and so does the system message's
+   * text before its sections. When no shared text leads the prompt, the mark goes at its end. The function is asked at each
+   * request, so it can decide from extensions that are made after this one; when it throws, the mark goes at the end. Off by
+   * default: it takes one of the view's marks, so a turn then reads the last one's view after up to 160 new lines, not 240. */
   cacheSystem?: boolean | readonly string[] | ((key: string) => boolean);
 }
 
@@ -211,22 +212,28 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
     if (cut && await logThrough(cut.entry.id)) keep = cut.i;
     return { system: messages.slice(0, at), previous: shared.previous, run: keep ? refreshedRun(own, keep, TURN_REFRESHED) : whole, view: shared.view };
   };
-  /** The shared start of a conversation's system prompt, kept from its request's messages until its answer: the hook that marks
-   * the request's body sees only the body. */
+  /** `cacheSystem` as a list or a function: the shared start of each conversation's system prompt, kept from its request's
+   * messages until its answer, because the hook that marks the request's body sees only the body. In a hook of its own, so that
+   * a function that throws costs the request this text only, never its view: Pi Durable reports the error, and cachePayload
+   * marks the prompt's end. */
   const sharedPrompts = new Map<ConversationId, string>();
-  const isShared = typeof cacheSystem === 'function' ? cacheSystem : Array.isArray(cacheSystem) ? (key: string) => cacheSystem.includes(key) : undefined;
-  /** pi-ai sends the first system message as the prompt: its content, then its sections in order, a blank line between them.
-   * This repeats pi-ai's getSystemMessageText, which src/durable may not import. Should the prompt not start with this text
-   * (pi-ai writes it another way, or cleans a broken character out of it), cachePayload marks the prompt's end. */
-  const sharedPrompt = ([first]: readonly Message[]) => {
-    if (!isShared || first?.role !== 'system') return undefined;
-    const content = typeof first.content === 'string' ? first.content : first.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
-    const sections = Object.entries(first.sections ?? {}), end = sections.findIndex(([key]) => !isShared(key));
-    return [content, ...sections.slice(0, end < 0 ? sections.length : end).map(([, text]) => text ?? '')].filter(Boolean).join('\n\n');
+  const listed = typeof cacheSystem === 'function' ? cacheSystem : Array.isArray(cacheSystem) ? (key: string) => cacheSystem.includes(key) : undefined;
+  const sharedPrompt: Partial<GenerationHooks> | undefined = listed && {
+    // pi-ai sends the first system message as the prompt: its content, then its sections in order, a blank line between them.
+    // This repeats pi-ai's getSystemMessageText, which src/durable may not import. Should the prompt not start with this text
+    // (pi-ai writes it another way, or cleans a broken character out of it), cachePayload marks the prompt's end.
+    beforeRequest: ({ messages: [first] }, api) => {
+      sharedPrompts.delete(api.conversationId);
+      if (first?.role !== 'system') return undefined;
+      const content = typeof first.content === 'string' ? first.content : first.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+      const sections = Object.entries(first.sections ?? {}), end = sections.findIndex(([key]) => key !== 'optchat' && !listed(key));
+      const text = [content, ...sections.slice(0, end < 0 ? sections.length : end).map(([, text]) => text ?? '')].filter(Boolean).join('\n\n');
+      if (text) sharedPrompts.set(api.conversationId, text);
+      return undefined;
+    },
+    afterResponse: (_answer, api) => void sharedPrompts.delete(api.conversationId),
   };
   const beforeRequest: GenerationHooks['beforeRequest'] = async (request, api, ctx) => {
-    const shared = sharedPrompt(request.messages);
-    if (shared) sharedPrompts.set(api.conversationId, shared);
     if (api.conversationId !== id) return undefined;
     const { system, previous, run, view } = await compose(ctx, { messages: request.messages, models: api.models });
     // Images go back in last, into only what is sent: a refresh drops older steps' refs unread.
@@ -237,7 +244,6 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
    * keeps pi-ai's marks. */
   const beforeProviderRequest: GenerationHooks['beforeProviderRequest'] = ({ model, payload }, api) =>
     model.api === 'anthropic-messages' ? { payload: cachePayload(payload, { system: sharedPrompts.get(api.conversationId) ?? !!cacheSystem }) } : undefined;
-  const afterResponse: GenerationHooks['afterResponse'] = (_answer, api) => void sharedPrompts.delete(api.conversationId);
 
   const Remember = defineTask<Record<string, never>, { phase: 'remember' }, null>({
     name: 'optchat.remember', version: 1,
@@ -291,7 +297,7 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
       name: 'optchat',
       tools,
       sections: [section('optchat', ({ conversationId }) => conversationId === id ? text : childPrompt, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest, afterResponse }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
+      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), ...sharedPrompt ? [hook(GenerationTask, sharedPrompt)] : [], hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
       tasks: [Remember],
     }),
     /** The first input of a child conversation that sees OptChat's memory as the conversation's next request would: the view (with

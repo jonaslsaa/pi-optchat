@@ -18,9 +18,9 @@ export function splitView(text: string) {
 
 /** How many blocks before the view's last whole one each mark sits. Anthropic looks back only 20 blocks from a mark for an
  * earlier entry, so the marks 20 and 40 blocks back still find the last call's entry after a turn of tool calls adds up to
- * 60 blocks (240 lines). With the end of the request, that is Anthropic's limit of 4 marks. A mark on the system prompt takes
- * the place of the one 40 blocks back, which leaves 40 blocks (160 lines). */
-const MARKS = [0, 20, 40];
+ * 60 blocks (240 lines). With the end of the request, that is Anthropic's limit of 4 marks (LIMIT). When the end and the system
+ * prompt both take a mark, the view gives up the one 40 blocks back, which leaves 40 blocks (160 lines). */
+const MARKS = [0, 20, 40], LIMIT = 4;
 
 export interface CacheOptions {
   /** `false` leaves the end of the request unmarked: a compaction's task is never sent again, so marking it would only write
@@ -28,10 +28,11 @@ export interface CacheOptions {
   end?: boolean;
   /** Also marks the system prompt, so the tools and the prompt get a cache entry that does not depend on the view. A request
    * reads it when the view's entry is out of reach: the conversation is new, a merge rewrote the view, or the provider answers
-   * from more than one cache (a multi-region endpoint). `true` marks the end of the prompt. A string marks the end of that
-   * leading part of the prompt, for an app whose conversations start with the same text and go on with their own (a user's
-   * name, a tenant's data): they then read one another's entry for the tools and that part. A prompt that does not start with
-   * the string is marked at its end. Off by default, because it takes one of the view's marks (see MARKS). */
+   * from more than one cache (a multi-region endpoint). `true` marks the end of the prompt, which is the end of its last block. A string
+   * marks the end of that text where the prompt's last block starts with it, for an app whose conversations start with the same
+   * text and go on with their own (a user's name, a tenant's data): they then read one another's entry for the tools and that
+   * text. A last block that does not start with the string is marked at its end. Off by default, because with the end's mark it
+   * takes one of the view's (see MARKS). */
   system?: boolean | string;
 }
 
@@ -62,7 +63,7 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
     // first one before </chat> ends the view; that text goes in its own block, so the view's marks fall on lines its siblings share and
     // they can read one another's entry.
     const text: string = message.content[at].text, close = text.indexOf('\n</chat>'), end = close < 0 ? text.length : close + '\n</chat>'.length;
-    const pieces = splitView(text.slice(0, end)), marked = new Set(MARKS.slice(0, prompt ? 2 : 3).map(back => pieces.length - 2 - back));
+    const pieces = splitView(text.slice(0, end)), marked = new Set(MARKS.slice(0, LIMIT - Number(markEnd) - (prompt ? 1 : 0)).map(back => pieces.length - 2 - back));
     const blocks = pieces.map((text, j) => ({ type: 'text', text, ...(marked.has(j) ? { cache_control: { type: 'ephemeral' } } : {}) }));
     message.content.splice(at, 1, ...blocks, ...(end < text.length ? [{ type: 'text', text: text.slice(end) }] : []));
     for (const block of blocks) view.add(block);
@@ -96,7 +97,7 @@ function systemBlock(payload: Record<string, unknown>, shared: true | string) {
   if (!Array.isArray(payload.system)) return undefined;
   const blocks: unknown[] = payload.system, last = blocks.at(-1);
   if (!record(last)) return undefined;
-  if (shared === true || typeof last.text !== 'string' || last.text.length <= shared.length || !shared || !last.text.startsWith(shared)) return last;
+  if (shared === true || typeof last.text !== 'string' || last.text === shared || !last.text.startsWith(shared)) return last;
   const head = { ...last, text: shared };
   blocks.splice(-1, 1, head, { ...last, text: last.text.slice(shared.length) });
   return head;

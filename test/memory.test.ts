@@ -339,6 +339,8 @@ test('a mark on the system prompt takes the place of the view mark 40 blocks bac
     .messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []);
   const found = (added: number) => marks(1000 + added).some(next => marks(1000).some(last => next >= last && next - last <= 20));
   assert.ok([4, 100, 160].every(found) && !found(240), 'the next call finds the last one\'s view after up to 40 blocks of new lines');
+  const unended = cachePayload(payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), { system: true, end: false }) as ReturnType<typeof payload>;
+  assert.deepEqual(unended.messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 42, pieces - 22, pieces - 2], 'with no mark at the end, the view keeps its three');
   const plain = payload([{ type: 'text', text: 'no view here' }]);
   assert.deepEqual(cachePayload(structuredClone(plain), { system: 'sys' }), plain);
 });
