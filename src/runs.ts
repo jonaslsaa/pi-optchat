@@ -54,11 +54,11 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
     && (value.receives === undefined || typeof value.receives === 'boolean')
     && (value.completing === undefined || typeof value.completing === 'boolean');
 }
-/** Live windows still write to their Pi session. Once ended, only read the copy: Pi can reuse the file for another conversation. */
+/** Only the run's own conversation (see `RunInfo.window`). Once a window ends, only read the copy: Pi can reuse the live file. */
 export function runMessages(run: RunInfo): AgentMessage[] {
   const file = run.sessionFile ?? (runsElsewhere(run) ? run.window?.session : undefined);
   if (!file || !existsSync(file)) return [];
-  const messages = sessionMessages(file, !run.sessionFile), after = run.window?.after;
+  const messages = sessionMessages(file), after = run.window?.after;
   return after === undefined ? messages : messages.filter(message => message.timestamp >= after);
 }
 /** What a window that ended with `/complete` sends the owner (or queues for the next one): its handoff text plus any unread guidance/reports. */
@@ -99,9 +99,9 @@ const windowOf = (details: unknown) => typeof details === 'object' && details !=
  * its window ID, so reopening a session after an interrupted `/complete` (no `COMPLETED_TYPE` marker) starts a fresh
  * window ID whose subsequent delivered guidance is always kept.
  */
-export function sessionMessages(file: string, live = false): AgentMessage[] {
-  // Opening an empty session with SessionManager can write a header. Only the live window may write its file.
-  const entries = live ? parseSessionEntries(readFileSync(file, 'utf8')) : SessionManager.open(file).getEntries();
+export function sessionMessages(file: string): AgentMessage[] {
+  // A live agent may still be writing. SessionManager.open can initialize or migrate the file.
+  const entries = parseSessionEntries(readFileSync(file, 'utf8'));
   let handoffWindow: string | null | undefined;
   return entries.flatMap(entry => {
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details) ?? null; return []; }
