@@ -585,6 +585,28 @@ async function busyChildren(dir: string, reports: string[], options: { settings?
   return { children, asked, memory };
 }
 
+test('a child steers its current parent mid-run and queues its final report separately', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-routing-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports);
+  try {
+    const [worker, boss] = await children.spawn([{ task: 'work' }, { task: 'coordinate' }], dir);
+    await until(() => asked.length === 2);
+    const child = children.live(worker)!, parent = children.live(boss)!;
+    const tool = child.session.agent.state.tools.find(t => t.name === 'tell_parent')!;
+    // The session and its tools already exist when ownership changes.
+    child.info.parentId = boss;
+    const response = await tool.execute('question', { message: 'Which file?' });
+    assert.equal(textContent(response.content), `Message sent to parent ${boss}.`);
+    assert.deepEqual(parent.session.getSteeringMessages(), [`[${worker}] Message from subagent (still running): Which file?`]);
+    await children.tell(worker, 'Finish.', 'user');
+    await children.interrupt(worker);
+    await child.completion;
+    assert.deepEqual(parent.pendingReports.map(withoutFullChat), [`[${worker}] Now doing: Interrupted by the user:\n\nFinish.`]);
+    assert.deepEqual(reports, [], 'neither message went to Main');
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
 test('batch hints stay outside the view and skill expansion; peers lists active siblings across spawns, not other branches', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-peers-'));
   reviewSkill(dir);
@@ -1046,6 +1068,25 @@ test('with grouped reports, deleting one child of a spawn still lets its sibling
     assert.equal(reports.length, 1);
     assert.match(reports[0], new RegExp(`^\\[${a}\\] .*\\n\\n\\[${b}\\] `, 's'), 'the deleted child\'s stop report is in the batch');
   } finally { await children.close(); removeDir(dir); }
+});
+
+test('resuming before a sibling finishes leaves the pause note in the original batch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pause-rejoin-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ groupReports: true }) });
+  try {
+    const [a, b] = await children.spawn([{ task: 'a' }, { task: 'b' }], dir);
+    await until(() => asked.length === 2);
+    await children.interrupt(a);
+    await until(() => children.live(a)?.info.state === 'paused');
+    await children.tell(a, 'Continue.', 'user');
+    await until(() => reports.length > 0);
+    assert.deepEqual(reports, [`[${a}] Now doing: Continue.`]);
+    await children.stop(b);
+    await until(() => !children.active);
+    assert.equal(reports.length, 2);
+    assert.match(reports[1], new RegExp(`^\\[${a}\\] Interrupted by the user.*\\n\\n\\[${b}\\] Stopped by the user`));
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('with grouped reports, a child the user pauses lets its siblings report together, and reports on its own later', async () => {
