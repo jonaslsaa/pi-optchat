@@ -19,6 +19,8 @@ export interface RunInfo {
   state: RunState; report?: string;
   /** The machine owning this projected subagent; never a session to resume here. */
   machine?: string;
+  /** Worker root whose parent lives on Home, not in the worker's Children. */
+  homeWindow?: string;
   connected?: boolean;
   /** A connected window whose agent runs in its own Pi process (an RPC host's second session on a busy profile): `pid` is that
    * process, `session` its live Pi session file, copied when the window ends. The record is all this process has of it. `after`: a window
@@ -32,7 +34,7 @@ export interface RunInfo {
   guidance: Guidance[];
 }
 export type Guidance = { text: string; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
-function isRun(value: unknown): value is RunInfo {
+export function isRun(value: unknown): value is RunInfo {
   return record(value) && ['id', 'task', 'cwd', 'model', 'thinking', 'parentSession'].every(k => typeof value[k] === 'string')
     && typeof value.id === 'string' && /^[a-zA-Z0-9-]+$/.test(value.id)
     && runStates.includes(value.state as RunState) && typeof value.started === 'number' && Number.isFinite(value.started)

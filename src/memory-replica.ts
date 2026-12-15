@@ -31,7 +31,7 @@ function count(view: string) {
 /** A worker starts on a frozen view, without waiting for the files. Only tools wait for the initial copy. */
 export class MemoryReplica implements ChildMemory {
   private cached?: { key: string; memory: Memory };
-  constructor(private readonly dir: string, private readonly seed: string, readonly log: ChildMemory['log'], private readonly timeout = 30_000) {}
+  constructor(private readonly dir: string, public seed: string, readonly log: ChildMemory['log'], private readonly timeout = 30_000) {}
 
   private async snapshot() {
     let state: unknown;
