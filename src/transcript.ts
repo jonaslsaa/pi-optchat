@@ -102,7 +102,11 @@ function latestExchange(branch: readonly SessionEntry[]) {
 /** Ends every subagent report, so the parent knows it can check the report against what the child did. */
 export const fullChat = (id: string) => `Full chat: zoom("${id}")`;
 export const withoutFullChat = (text: string) => text.replace(/\n\nFull chat: zoom\("[\w-]+"\)$/gm, '');
-const TASK = `\n</chat>${TASK_HEADER}`;
+/** The first input may name batch mates between the view and the task. Their labels are single lines. */
+export function taskHeader(text: string) {
+  const end = text.indexOf('\n</chat>');
+  return end < 0 ? -1 : text.indexOf(TASK_HEADER, end);
+}
 /** Tool calls and results in a run transcript keep their head and tail, so a page holds many steps. */
 const STEP = 1_000;
 /** A subagent's chat for zoom, as `kind|text` lines: its task without the memory view, replies, tool calls and results, and what it was told. */
@@ -110,9 +114,8 @@ export function runTranscript(messages: readonly AgentMessage[]) {
   const task = messages.find(message => message.role === 'user');
   return messages.flatMap(message => {
     if (message.role === 'user') {
-      // Only the task prompt holds the memory view: core's childInput({ view, task }) (src/agents.ts), the view, TASK_HEADER and the task.
-      const text = textContent(message.content, false), at = text.indexOf(TASK);
-      return [`user|${message === task && isView(text) && at >= 0 ? text.slice(at + '\n</chat>\n\n'.length) : text}`];
+      const text = textContent(message.content, false), at = taskHeader(text);
+      return [`user|${message === task && isView(text) && at >= 0 ? text.slice(at).trimStart() : text}`];
     }
     if (message.role === 'toolResult') return [`echo|${cap(`${message.toolName}: ${textContent(message.content, false)}`, STEP)}`];
     if (message.role !== 'assistant') return [];
@@ -122,15 +125,17 @@ export function runTranscript(messages: readonly AgentMessage[]) {
   }).join('\n');
 }
 
+type RunLabel = { id: string; task: string; title?: string };
+/** A short, quoted label for the main status line and sibling lists. */
+export function runLabel({ id, task, title }: RunLabel) {
+  const words = flat(title ?? task).replaceAll('"', "'").split(/\s+/).filter(Boolean), start = words.slice(0, 6).join(' ');
+  // Six words, but never more than 60 characters: a task can be one long word.
+  const preview = [...start].slice(0, 60).join('');
+  return `${id} "${preview}${words.length > 6 || preview.length < start.length ? '…' : ''}"`;
+}
 /** The status line naming running agents by id and the first words of their title or task; none while nothing runs. */
-export function atWork(runs: readonly { id: string; task: string; title?: string }[]) {
-  if (!runs.length) return undefined;
-  return AT_WORK + runs.map(({ id, task, title }) => {
-    const words = flat(title ?? task).replaceAll('"', "'").split(/\s+/).filter(Boolean), start = words.slice(0, 6).join(' ');
-    // Six words, but never more than 60 characters: a task can be one long word.
-    const preview = [...start].slice(0, 60).join('');
-    return `${id} "${preview}${words.length > 6 || preview.length < start.length ? '…' : ''}"`;
-  }).join(', ') + '.';
+export function atWork(runs: readonly RunLabel[]) {
+  return runs.length ? AT_WORK + runs.map(runLabel).join(', ') + '.' : undefined;
 }
 
 /** Keep one completed exchange plus the current run; all other history comes from the view.

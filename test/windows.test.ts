@@ -1623,6 +1623,7 @@ test('a parent guides only its own children, and only a window running its own a
       await assert.rejects(client.request(action, JSON.stringify([{ task: 'x' }]), f.dir), new RegExp(`Only a window running its own agent asks for ${action}`));
     const [other] = await f.children.spawn([{ task: 'not yours' }], f.dir);
     await until(() => f.children.history.records.get(other)?.state === 'completed');
+    assert.equal(f.children.transcript(id, other), undefined, 'a top-level subagent cannot read a connected window as a sibling');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);
   } finally { client.close(); await close(); await f.close(); }
 });
