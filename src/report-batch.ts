@@ -26,11 +26,17 @@ export class ReportBatch {
     }
   }
 
+  holds(id: string) { return this.slots.get(id) !== undefined; }
+
   /** A child leaving for another parent may be the last one this batch was waiting for. */
   drop(id: string) {
-    if (!this.slots.has(id) || this.slots.get(id)) throw new Error(`${id} has no open slot in this report batch.`);
-    this.slots.delete(id);
+    const filled = this.holds(id);
+    if (!this.slots.delete(id)) throw new Error(`${id} is not in this report batch.`);
     const reports = [...this.slots.values()].filter(slot => slot !== undefined);
+    if (filled && this.heldBy) {
+      if (reports.length) this.heldBy(this.key, reports.map(r => r.text));
+      else this.delivered();
+    }
     if (reports.length && reports.length === this.slots.size) return reports;
   }
 

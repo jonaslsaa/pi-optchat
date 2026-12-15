@@ -296,7 +296,7 @@ export class Children {
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
     const view = this.memory.render();
     const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled,
-      ready: parent => adoption?.commit(parent, subagentLevels, groupReports, (child, owner) => this.detach(child, owner)) }));
+      ready: parent => adoption?.commit(parent, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
     // Even a single grouped child queues a pause note as a report instead of steering a busy parent.
@@ -708,11 +708,15 @@ export class Children {
     const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold) : [report];
     if (reports) await this.dispatch(parentId, reports, batch);
   }
-  private detach(child: LiveRun, owner?: string) {
+  private detach(child: RunInfo, owner?: string, nextBatch?: ReportBatch) {
+    const live = this.running.get(child.id);
+    // A finished worker has left the live map, but its siblings can still be holding its report.
+    const batch = live ? live.batch : [...this.running.values()].find(run => run.batch?.holds(child.id))?.batch;
+    if (live) live.batch = nextBatch;
     if (owner) this.running.get(owner)?.wake?.();
-    const reports = child.batch?.drop(child.info.id);
+    const reports = batch?.drop(child.id);
     if (!reports) return;
-    const work = this.dispatch(owner, reports, child.batch).catch(error => this.warn(`Could not flush reports: ${String(error)}`))
+    const work = this.dispatch(owner, reports, batch).catch(error => this.warn(`Could not flush reports: ${String(error)}`))
       .finally(() => { this.completions.delete(work); this.changed(); });
     this.completions.add(work);
   }

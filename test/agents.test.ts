@@ -641,6 +641,27 @@ test('adoption flushes the old group and delivers a fresh group in adoption orde
   } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
 
+test('adopting a whole group gives its held result to the coordinator, not Main', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-held-'));
+  const reports: string[] = [];
+  const journal = new PendingReports(dir);
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }), hold: journal.hold.bind(journal) });
+  try {
+    const [a, b] = await children.spawn([{ task: 'first' }, { task: 'second' }], dir);
+    await until(() => asked.length === 2);
+    await children.tell(a, 'first line\nsecond line');
+    await children.interrupt(a);
+    await until(() => journal.length === 1);
+    const boss = await coordinate(children, dir, [a, b]);
+    await until(() => asked.length === 4);
+    assert.deepEqual(reports, [], 'moving b must not flush a to Main');
+    assert.deepEqual(new PendingReports(dir).ready, [], 'no duplicate on restart');
+    const prompt = textContent(children.messages(boss).find(m => m.role === 'user')!.content);
+    assert.match(prompt, /first line\nsecond line/);
+    assert.equal(prompt.split(`[${a}]`).length, 2);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
 test('an already sent result is included in the task context; finishing during launch goes only to the new parent', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-finish-'));
   const reports: string[] = [];

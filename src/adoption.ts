@@ -55,34 +55,37 @@ export class Adoption {
     });
   }
   /** Recheck after opening: the tree can change while a session loads. No await between validation and transfer. */
-  commit(parent: RunInfo, limit: number, grouped: boolean, detach: (child: LiveRun, owner?: string) => void) {
+  commit(parent: RunInfo, limit: number, grouped: boolean, detach: (child: RunInfo, owner?: string, nextBatch?: ReportBatch) => void) {
     targets(this.history, this.ids, this.caller);
     for (const child of this.moving) if (this.live(child.info.id) !== child) throw new Error(`${child.info.id} changed during adoption. Try again.`);
     for (const run of this.finished) if (this.live(run.id) || run !== this.history.records.get(run.id)) throw new Error(`${run.id} resumed during adoption. Try again.`);
     const changes = this.plan(parent.depth, limit);
     const previous = this.moving.map(child => ({ child, owner: child.info.parentId }));
     // execute() and the session's tools share these records. Don't swap them out for copies.
+    let saved = 0;
     try {
       for (const { run, root, depth } of changes) {
         if (root) run.parentId = parent.id;
         run.depth = depth;
         this.history.save(run);
+        saved++;
       }
     } catch (error) {
       for (const { run, before } of changes) Object.assign(run, before);
-      for (const { run } of changes) this.history.save(run);
+      for (const { run } of changes.slice(0, saved)) {
+        try { this.history.save(run); } catch { /* Preserve the original write error. */ }
+      }
       throw error;
     }
     // Paused children have spent their slot. Runs finishing during launch deliver immediately, outside the new group.
     const working = this.moving.filter(child => isRunning(child.info));
     const batch = grouped && working.length ? new ReportBatch(working.map(child => child.info.id)) : undefined;
-    for (const { child, owner } of previous) {
-      detach(child, owner);
-      child.batch = working.includes(child) ? batch : undefined;
-    }
+    // Remove inline results first, before the last moving worker can flush them to the old parent.
+    for (const run of this.finished) detach(run, run.parentId);
+    for (const { child, owner } of previous) detach(child.info, owner, working.includes(child) ? batch : undefined);
     return [
       ...this.moving.map(({ info }) => `You now manage ${runLabel(info)} (${info.state}). ${info.state === 'paused' ? 'Waiting for guidance; tell resumes it.' : 'Its report will come to you automatically.'}`),
-      ...this.finished.map(run => `${reportHead(run)} Already finished; do not wait for another report. ${JSON.stringify(run.report ?? run.state)}`),
+      ...this.finished.map(run => `${reportHead(run)} Already finished; do not wait for another report. ${run.report ?? run.state}`),
     ].join('\n');
   }
 }
