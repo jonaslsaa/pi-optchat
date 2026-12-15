@@ -41,13 +41,13 @@ export type RunText = string | { page: string } | undefined;
 
 /** `runs`, for a host with subagents, gives one's transcript by run id, live or finished, as the host writes it; undefined for
  * no such run. A host can return an already formatted `runPage` instead of transferring the full transcript. */
-export function memoryTools(memory: GetMemory, runs?: (id: string, page: PageRequest) => RunText | Promise<RunText>) {
+export function memoryTools(memory: GetMemory, runs?: (id: string, page: PageRequest, signal?: AbortSignal) => RunText | Promise<RunText>) {
   return [
     { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages.' : ''}`,
       parameters: zoomParameters,
       async execute(_id: string, { id, n = 1, offset, limit }: Static<typeof zoomParameters>, signal?: AbortSignal) {
         if (typeof id === 'string') {
-          const transcript = await runs?.(id, { offset, limit });
+          const transcript = await runs?.(id, { offset, limit }, signal);
           if (transcript !== undefined) return result(typeof transcript === 'string' ? runPage(transcript, offset, limit) : transcript.page);
           // A model may quote a message id; eight digits can be a run id (Pi's are eight hex digits), so those never open a message.
           if (!/^\d+$/.test(id) || (runs && id.length === 8)) throw new Error(runs ? `No run ${id}.` : `No message ${id}.`);

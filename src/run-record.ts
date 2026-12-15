@@ -60,11 +60,14 @@ export const placement = (run: RunInfo) => run.machine ? 'machine' : run.window 
 const suffix = '.optchat.json';
 /** Run `id`'s record in this profile, as saved; throws if it is missing or invalid. */
 export function readRun(profileDirectory: string, id: string): RunInfo {
-  const root = join(profileDirectory, 'runs'), file = id + suffix;
-  const directory = existsSync(join(root, file)) ? root : join(root, 'remote');
-  const run: unknown = JSON.parse(readFileSync(join(directory, file), 'utf8'));
+  const root = join(profileDirectory, 'runs');
+  return readRecord(root, id, !existsSync(join(root, id + suffix)));
+}
+function readRecord(root: string, id: string, remote: boolean): RunInfo {
+  const directory = remote ? join(root, 'remote') : root;
+  const run: unknown = JSON.parse(readFileSync(join(directory, id + suffix), 'utf8'));
   if (record(run) && run.depth === undefined) run.depth = 1;
-  if (!isRun(run) || run.id !== id || !!run.machine !== (directory !== root)) throw new Error('Invalid metadata');
+  if (!isRun(run) || run.id !== id || !!run.machine !== remote) throw new Error('Invalid metadata');
   // Never follow a stored transcript pointer outside this profile's run directory.
   if (run.sessionFile) run.sessionFile = join(directory, basename(run.sessionFile));
   return run;
@@ -73,8 +76,14 @@ export function readRun(profileDirectory: string, id: string): RunInfo {
 /** Every run saved in this profile, connected windows included; one that can't be read is left out. */
 export function readRuns(profileDirectory: string, warn?: (message: string) => void): RunInfo[] {
   const root = join(profileDirectory, 'runs');
-  return [root, join(root, 'remote')].flatMap(directory => (existsSync(directory) ? readdirSync(directory) : [])).filter(file => file.endsWith(suffix)).flatMap(file => {
-    try { return [readRun(profileDirectory, file.slice(0, -suffix.length))]; }
-    catch { warn?.(`Could not read run metadata: ${file}`); return []; }
-  });
+  const runs: RunInfo[] = [];
+  for (const directory of [root, join(root, 'remote')]) {
+    if (!existsSync(directory)) continue;
+    for (const file of readdirSync(directory)) {
+      if (!file.endsWith(suffix)) continue;
+      try { runs.push(readRecord(root, file.slice(0, -suffix.length), directory !== root)); }
+      catch { warn?.(`Could not read run metadata: ${file}`); }
+    }
+  }
+  return runs;
 }

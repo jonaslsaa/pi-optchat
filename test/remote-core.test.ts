@@ -46,16 +46,20 @@ test('Home lists machine projections, but never recovers, resumes, adopts or rem
   await children.close();
   assert.deepEqual(readRuns(dir), before);
   assert.deepEqual(events, []);
+  history.save({ ...run, machine: undefined, state: 'completed' });
+  assert.deepEqual(readRuns(dir).filter(r => r.id === run.id).map(placement), ['here', 'machine']);
 });
 
 test('a frozen view and remote transcript pages work immediately; memory tools wait for the initial copy', async () => {
   const home = temp(), replica = temp(), source = new MemoryReplica(replica, seed, () => {});
-  const [zoom, date] = memoryTools(signal => source.read(signal), async (id, { offset, limit }) =>
-    id === '12345678' ? { page: runPage('first second third', offset, limit) } : undefined);
-  assert.equal(await source.launch(), seed);
-  assert.deepEqual((await zoom.execute('', { id: '12345678', offset: 6, limit: 6 })).content,
-    [{ type: 'text', text: 'second\n[characters 6-12 of 18; go on with offset 12]' }]);
   const controller = new AbortController();
+  const [zoom, date] = memoryTools(signal => source.read(signal), async (id, { offset, limit }, signal) => {
+    assert.equal(signal, controller.signal);
+    return id === '12345678' ? { page: runPage('first second third', offset, limit) } : undefined;
+  });
+  assert.equal(await source.launch(), seed);
+  assert.deepEqual((await zoom.execute('', { id: '12345678', offset: 6, limit: 6 }, controller.signal)).content,
+    [{ type: 'text', text: 'second\n[characters 6-12 of 18; go on with offset 12]' }]);
   const waiting = date.execute('', { id: 0 }, controller.signal);
   controller.abort();
   await assert.rejects(waiting, { name: 'AbortError' });
@@ -65,9 +69,38 @@ test('a frozen view and remote transcript pages work immediately; memory tools w
   sync(home, replica);
   assert.deepEqual((await opened).content, [{ type: 'text', text: '0+1|user: hello' }]);
   assert.match((await found).content[0].text, /1 message contains "world"/);
-  assert.match(await source.view(), /1\+1\|user: world/);
+  assert.match(await source.launch(), /1\+1\|user: world/);
   const newer = '<chat>\n0+4|later\n</chat>';
   assert.equal(await source.view(newer), newer, 'a persisted hourly view is ahead of this replica');
+});
+
+test('a new launch waits for the delta covering its frozen view, but keeps older history available offline', async () => {
+  const home = temp(), replica = temp();
+  await writeMemory(home, 'first', 'second'); sync(home, replica);
+  await writeMemory(home, 'third');
+  const newer = (await readMemory(home)).render();
+  const source = new MemoryReplica(replica, newer, () => {});
+  assert.equal(await source.launch(), newer);
+  const [zoom] = memoryTools(signal => source.read(signal));
+  const opened = zoom.execute('', { id: 2 });
+  const older = new MemoryReplica(replica, newer, () => {}, 0);
+  assert.equal((await older.read()).text(1), 'second', 'timeout still allows reading the previous sync');
+  sync(home, replica);
+  assert.deepEqual((await opened).content, [{ type: 'text', text: '2+1|user: third' }]);
+});
+
+test('a rotated log can end with either a torn line or a complete record missing its newline', async () => {
+  const line = (i: number) => JSON.stringify({ i, date: '2026-12-14T00:00:00.000Z', kind: 'user', text: `message ${i}` });
+  for (const torn of [true, false]) {
+    const home = temp(), replica = temp(), yesterday = 'main/2026-12-14.jsonl';
+    const prefix = torn ? line(0) + '\n' : line(0);
+    atomicWrite(join(home, yesterday), prefix + (torn ? '{"i":1,' : ''));
+    atomicWrite(join(home, 'main/2026-12-15.jsonl'), line(1) + '\n');
+    sync(home, replica);
+    assert.equal(readFileSync(join(replica, yesterday), 'utf8'), prefix);
+    assert.equal((await readMemory(replica)).text(1), 'message 1');
+    assert.deepEqual(memoryDelta(home, memoryManifest(replica)).files, []);
+  }
 });
 
 test('memory tool waits end at the deadline or immediately on a failed first sync', async () => {

@@ -46,20 +46,21 @@ export class MemoryReplica implements ChildMemory {
     } catch { /* Files changed during the read. Keep the last consistent snapshot and retry on the next read. */ }
     return { memory: this.cached?.memory, state };
   }
-  async launch() { return this.seed; }
+  launch() { return this.view(); }
   async view(previous = this.seed) {
     const { memory } = await this.snapshot();
     const frozen = count(previous) >= count(this.seed) ? previous : this.seed;
     return memory && memory.root.length > count(frozen) ? memory.render() : frozen;
   }
   async read(signal?: AbortSignal) {
-    const deadline = Date.now() + this.timeout;
+    const deadline = Date.now() + this.timeout, needed = count(this.seed);
     for (;;) {
       signal?.throwIfAborted();
       const { memory, state } = await this.snapshot();
-      if (memory) return memory;
+      if (memory && memory.root.length >= needed) return memory;
       const left = deadline - Date.now();
       if (state === 'offline' || state === 'failed' || left <= 0) {
+        if (memory) return memory; // Offline or late: the previous sync can still answer older lookups.
         throw new Error(`Memory sync ${left <= 0 ? 'did not finish in time' : state === 'offline' ? 'is offline' : 'failed'}. Work from the <chat> view already in context and retry later.`);
       }
       await delay(Math.min(left, 100), undefined, { signal });

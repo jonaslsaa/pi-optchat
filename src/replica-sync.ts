@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { record } from './core/cache.ts';
 import { ACTIVE_MEMORY, generationPath, memoryDirectory } from './profiles.ts';
 import { atomicWrite } from './store.ts';
 
@@ -55,11 +56,20 @@ export function memoryDelta(dir: string, replica: MemoryManifest): MemoryDelta {
     const size = statSync(file).size;
     if (have === size) continue;
     const offset = log.test(name) && typeof have === 'number' && have < size ? have : 0;
-    const data = Buffer.alloc(size - offset), fd = openSync(file, 'r');
+    let data = Buffer.alloc(size - offset);
+    const fd = openSync(file, 'r');
     try {
       if (readSync(fd, data, 0, data.length, offset) !== data.length) throw new Error(`Incomplete read of ${name}; retry sync.`);
     } finally { closeSync(fd); }
-    if (log.test(name) && data.length && data.at(-1) !== 10) throw new Error(`Unfinished log line in ${name}; retry sync.`);
+    // Yesterday's log may never get another append. Keep a complete final record even without its newline;
+    // leave a torn one for the next delta, at exactly the same byte offset.
+    if (log.test(name) && data.length && data.at(-1) !== 10) {
+      const end = data.lastIndexOf(10) + 1;
+      let last: unknown;
+      try { last = JSON.parse(data.subarray(end).toString()); } catch { /* partial line */ }
+      if (!record(last)) data = data.subarray(0, end);
+      if (!data.length) continue;
+    }
     files.push({ name, offset, data });
   }
   return { generation: active, files: files.reverse() };
