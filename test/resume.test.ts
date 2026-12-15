@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
-import { createAgentSession, ModelRegistry, ModelRuntime, SessionManager, type AgentSession } from '@earendil-works/pi-coding-agent';
+import { convertToLlm, createAgentSession, ModelRegistry, ModelRuntime, SessionManager, type AgentSession } from '@earendil-works/pi-coding-agent';
+import { cachePayload } from '../src/core/cache.ts';
+import { childInput } from '../src/core/messages.ts';
 import { projectView } from '../src/child-view.ts';
 import { Children } from '../src/agents.ts';
 import { resumeCutOff } from '../src/files.ts';
@@ -168,6 +170,46 @@ test('crash recovery checks the last successful response, not a recent abort or 
   } finally { await cleanup(first, ...later ? [later] : []); }
 });
 
+test('a recent abort before the first reply does not hide a stale launch on crash recovery', async () => {
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-crash-abort-');
+  const first = make('first');
+  let later: Children | undefined;
+  try {
+    const started = Date.now() - 2 * hour, task = 'review';
+    const session = SessionManager.create(dir, join(dir, 'runs'));
+    session.appendMessage({ role: 'user', timestamp: started, content: childInput({ task, view: memory.render() }) });
+    session.appendMessage({ role: 'assistant', timestamp: Date.now(), content: [], stopReason: 'aborted', usage: emptyUsage(),
+      api: 'openai-completions', provider: 'optchat-test', model: 'child' });
+    first.history.save({ id: 'cutoff', task, cwd: dir, model: 'optchat-test/child', thinking: 'minimal', parentSession: 'first',
+      depth: 1, started, state: 'running', guidance: [], sessionFile: session.getSessionFile() });
+    await first.close();
+    memory.append('user', 'New after abort');
+    later = make('later');
+    await later.resumeCutOff();
+    await until(() => !later!.active);
+    assert.equal(requests[0][0], childInput({ task, view: memory.render() }));
+  } finally { await cleanup(first, ...later ? [later] : []); }
+});
+
+test('a context extension that prepends a user message does not get a second view', async () => {
+  let now = Date.now();
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-extension-view-', () => now);
+  const children = make('first');
+  const extensions = join(process.env.PI_CODING_AGENT_DIR!, 'extensions');
+  try {
+    mkdirSync(extensions, { recursive: true });
+    writeFileSync(join(extensions, 'prepend.js'), `export default pi => pi.on('context', ({ messages }) => ({
+      messages: [{ role: 'user', timestamp: 1, content: 'extension note' }, ...messages] }));`);
+    const [id] = await children.spawn([{ task: 'review' }], dir);
+    await until(() => !children.active);
+    memory.append('user', 'New while idle');
+    now += hour + 1;
+    await children.tell(id, 'continue');
+    await until(() => !children.active);
+    assert.deepEqual(requests[1], ['extension note', childInput({ task: 'review', view: memory.render() }), 'continue']);
+  } finally { rmSync(join(extensions, 'prepend.js'), { force: true }); await cleanup(children); }
+});
+
 test('a compacted child regains the view on its next cold request without replaying the task', async () => {
   let now = Date.now();
   const { dir, make, memory, requests, cleanup } = await setup('optchat-compact-view-', () => now);
@@ -188,18 +230,34 @@ test('a compacted child regains the view on its next cold request without replay
   } finally { await cleanup(children); }
 });
 
-test('view projection preserves system deltas, sibling notes and other blocks, and handles compaction mid-tool-call', () => {
+test('view projection preserves system deltas, sibling notes and other blocks', () => {
   const system = { role: 'system' as const, content: 'instructions', timestamp: 1 };
   const suffix = '\n\nStarted alongside you: xyz\n\nYour task:\nread this\n</chat>';
   const task = { role: 'user' as const, content: `<chat>\nold\n</chat>${suffix}`, timestamp: 2 };
   const image = { type: 'image' as const, data: 'abc', mimeType: 'image/png' };
   const view = '<chat>\nnew\n</chat>';
   const delta = { ...system, timestamp: 3, content: 'updated instructions' };
-  assert.deepEqual(projectView([system, task, delta], view, 2), [system, { ...task, content: view + suffix }, delta]);
+  assert.deepEqual(projectView([system, task, delta], view, 2), [system, { ...task, content: [{ type: 'text', text: view + suffix }] }, delta]);
   assert.deepEqual(projectView([{ ...task, content: [{ type: 'text', text: task.content }, image] }], view, 2),
     [{ ...task, content: [{ type: 'text', text: view + suffix }, image] }]);
+});
+
+test('mid-tool compaction anchors a cacheable view to the summary even after a warm follow-up', () => {
+  const view = '<chat>\n' + '0+1|summary\n'.repeat(8) + '</chat>';
   const summary = { role: 'compactionSummary' as const, summary: 'progress', tokensBefore: 50, timestamp: 4 };
-  assert.deepEqual(projectView([system, summary], view, 2), [system, { role: 'user', content: view, timestamp: 4 }, summary]);
+  const call: AssistantMessage = { role: 'assistant', timestamp: 5, content: [{ type: 'toolCall', id: 'id', name: 'read', arguments: {} }],
+    api: 'anthropic-messages', provider: 'anthropic', model: 'child', usage: emptyUsage(), stopReason: 'toolUse' };
+  const result = { role: 'toolResult' as const, timestamp: 6, toolCallId: 'id', toolName: 'read', content: [{ type: 'text' as const, text: 'done' }], isError: false };
+  const before = convertToLlm(projectView([summary, call, result], view, 2));
+  const after = convertToLlm(projectView([summary, call, result, { role: 'user', content: 'more', timestamp: 7 }], view, 2));
+  assert.deepEqual(before.map(m => m.role), ['user', 'assistant', 'toolResult']);
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.equal(textContent(after.at(-1)?.content), 'more');
+  cachePayload({ messages: before });
+  const blocks = before[0].content;
+  assert.ok(Array.isArray(blocks));
+  assert.ok(blocks.some(b => b.type === 'text' && b.text.includes('0+1|summary') && 'cache_control' in b));
+  assert.match(textContent(blocks), /progress/);
 });
 
 test('tell resumes a finished child with its earlier conversation, also from an earlier Pi session', async () => {
