@@ -9,7 +9,7 @@ import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
 import { runTranscript } from '../transcript.ts';
 import { Outbox } from './outbox.ts';
-import { listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+import { drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
 /** Mutations are serialized across connections. Save the intent before running: after a process crash an
  * incomplete receipt means uncertain, never permission to launch a second copy or repeat a steer. */
@@ -47,7 +47,9 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   { builtins, noticeMs = 180_000 }: WorkerOptions) {
   let link: Socket | undefined, timer: NodeJS.Timeout | undefined, closing = false;
   const publish = (frame: ToHome) => { if (link) send(link, frame); };
-  const outbox = new Outbox(dir, event => publish({ kind: 'event', event }));
+  // Changes to runs still flow during a snapshot. Wait to replay the journal until Home sees ready.
+  let syncing = false;
+  const outbox = new Outbox(dir, event => { if (!syncing) publish({ kind: 'event', event }); });
   const file = join(dir, 'context.json');
   let context: Context | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
   const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
@@ -103,11 +105,16 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   let queue = children.resumeCutOff().then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
   function accept(socket: Socket) {
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
-    receive<ToWorker>(socket, frame => {
+    receive<ToWorker>(socket, async frame => {
       if (frame.kind === 'hello') {
         if (frame.version !== 1) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
-        for (const run of children.history.records.values()) publish({ kind: 'run', run });
+        syncing = true;
+        for (const run of children.history.records.values()) {
+          if (send(socket, { kind: 'run', run }) === false) await drain(socket);
+          if (link !== socket || !socket.writable) return;
+        }
+        syncing = false;
         lastIdle = idle();
         publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle });
         outbox.replay(); return;

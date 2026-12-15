@@ -236,3 +236,45 @@ test('the worker socket stays bound but refuses new work until child shutdown fi
   } finally { drain.resolve(); await restart; }
   f.bridge(); await f.start('back'); await until(() => f.reports.length);
 });
+
+test('a paused bridge drains a multi-megabyte reconnect snapshot before ready', { timeout: 15_000 }, async t => {
+  const f = await setup(t);
+  const records = f.children.history.records;
+  for (let i = 0; i < 100; i++) {
+    const id = i.toString(16).padStart(8, '0');
+    records.set(id, { id, task: 'archived', report: 'x'.repeat(80_000), cwd: f.workspace, model: 'fixture', thinking: 'off',
+      state: 'completed', started: i, depth: 1, guidance: [], parentSession: '' });
+  }
+  const socket = createConnection(profileSocket(f.workspace, 'remote'));
+  const ready = Promise.withResolvers<string[]>(), seen: string[] = [];
+  socket.on('error', ready.reject).on('close', () => ready.reject(new Error('Link closed before ready')));
+  receive<ToHome>(socket, frame => {
+    if (frame.kind === 'run') seen.push(frame.run.id);
+    if (frame.kind === 'ready') ready.resolve(frame.ids);
+  }, ready.reject);
+  socket.pause(); send(socket, { kind: 'hello', version: 1 });
+  const resume = setTimeout(() => socket.resume(), 150);
+  try {
+    assert.deepEqual(await ready.promise, [...records.keys()]);
+    assert.deepEqual(seen, [...records.keys()]);
+  } finally { clearTimeout(resume); socket.destroy(); }
+});
+
+test('repeated failed handshakes share a single offline tell deadline', async t => {
+  const f = await setup(t), disconnect = f.bridge();
+  const id = await f.start('hold unreachable'), before = f.connects.length;
+  disconnect(); await until(() => f.connects.length > before);
+  const started = Date.now();
+  const elapsed = assert.rejects(f.home.tell(id, 'not sent'), /offline or unreachable/).then(() => Date.now() - started);
+  // The fixture's reachability budget is 500ms. These links never make it past hello.
+  for (let i = 0; i < 6; i++) {
+    await delay(100);
+    const link = createConnection(profileSocket(f.dir, 'remote'));
+    send(link, { kind: 'link', machine: 'lab' });
+    await new Promise<void>((resolve, reject) => {
+      link.once('error', reject).once('data', () => { link.destroy(); resolve(); });
+    });
+  }
+  const ms = await elapsed;
+  assert.ok(ms >= 450 && ms < 950, `tell timed out after ${ms}ms`);
+});

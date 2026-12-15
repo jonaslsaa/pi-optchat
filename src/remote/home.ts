@@ -68,8 +68,10 @@ export class RemoteHome {
       }
       if (!machine) throw new Error('No machine attached.');
       // During import, keep the pipe and backpressure the worker. Never ACK a report we haven't recorded.
-      while (!this.available() && !this.closing && !socket.destroyed) {
-        socket.pause(); await delay(100); socket.resume();
+      if (!this.available()) {
+        socket.pause();
+        try { while (!this.available() && !this.closing && !socket.destroyed) await delay(100); }
+        finally { if (!socket.destroyed) socket.resume(); }
       }
       if (this.closing || this.links.get(machine) !== socket || socket.destroyed) return;
       if (frame.kind === 'idle' || frame.kind === 'ready') {
@@ -115,8 +117,10 @@ export class RemoteHome {
     const { promise, resolve, reject } = Promise.withResolvers<string>();
     const cancel = () => reject(signal?.reason);
     signal?.addEventListener('abort', cancel, { once: true });
-    let timeout: NodeJS.Timeout | undefined;
+    let timeout: NodeJS.Timeout | undefined, waitingForLink = false;
     const route = (socket?: Socket) => {
+      if (!socket && waitingForLink) return; // A failed handshake doesn't buy another offline budget.
+      waitingForLink = !socket;
       clearTimeout(timeout);
       const wait = socket ? 30 * 60_000 : operation.action === 'tell' ? this.retryMs : 30_000;
       timeout = setTimeout(() => reject(new Error(`${machine} ${socket ? 'did not reply' : 'is offline or unreachable'}. ${operation.action} was not confirmed. Check its agents before retrying.`)), wait);

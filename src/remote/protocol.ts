@@ -27,7 +27,17 @@ export type ToHome = Reply | { kind: 'event'; event: Event } | { kind: 'run'; ru
 export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | CatalogEvent) {
   if (!socket.writable) return;
   if (socket.writableLength > 4_000_000) { socket.destroy(); return; }
-  socket.write(JSON.stringify(frame) + '\n');
+  return socket.write(JSON.stringify(frame) + '\n');
+}
+/** A snapshot can exceed the socket queue many times. A dropped bridge must also release the writer. */
+export function drain(socket: Socket) {
+  return new Promise<void>(resolve => {
+    const done = () => {
+      socket.off('drain', done).off('close', done).off('error', done);
+      resolve();
+    };
+    socket.once('drain', done).once('close', done).once('error', done);
+  });
 }
 /** Ordered JSON lines between matching OptChat installations. A broken pipe loses no worker state. */
 export function receive<T>(socket: Socket, handle: (frame: T) => void | Promise<void>, warn: (text: string) => void) {
