@@ -16,10 +16,10 @@ import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
-import { childInput, TASK_HEADER } from './core/messages.ts';
-import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { childInput, splitChildTask } from './core/messages.ts';
+import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { UsageLedger } from './usage.ts';
-import { fullChat, refreshFraction, runLabel, taskHeader, textContent } from './transcript.ts';
+import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
 import { result } from './core/tools.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
@@ -136,10 +136,6 @@ const answering = (session: AgentSession) => new Promise<void>(resolve => {
 export const INTERRUPTED = 'Interrupted by the user:\n\n';
 const interruptedWith = (texts: string[]) => `${INTERRUPTED}${texts.join('\n\n')}`;
 
-/** Windows are parents, not peers. At the top level the parent is the main Pi session. */
-const siblings = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.parentId === b.parentId
-  && (a.parentId !== undefined || a.parentSession === b.parentSession);
-
 /** Pi reads AGENTS.md/CLAUDE.md only at session start and /reload. Re-reading the files Pi loaded picks up edits each run and keeps
  * the session's own choices (`-nc`, its agent dir); a file that can't be read is skipped, as Pi does. A new file still needs /reload. */
 export function refreshContextFiles(options: { contextFiles: Array<{ path: string; content: string }> }) {
@@ -210,14 +206,9 @@ export class Children {
     const live = this.running.get(id);
     return live ? live.session.sessionManager.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []) : this.messages(id);
   }
-  /** A run's messages for zoom, live or finished. A subagent sees its own descendants and its siblings, not their children. */
+  /** A run's messages for zoom, live or finished. */
   transcript(id: string, reader?: string) {
-    const target = this.history.records.get(id);
-    if (!target) return undefined;
-    if (reader) {
-      const self = this.history.records.get(reader);
-      if (!self || !siblings(self, target) && !this.history.descendants(reader).some(run => run.id === id)) return undefined;
-    }
+    if (!this.history.canRead(reader, id)) return undefined;
     const live = this.running.get(id);
     if (!live) return this.messages(id);
     const retained = this.retained(id);
@@ -292,8 +283,8 @@ export class Children {
     const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
     for (const live of launched) {
       live.batch = batch;
-      const hint = batchPeers(launched.filter(other => siblings(live.info, other.info)).map(other => runLabel(other.info)));
-      const work = this.execute(live, childInput({ view: view + hint, task: live.info.task })).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
+      const note = batchPeers(launched.filter(other => isSibling(live.info, other.info)).map(other => runLabel(other.info)));
+      const work = this.execute(live, childInput({ view, note, task: live.info.task })).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
         .finally(() => { this.completions.delete(work); this.changed(); });
       if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
       this.completions.add(work);
@@ -366,11 +357,10 @@ export class Children {
           if (event.source === 'extension') return { action: 'continue' };
           const onError = (path: string, error: unknown) => this.warn(`Could not read skill ${path}: ${String(error)}`);
           if (isView(event.text)) {
-            const at = taskHeader(event.text);
-            if (at < 0) return { action: 'continue' };
-            const prefix = event.text.slice(0, at + TASK_HEADER.length), task = event.text.slice(at + TASK_HEADER.length);
-            const expanded = expandSkills(task, pi.getCommands(), { onError, expandLeading: true });
-            return expanded ? { action: 'transform', text: `${prefix}${expanded}` } : { action: 'continue' };
+            const input = splitChildTask(event.text);
+            if (!input) return { action: 'continue' };
+            const expanded = expandSkills(input.task, pi.getCommands(), { onError, expandLeading: true });
+            return expanded ? { action: 'transform', text: `${input.prefix}${expanded}` } : { action: 'continue' };
           }
           const expanded = expandSkills(event.text, pi.getCommands(), { onError });
           return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
@@ -410,10 +400,11 @@ export class Children {
   }
   private peersTool(id: string) {
     return { name: 'peers', label: 'List sibling agents',
-      description: 'List active subagents with the same parent, their tasks and working directories. Read their chats with zoom(id), even after they finish. Coordinate through your parent, not by polling.',
+      description: 'List active subagents with the same parent, their short task labels and working directories. Read their chats with zoom(id), even after they finish. Coordinate through your parent, not by polling.',
       parameters: Type.Object({}), execute: async () => {
         const self = this.history.records.get(id);
-        const peers = [...this.running.values()].map(live => live.info).filter(run => self && siblings(self, run) && isActiveRun(run));
+        if (!self) return result('No active siblings.');
+        const peers = [...this.running.values()].map(live => live.info).filter(run => isSibling(self, run) && isActiveRun(run));
         return result(peers.map(run => `${runLabel(run)} · ${run.state} · ${run.cwd}`).join('\n') || 'No active siblings.');
       },
     };

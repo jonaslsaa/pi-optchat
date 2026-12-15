@@ -1623,7 +1623,10 @@ test('a parent guides only its own children, and only a window running its own a
     const id = events.find(e => e.name === 'started')?.text; assert.ok(id);
     for (const action of ['spawn', 'tell', 'models'] as const)
       await assert.rejects(client.request(action, JSON.stringify([{ task: 'x' }]), f.dir), new RegExp(`Only a window running its own agent asks for ${action}`));
+    assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('peers'));
     const [other] = await f.children.spawn([{ task: 'not yours' }], f.dir);
+    const peers = f.children.live(other)!.session.agent.state.tools.find(tool => tool.name === 'peers')!;
+    assert.equal(textContent((await peers.execute('test', {})).content), 'No active siblings.');
     await until(() => f.children.history.records.get(other)?.state === 'completed');
     assert.equal(f.children.transcript(id, other), undefined, 'a top-level subagent cannot read a connected window as a sibling');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);

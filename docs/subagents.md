@@ -59,9 +59,9 @@ Every report ends with `Full chat: zoom("<id>")`, so the agent can check it agai
 
 ### Siblings
 
-Subagents started together see each other's IDs and short task labels just after the shared memory view. `peers()` lists active siblings (including paused ones) across spawns, with their state and working directory. A sibling is another subagent of the same parent run, or another direct child of the same main Pi session. Connected windows aren't siblings.
+Subagents started together see each other's IDs and short task labels just after the shared memory view. `peers()` lists active siblings (including paused ones) across spawns, with their state and working directory. A sibling is another subagent of the same parent run, or another direct child of the main agent. Connected windows aren't siblings.
 
-This is read-only: a sibling can use `zoom` with a known ID even after the other finishes, but only the parent can guide or resume it with `tell`.
+This is read-only: a sibling can use `zoom` with a known ID even after the other finishes, but siblings cannot guide or resume each other with `tell`.
 
 ## The "agents at work" status line
 

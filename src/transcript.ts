@@ -3,7 +3,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { getCurrentSystemMessage, type SystemMessage } from '@earendil-works/pi-ai';
 import { cap, flat, isView, type Memory } from './core/memory.ts';
-import { completedExchange, logMessage as log, TASK_HEADER, textContent as text, withView } from './core/messages.ts';
+import { completedExchange, logMessage as log, splitChildTask, textContent as text, withView } from './core/messages.ts';
 import { AT_WORK } from './core/prompts.ts';
 import { record } from './core/cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
@@ -102,11 +102,6 @@ function latestExchange(branch: readonly SessionEntry[]) {
 /** Ends every subagent report, so the parent knows it can check the report against what the child did. */
 export const fullChat = (id: string) => `Full chat: zoom("${id}")`;
 export const withoutFullChat = (text: string) => text.replace(/\n\nFull chat: zoom\("[\w-]+"\)$/gm, '');
-/** The first input may name batch mates between the view and the task. Their labels are single lines. */
-export function taskHeader(text: string) {
-  const end = text.indexOf('\n</chat>');
-  return end < 0 ? -1 : text.indexOf(TASK_HEADER, end);
-}
 /** Tool calls and results in a run transcript keep their head and tail, so a page holds many steps. */
 const STEP = 1_000;
 /** A subagent's chat for zoom, as `kind|text` lines: its task without the memory view, replies, tool calls and results, and what it was told. */
@@ -114,8 +109,9 @@ export function runTranscript(messages: readonly AgentMessage[]) {
   const task = messages.find(message => message.role === 'user');
   return messages.flatMap(message => {
     if (message.role === 'user') {
-      const text = textContent(message.content, false), at = taskHeader(text);
-      return [`user|${message === task && isView(text) && at >= 0 ? text.slice(at).trimStart() : text}`];
+      const text = textContent(message.content, false);
+      const input = message === task && isView(text) ? splitChildTask(text) : undefined;
+      return [`user|${input?.withHeader ?? text}`];
     }
     if (message.role === 'toolResult') return [`echo|${cap(`${message.toolName}: ${textContent(message.content, false)}`, STEP)}`];
     if (message.role !== 'assistant') return [];

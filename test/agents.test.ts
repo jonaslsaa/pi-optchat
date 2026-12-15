@@ -607,6 +607,9 @@ test('batch hints stay outside the view and skill expansion; peers lists active 
     assert.match(await call('zoom', { id: later }), /^user\|Your task:\nCheck output/);
     await assert.rejects(call('zoom', { id: cousin }), /No run/);
     assert.equal(children.transcript(writer, other), undefined, 'a sibling cannot see my children');
+    assert.equal(await children.interrupt(later), 'paused');
+    await until(() => children.live(later)?.info.state === 'paused');
+    assert.ok((await call('peers')).includes(`${later} "Verify" · paused ·`));
     await children.stop(later);
     await children.live(later)?.completion;
     assert.ok(!(await call('peers')).includes(later));
