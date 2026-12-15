@@ -18,7 +18,7 @@ import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
 import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
-import { ReportBatch, type ChildReport } from './report-batch.ts';
+import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { UsageLedger } from './usage.ts';
 import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
@@ -60,7 +60,7 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
   builtins?: () => Iterable<string>;
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
-  hold?: (batch: string, texts: string[]) => void;
+  hold?: HoldReports;
   /** Read on every spawn, so a changed profile setting applies to the next one. Missing settings take their defaults. */
   settings?: () => Partial<Settings>;
   /** The compactor's handoff, when the window can't write its own. */
@@ -253,7 +253,7 @@ export class Children {
   /** The spawn tools' answer, saying how this spawn's reports will come back. */
   async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string) {
     const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId);
-    return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
+    return `Started: ${ids.join(', ')}. ${grouped ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
   private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
@@ -279,7 +279,7 @@ export class Children {
     const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
-    const batch = groupReports && !connected ? new ReportBatch(ids) : undefined;
+    const batch = groupReports && !connected && ids.length > 1 ? new ReportBatch(ids) : undefined;
     // Siblings on one model and directory send the same system prompt, tools and view. Anthropic can't read a cache entry
     // still being written, so their first requests wait until the first sibling starts answering and read its entry instead.
     const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
@@ -427,7 +427,8 @@ export class Children {
       parameters: Type.Object({ message: Type.String() }), execute: async (_id: string, args: { message: string }) => {
         const message = args.message.trim();
         if (!message) throw new Error('Message is empty.');
-        const run = this.history.records.get(id), parentId = run?.parentId;
+        const run = this.history.records.get(id);
+        const parentId = run ? run.parentId : initialParent;
         const text = `${reportHead(run ?? { id })} ${connected ? 'Connected agent message' : 'Message from subagent (still running)'}: ${message}`;
         if (!await this.toParent(parentId, text)) throw new Error('Your parent is no longer running.');
         return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
@@ -678,15 +679,11 @@ export class Children {
   }
   /** Sends a run's report to its parent; in a grouped spawn, only once every child of the spawn has one. */
   private async deliver(live: LiveRun, answer: string) {
-    const { id } = live.info, batch = live.batch;
+    const { id, parentId } = live.info, batch = live.batch;
     live.batch = undefined; // A pause spends the slot just like a final answer.
-    const parentId = this.history.records.get(id)?.parentId;
     const report = { id, text: answer };
-    const { ready, reports } = batch?.collect(report) ?? { ready: true, reports: [report] };
-    if (batch && !ready) {
-      if (!parentId) this.options.hold?.(batch.key, reports.map(r => r.text));
-      return;
-    }
+    const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold) : [report];
+    if (!reports) return;
     if (parentId && !this.history.records.get(parentId)?.window) return this.queueReports(parentId, reports);
     const text = reports.map(r => r.text).join('\n\n'), count = batch ? reports.length : undefined;
     if (this.closing) this.memory.append('work', text);
@@ -695,7 +692,7 @@ export class Children {
       this.memory.append('work', text);
       this.warn(`Subagent report saved but could not wake the parent: ${String(error)}`);
     }
-    if (batch && reports.length > 1) this.options.hold?.(batch.key, []);
+    batch?.delivered();
   }
   /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
   async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {

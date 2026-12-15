@@ -199,6 +199,16 @@ test('one spawn\'s reports arrive together once its last child finishes, also to
     assert.equal(children.transcript(boss, x), undefined, 'a child cannot read its parent\'s chat');
     assert.equal(reports.at(-1), `[${boss}] boss heard: [${x}] x done\n\n[${y}] y done`, 'the parent is woken once, with both reports');
     assert.equal(held.length, journaled, 'a parent subagent holds its children\'s reports itself; they would not outlive it');
+
+    const window: string[] = [];
+    await children.adopt({ id: 'remote01', task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid }, { announce: false });
+    children.connectWindow('remote01', text => { window.push(withoutFullChat(text)); return true; });
+    const [m, n] = await children.spawn([{ task: 'm' }, { task: 'n' }], dir, undefined, 'remote01');
+    await until(() => releases.has('m') && releases.has('n'));
+    releases.get('n')!(); releases.get('m')!();
+    await until(() => !children.active);
+    assert.deepEqual(window, [`[${m}] m done\n\n[${n}] n done`]);
+    assert.equal(held.length, journaled, 'a remote window neither writes nor clears a hold in Main');
   } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
@@ -603,6 +613,7 @@ test('a child steers its current parent mid-run and queues its final report sepa
     await children.interrupt(worker);
     await child.completion;
     assert.deepEqual(parent.pendingReports.map(withoutFullChat), [`[${worker}] Now doing: Interrupted by the user:\n\nFinish.`]);
+    assert.deepEqual(parent.session.getSteeringMessages(), [`[${worker}] Message from subagent (still running): Which file?`], 'the final answer did not steer the parent');
     assert.deepEqual(reports, [], 'neither message went to Main');
   } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
