@@ -4,7 +4,7 @@ The README covers the basics. This page has the rest.
 
 ## What a child gets
 
-- The profile's memory view (frozen at launch), its instructions, read-only `zoom`/`date`, and normal coding tools plus your installed extensions (except pi-optchat itself).
+- The profile's memory view (refreshed after more than an hour without a reply), its instructions, read-only `zoom`/`date`, and normal coding tools plus your installed extensions (except pi-optchat itself).
 - The Pi built-in extensions the main session loaded: MCP, codemode and tool search.
 
 ### MCP servers
