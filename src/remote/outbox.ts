@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { atomicWrite } from '../store.ts';
 import type { Event } from './protocol.ts';
 
-type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet'>;
+type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet' | 'user'>;
 type Journal = { ackedSeq: number; events: Event[]; held: Record<string, Message> };
 
 /** Only the oldest unacknowledged event is on the wire. Home uses its stable ID as a PendingReports receipt. */
@@ -17,21 +17,27 @@ export class Outbox {
     // As for local PendingReports, release partial groups if the worker restarted.
     for (const [key, message] of Object.entries(this.journal.held)) this.record(message, key);
   }
+  get empty() { return !this.journal.events.length && !Object.keys(this.journal.held).length; }
+  onChange?: () => void;
   private save(next: Journal) {
     atomicWrite(this.file, JSON.stringify(next));
-    this.journal = next;
+    this.journal = next; this.onChange?.();
   }
   replay() { if (this.journal.events.length) this.publish(this.journal.events[0]); }
   hold(key: string, message?: Message) {
     const held = { ...this.journal.held };
-    if (message) held[key] = message;
+    if (message) held[key] = { ...message, parent: held[key]?.parent ?? message.parent };
     else if (held[key]) delete held[key];
     else return;
     this.save({ ...this.journal, held });
   }
   record(message: Message, batch?: string) {
     const { ackedSeq, events } = this.journal, held = { ...this.journal.held };
-    if (batch) delete held[batch];
+    // The window belongs to the group even if its first member has already been deleted.
+    if (batch) {
+      message = { ...message, parent: held[batch]?.parent ?? message.parent };
+      delete held[batch];
+    }
     this.save({ ackedSeq, held, events: [...events, { ...message, seq: ackedSeq + events.length + 1, id: randomUUID() }] });
     if (!events.length) this.replay();
   }

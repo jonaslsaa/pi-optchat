@@ -8,12 +8,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
-import { profileSocket, readRuns } from '../src/files.ts';
+import { attachAgent, profileSocket, readRuns } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { PendingReports } from '../src/pending-reports.ts';
 import { serveHome } from '../src/remote/home.ts';
-import { receive, send, type Connect, type ToHome, type ToWorker } from '../src/remote/protocol.ts';
+import { receive, send, type CatalogEvent, type ToHome, type ToWorker } from '../src/remote/protocol.ts';
 import { OFFLINE, serveWorker } from '../src/remote/worker.ts';
+import { serveWindows } from '../src/window-bridge.ts';
+import { isSibling } from '../src/runs.ts';
 import { runTranscript } from '../src/transcript.ts';
 
 async function until(check: () => unknown) {
@@ -38,7 +40,8 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
   const open = () => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
-  receive<Connect>(catalog, frame => { connects.push(frame.machine); }, warn);
+  const idle: string[] = [];
+  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); }, warn);
   send(catalog, { kind: 'machines', machines: ['lab'] });
   const bridge = (drop?: (frame: ToWorker | ToHome) => boolean) => {
     const a = createConnection(profileSocket(dir, 'remote')), b = createConnection(profileSocket(workspace, 'remote'));
@@ -56,7 +59,17 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
   });
   await until(() => home.remote?.machines.includes('lab'));
   const start = async (task: string) => (await home.start([{ task }], dir, undefined, undefined, undefined, 'lab')).slice(9, 17);
-  return { dir, workspace, home, get children() { return worker.children; }, calls, release, bridge, start, connects, memory, reports,
+  const window = async () => {
+    const id = 'window01', messages: string[] = [];
+    await home.adopt({ id, pid: process.pid, task: 'parent', cwd: dir, model: 'fixture', thinking: 'off' }, { announce: false });
+    t.after(home.connectWindow(id, text => { messages.push(text); return true; }));
+    const spawn = async (tasks: string[], adopt?: string[]) => {
+      const reply = await home.start(tasks.map(task => ({ task })), dir, undefined, id, adopt, 'lab');
+      return reply.slice(9).split('.')[0].split(', ');
+    };
+    return { messages, spawn };
+  };
+  return { dir, workspace, home, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, memory, reports,
     async restart() { await worker.close(); worker = await open(); } };
 }
 
@@ -135,4 +148,91 @@ test('grouped worker results wait for siblings and survive a disconnected finish
   f.bridge(); await until(() => f.reports.length === 1);
   assert.match(f.reports.ready[0].text, /finished hold first.*second/s);
   assert.equal(f.reports.ready[0].count, 2);
+});
+
+test('Home asks for a new link after spawn without another call and waits for the final ACK before idle', async t => {
+  const f = await setup(t);
+  const disconnect = f.bridge();
+  const id = await f.start('hold overnight');
+  await until(() => f.release.has('hold overnight'));
+  const before = f.connects.length, priorIdle = f.idle.length;
+  disconnect(); await until(() => f.connects.length > before);
+  f.release.get('hold overnight')!(); await until(() => !f.children.active);
+  assert.equal(f.reports.length, 0);
+  let dropped = false;
+  f.bridge(frame => { if (frame.kind !== 'ack') return false; dropped = true; return true; });
+  await until(() => dropped && f.connects.length > before + 1);
+  assert.equal(f.idle.length, priorIdle);
+  f.bridge(); await until(() => f.idle.length > priorIdle);
+  assert.equal(f.reports.length, 1);
+  assert.match(f.reports.ready[0].text, /finished hold overnight/);
+  assert.equal(f.home.history.records.get(id)?.state, 'completed');
+});
+
+test('a slow live tell may exceed the reconnect deadline; zoom does not wait behind it', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('hold slow');
+  const tell = f.children.tell.bind(f.children), release = Promise.withResolvers<void>();
+  const slow = t.mock.method(f.children, 'tell', async (...args: Parameters<typeof tell>) => { await release.promise; return tell(...args); });
+  const sent = f.home.tell(id, 'direct', 'user');
+  try {
+    await until(() => slow.mock.callCount() === 1);
+    const page = await f.home.page(id, { limit: 8 }, AbortSignal.timeout(3000));
+    assert.ok(page && 'page' in page);
+    await delay(550);
+  } finally { release.resolve(); }
+  await sent;
+  await until(() => f.memory.root.some(entry => entry.kind === 'user' && f.memory.text(entry.i).includes('Direct guidance')));
+  assert.equal(slow.mock.callCount(), 1);
+});
+
+test('an attached remote agent propagates worker refusal instead of acknowledging stop locally', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('hold stop');
+  const close = await serveWindows(f.dir, f.home, () => true, async () => {});
+  const agent = await attachAgent(f.dir, id, () => {});
+  const stop = t.mock.method(f.children, 'stop', async () => { throw new Error('Worker could not stop'); });
+  try { await assert.rejects(agent.stop(), /Worker could not stop/); }
+  finally { stop.mock.restore(); agent.close(); await close(); }
+});
+
+test('a remote root adopted from a window is a peer of its new coordinator’s children', async t => {
+  const f = await setup(t); f.bridge();
+  const window = await f.window();
+  const [one] = await window.spawn(['hold one']);
+  const [boss] = await window.spawn(['hold boss'], [one]);
+  const [two] = await f.children.spawn([{ task: 'hold two' }], f.workspace, undefined, boss);
+  const adopted = f.children.history.records.get(one)!;
+  assert.equal(adopted.homeWindow, undefined);
+  assert.ok(isSibling(adopted, f.children.history.records.get(two)!));
+  assert.ok(f.children.transcript(one, two));
+});
+
+test('a grouped window report still belongs to the window after deleting its first child', async t => {
+  const f = await setup(t, 2, true); f.bridge();
+  const window = await f.window();
+  const [first] = await window.spawn(['hold deleted', 'hold second']);
+  await until(() => f.release.has('hold second'));
+  await f.home.remove(first);
+  assert.equal(f.children.history.records.has(first), false);
+  f.release.get('hold second')!();
+  await until(() => window.messages.length || f.reports.length);
+  assert.equal(f.reports.length, 0);
+  assert.match(window.messages[0], /Deleted by the user.*finished hold second/s);
+});
+
+test('the worker socket stays bound but refuses new work until child shutdown finishes', async t => {
+  const f = await setup(t);
+  const drain = Promise.withResolvers<void>(), close = f.children.close.bind(f.children);
+  const closing = t.mock.method(f.children, 'close', async () => { await drain.promise; await close(); });
+  const restart = f.restart();
+  try {
+    await until(() => closing.mock.callCount());
+    const socket = createConnection(profileSocket(f.workspace, 'remote'));
+    await new Promise<void>((resolve, reject) => {
+      socket.once('error', reject);
+      socket.once('connect', () => { socket.destroy(); resolve(); });
+    });
+  } finally { drain.resolve(); await restart; }
+  f.bridge(); await f.start('back'); await until(() => f.reports.length);
 });

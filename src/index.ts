@@ -218,7 +218,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (report && !stopping) sendReport(reports, report);
   };
   const stop = async () => {
-    await worker?.close(); worker = undefined;
+    const satellite = worker; worker = undefined; await satellite?.close();
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     const window = rpcWindow; rpcWindow = undefined; await window?.close();
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;

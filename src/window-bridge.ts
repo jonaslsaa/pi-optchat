@@ -180,7 +180,9 @@ export async function serveWindows(directory: string, children: Children, availa
             // The Agents page's stop: the agent and its own agents end, and its report says the user stopped it.
             if (frame.action === 'stop') {
               if (!attached) throw new Error('Only an agent you attached to stops from here; /complete ends this conversation');
-              await started(children.stop(child)); send({ kind: 'reply', id: frame.id }); return;
+              if (children.history.records.get(child)?.machine) await children.stop(child);
+              else await started(children.stop(child));
+              send({ kind: 'reply', id: frame.id }); return;
             }
             if (frame.action === 'resume') {
               // Checked against the agent, not the view, which notices a finish only at its next tick.

@@ -7,8 +7,8 @@ import { bindSocket, profileSocket, type ModelChoice } from '../profiles.ts';
 import type { RunInfo } from '../run-record.ts';
 import type { Settings } from '../settings.ts';
 
-import type { Announcement, Connect } from './catalog.ts';
-export type { Announcement, Connect } from './catalog.ts';
+import type { Announcement, CatalogEvent } from './catalog.ts';
+export type { Announcement, CatalogEvent } from './catalog.ts';
 
 export type Context = { view: string; instructions: string; choice: ModelChoice; settings: Settings; session: string };
 export type Root = { ids: string[]; parent?: string; context: Context };
@@ -19,13 +19,15 @@ export type Operation =
   | { action: 'zoom'; id: string; page: PageRequest };
 export type Request = { kind: 'request'; opId: string; operation: Operation };
 export type Reply = { kind: 'reply'; opId: string } & ({ text: string } | { error: string });
-export type Event = Report & { seq: number; id: string; parent?: string };
+export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type ToWorker = Request | { kind: 'hello'; version: 1 } | { kind: 'ack'; seq: number };
 export type ToHome = Reply | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
-  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[] };
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean } | { kind: 'idle'; idle: boolean };
 
-export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | Connect) {
-  if (!socket.destroyed) socket.write(JSON.stringify(frame) + '\n');
+export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | CatalogEvent) {
+  if (!socket.writable) return;
+  if (socket.writableLength > 4_000_000) { socket.destroy(); return; }
+  socket.write(JSON.stringify(frame) + '\n');
 }
 /** Ordered JSON lines between matching OptChat installations. A broken pipe loses no worker state. */
 export function receive<T>(socket: Socket, handle: (frame: T) => void | Promise<void>, warn: (text: string) => void) {
@@ -33,25 +35,31 @@ export function receive<T>(socket: Socket, handle: (frame: T) => void | Promise<
   socket.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+      if (end > 4_000_000) { socket.destroy(); return; }
       const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
       queue = queue.then(() => { if (!socket.destroyed) return handle(JSON.parse(line)); })
         .catch(error => { socket.destroy(); warn(`Remote agent link: ${String(error)}`); });
     }
+    if (buffer.length > 4_000_000) socket.destroy();
   });
 }
 
 /** The app runs a single worker per workspace; Home already holds its profile lock. */
 export async function listen(directory: string, accept: (socket: Socket) => void) {
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  let closing = false;
   const sockets = new Set<Socket>();
   const server = createServer(socket => {
+    if (closing) { socket.destroy(); return; }
     sockets.add(socket);
     socket.on('error', () => socket.destroy()).on('close', () => sockets.delete(socket));
     accept(socket);
   });
   const close = await bindSocket(server, profileSocket(directory, 'remote'));
-  return () => {
+  return async (drain?: () => Promise<void>) => {
+    closing = true;
     for (const socket of sockets) socket.destroy();
-    return close();
+    // Keep the socket exclusively bound until the workspace is safe to reopen.
+    try { await drain?.(); } finally { await close(); }
   };
 }

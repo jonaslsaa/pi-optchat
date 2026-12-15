@@ -36,11 +36,11 @@ export async function serveWorker(dir: string, cwd: string, registry: ModelRegis
   options: WorkerOptions = {}) {
   if (existsSync(join(dir, 'config.json'))) throw new Error('A worker needs its own workspace, not a profile.');
   // Exclusive bind before recovery: a second startup must not mark the first worker’s runs cut off.
-  const close = await listen(dir, socket => worker.accept(socket));
-  let worker: ReturnType<typeof openWorker>;
+  let worker: ReturnType<typeof openWorker> | undefined;
+  const close = await listen(dir, socket => worker ? worker.accept(socket) : socket.destroy());
   try { worker = openWorker(dir, cwd, registry, warn, options); }
   catch (error) { await close(); throw error; }
-  return { children: worker.children, async close() { await close(); await worker.close(); } };
+  return { children: worker.children, close: () => close(worker.close) };
 }
 
 function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
@@ -50,7 +50,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   const outbox = new Outbox(dir, event => publish({ kind: 'event', event }));
   const file = join(dir, 'context.json');
   let context: Context | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
-  const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (_, text) => outbox.record({ text, quiet: true }));
+  const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
   const parent = (id: string) => children.history.records.get(id)?.homeWindow;
   const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
     async (text, options) => outbox.record({ text, ...options }), warn, dir, {
@@ -60,10 +60,18 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     });
   children.history.onSave = run => publish({ kind: 'run', run });
   children.history.onRemove = id => publish({ kind: 'deleted', id });
+  const idle = () => !children.active && outbox.empty;
+  let lastIdle = idle();
+  function activity() {
+    const current = idle();
+    if (current !== lastIdle) { lastIdle = current; publish({ kind: 'idle', idle: current }); }
+  }
+  children.subscribe(activity);
+  outbox.onChange = activity;
   function disconnected() {
     if (closing || link || !children.active || timer) return;
     timer = setTimeout(() => {
-      for (const run of children.working) if (!run.parentId) void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
+      for (const run of children.working) if (!run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
     }, noticeMs).unref();
   }
   async function perform(op: Operation) {
@@ -96,19 +104,24 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   function accept(socket: Socket) {
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, frame => {
-      if (frame.kind === 'hello' && frame.version === 1) {
+      if (frame.kind === 'hello') {
+        if (frame.version !== 1) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         for (const run of children.history.records.values()) publish({ kind: 'run', run });
-        publish({ kind: 'ready', ids: [...children.history.records.keys()] });
+        lastIdle = idle();
+        publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle });
         outbox.replay(); return;
       }
       if (link !== socket) throw new Error('Worker handshake required.');
       if (frame.kind === 'ack') { outbox.ack(frame.seq); return; }
       if (frame.kind !== 'request') throw new Error('Unknown worker request.');
-      queue = queue.then(async () => {
+      const run = async () => {
         const reply = await execute(dir, frame, perform);
-        send(socket, reply); disconnected();
-      }).catch(error => { warn(String(error)); socket.destroy(); });
+        send(socket, reply); activity(); disconnected();
+      };
+      const fail = (error: unknown) => { warn(String(error)); socket.destroy(); };
+      if (frame.operation.action === 'zoom') void run().catch(fail);
+      else queue = queue.then(run).catch(fail);
     }, warn);
   }
   return { children, accept, async close() { closing = true; clearTimeout(timer); await queue; await children.close(); } };

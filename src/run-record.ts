@@ -43,6 +43,7 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.sessionFile === undefined || typeof value.sessionFile === 'string')
     && (value.report === undefined || typeof value.report === 'string')
     && (value.machine === undefined || typeof value.machine === 'string' && !!value.machine)
+    && (value.homeWindow === undefined || typeof value.homeWindow === 'string' && /^[a-zA-Z0-9-]+$/.test(value.homeWindow))
     && (value.connected === undefined || typeof value.connected === 'boolean')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
     && (value.window === undefined || record(value.window) && typeof value.window.pid === 'number' && (value.window.session === undefined || typeof value.window.session === 'string')

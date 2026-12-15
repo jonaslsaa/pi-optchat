@@ -11,14 +11,16 @@ export interface ChildMemory {
   launch(signal?: AbortSignal): Promise<string>;
   view(previous?: string): string | Promise<string>;
   read(signal?: AbortSignal): Memory | Promise<Memory>;
-  log(kind: 'user' | 'work', text: string): void;
+  log(kind: 'user' | 'work', text: string, receipt?: string): void;
 }
 export function childMemory(source: Memory | ChildMemory): ChildMemory {
   if ('read' in source) return source;
   return {
     async launch(signal) { await source.settle(signal); return source.render(); },
     view: () => source.render(), read: () => source,
-    log: (kind, text) => source.append(kind, text),
+    log(kind, text, receipt) {
+      if (!receipt || !source.root.some(entry => entry.receipt === receipt)) source.append(kind, text, undefined, receipt);
+    },
   };
 }
 

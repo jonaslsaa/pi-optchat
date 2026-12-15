@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWrite } from '../store.ts';
 import type { Socket } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
 import { isRun } from '../run-record.ts';
 import { listen, receive, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
 
-type Pending = { machine: string; request: Request; finish: (reply: Reply) => void };
+type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
 
 /** Local app announcements outlive individual links. A reconnect reissues unanswered requests with the same opId. */
 export class RemoteHome {
@@ -16,6 +17,9 @@ export class RemoteHome {
   private readonly pending = new Map<string, Pending>();
   private closing = false;
   private readonly ready = new Set<Socket>();
+  /** Remains true across an intentional idle disconnect. Unknown after Home restarts: reconnect to drain reports. */
+  private readonly idle = new Set<string>();
+  private readonly announcedIdle = new Set<string>();
   // Main already has PendingReports receipts. For windows, remember the one event per machine
   // that might be replayed: no second event is sent until the worker has persisted our ACK.
   private delivered: Map<string, string>;
@@ -23,8 +27,23 @@ export class RemoteHome {
     this.delivered = new Map(existsSync(receipts) ? JSON.parse(readFileSync(receipts, 'utf8')) : []);
   }
   get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))]; }
-  private connect(machine: string) {
-    for (const [socket, names] of this.catalogs) if (names.includes(machine)) send(socket, { kind: 'connect', machine });
+  private needsLink(machine: string) {
+    return !this.idle.has(machine) || [...this.pending.values()].some(p => p.machine === machine)
+      || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);
+  }
+  private update(machine: string, catalog?: Socket) {
+    if (this.closing) return;
+    const socket = this.links.get(machine), needed = this.needsLink(machine);
+    if (socket && !this.ready.has(socket)) return;
+    if (!socket && !needed) return;
+    if (!catalog && socket && this.announcedIdle.has(machine) === !needed) return;
+    const kind = !socket ? 'connect' : needed ? 'busy' : 'idle';
+    if (needed) this.announcedIdle.delete(machine); else this.announcedIdle.add(machine);
+    for (const [client, names] of this.catalogs) if ((!catalog || client === catalog) && names.includes(machine)) send(client, { kind, machine });
+  }
+  private route(machine: string, socket?: Socket) {
+    for (const p of this.pending.values()) if (p.machine === machine) p.route(socket);
+    this.update(machine);
   }
   accept(socket: Socket, warn: (text: string) => void) {
     let machine: string | undefined;
@@ -32,29 +51,39 @@ export class RemoteHome {
       this.catalogs.delete(socket); this.ready.delete(socket);
       if (machine && this.links.get(machine) === socket) {
         this.links.delete(machine);
-        if ([...this.pending.values()].some(p => p.machine === machine)) this.connect(machine);
+        this.announcedIdle.delete(machine); this.route(machine);
       }
     });
     receive<ToHome | Announcement>(socket, async frame => {
       if (frame.kind === 'machines' && !machine) {
         this.catalogs.set(socket, frame.machines);
-        for (const p of this.pending.values()) if (!this.links.has(p.machine)) this.connect(p.machine);
+        for (const name of frame.machines) this.update(name, socket);
         return;
       }
       if (frame.kind === 'link' && !machine && frame.machine) {
         machine = frame.machine;
         this.links.get(machine)?.destroy(); this.links.set(machine, socket);
+        this.idle.delete(machine);
         send(socket, { kind: 'hello', version: 1 }); return;
       }
-      if (!machine || this.links.get(machine) !== socket || !this.available()) throw new Error('Home unavailable or no machine attached.');
+      if (!machine) throw new Error('No machine attached.');
+      // During import, keep the pipe and backpressure the worker. Never ACK a report we haven't recorded.
+      while (!this.available() && !this.closing && !socket.destroyed) {
+        socket.pause(); await delay(100); socket.resume();
+      }
+      if (this.closing || this.links.get(machine) !== socket || socket.destroyed) return;
+      if (frame.kind === 'idle' || frame.kind === 'ready') {
+        if (frame.idle) this.idle.add(machine); else this.idle.delete(machine);
+      }
       switch (frame.kind) {
         case 'ready': {
           const known = new Set(frame.ids);
           for (const run of this.children.history.records.values()) if (run.machine === machine && !known.has(run.id)) this.children.forget(machine, run.id);
           this.ready.add(socket);
-          for (const p of this.pending.values()) if (p.machine === machine) send(socket, p.request);
+          this.route(machine, socket);
           break;
         }
+        case 'idle': this.update(machine); break;
         case 'run':
           if (!isRun(frame.run) || frame.run.window || frame.run.connected) throw new Error('Invalid remote projection.');
           this.children.project(machine, frame.run); break;
@@ -86,16 +115,23 @@ export class RemoteHome {
     const { promise, resolve, reject } = Promise.withResolvers<string>();
     const cancel = () => reject(signal?.reason);
     signal?.addEventListener('abort', cancel, { once: true });
-    this.pending.set(opId, { machine, request, finish: reply => 'error' in reply ? reject(new Error(reply.error)) : resolve(reply.text) });
-    const timeout = setTimeout(() => reject(new Error(`${machine} is offline or unreachable. ${operation.action} was not confirmed. Check its agents before retrying.`)),
-      operation.action === 'tell' ? this.retryMs : 30_000);
-    const retry = setInterval(() => { if (!this.links.has(machine)) this.connect(machine); }, 500);
+    let timeout: NodeJS.Timeout | undefined;
+    const route = (socket?: Socket) => {
+      clearTimeout(timeout);
+      const wait = socket ? 30 * 60_000 : operation.action === 'tell' ? this.retryMs : 30_000;
+      timeout = setTimeout(() => reject(new Error(`${machine} ${socket ? 'did not reply' : 'is offline or unreachable'}. ${operation.action} was not confirmed. Check its agents before retrying.`)), wait);
+      if (socket) send(socket, request);
+    };
+    this.pending.set(opId, { machine, request, route, finish: reply => 'error' in reply ? reject(new Error(reply.error)) : resolve(reply.text) });
+    const retry = setInterval(() => { if (!this.links.has(machine)) this.update(machine); }, 500);
     try {
       const socket = this.links.get(machine);
-      if (socket && this.ready.has(socket)) send(socket, request); else this.connect(machine);
+      route(socket && this.ready.has(socket) ? socket : undefined);
+      this.update(machine);
       return await promise;
     } finally {
-      clearTimeout(timeout); clearInterval(retry); signal?.removeEventListener('abort', cancel); this.pending.delete(opId);
+      clearTimeout(timeout); clearInterval(retry); signal?.removeEventListener('abort', cancel);
+      this.pending.delete(opId); this.update(machine);
     }
   }
   get busy() { return [...this.pending.values()].some(p => p.request.operation.action !== 'zoom'); }

@@ -103,7 +103,7 @@ export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.O
 export const SPAWN = Type.Object({ tasks: TASKS, adopt: Type.Optional(Type.Array(Type.String(), { minItems: 1,
   description: 'Give one new task ownership of these subagent IDs from your subtree. Their reports go to it instead of you. Needs room for another level. Already finished results are included.' })) });
 export const HOME_SPAWN = Type.Object({ ...SPAWN.properties, machine: Type.Optional(Type.String({ minLength: 1,
-  description: 'Run this whole batch on a named remote machine. Its cwd paths are on that machine (default: worker directory).' })) });
+  description: 'Set only when the user asks to run on a specific machine. Runs the whole batch there. Its cwd paths are on that machine (default: worker directory).' })) });
 export type Task = Static<typeof TASKS>[number];
 export type { ReportOptions };
 /** The tool beside spawn that lists what a task's `model` may be. */
@@ -244,14 +244,15 @@ export class Children {
     if (!this.remote) throw new Error(`${run.machine} is offline.`);
     return this.remote.call(run.machine, { action: 'zoom', id, page }, signal).then(page => ({ page }));
   }
-  project(machine: string, { sessionFile, homeWindow, ...run }: RunInfo) {
+  project(machine: string, { sessionFile, homeWindow, cutOff, ...run }: RunInfo) {
     const existing = this.history.records.get(run.id);
     if (existing && existing.machine !== machine) throw new Error(`Run ID conflict: ${run.id}`);
     const projection = { ...run, machine, parentId: run.parentId ?? homeWindow };
     if (!isDeepStrictEqual(projection, existing)) this.save(projection);
   }
   forget(machine: string, id: string) { this.history.forget(machine, id); this.changed(); }
-  async remoteReport({ id, parent, text, count, quiet }: RemoteEvent) {
+  async remoteReport({ id, parent, text, count, quiet, user }: RemoteEvent) {
+    if (user) return this.memory.log('user', text, `remote:${id}`);
     if (parent && this.live(parent)?.info.connected && await this.toParent(parent, text)) return;
     if (parent) return this.toWindow(parent, text, count, id);
     await this.report(text, { id, count, quiet });
@@ -300,7 +301,12 @@ export class Children {
       if (!remote) throw new Error(`Unknown machine: ${machine}. No machine link is configured.`);
       if (parentId && !this.parentRun(parentId)?.connected) throw new Error('Only Main and connected windows can target a machine.');
       const ids = tasks.map(() => randomUUID().slice(0, 8));
-      return remote.call(machine, { action: 'spawn', ids, tasks, parent: parentId, adopt, context: this.context(await this.memory.launch(signal)) }, signal);
+      if (new Set(ids).size !== ids.length || ids.some(id => this.history.records.has(id))) throw new Error('Run ID collision. Retry spawn.');
+      this.settling++;
+      try {
+        const context = this.context(await this.memory.launch(signal));
+        return remote.call(machine, { action: 'spawn', ids, tasks, parent: parentId, adopt, context }, signal);
+      } finally { this.settling--; }
     }
     const root = target;
     if (adopt) {
@@ -1124,7 +1130,7 @@ export class Children {
   }
   private async askForHandoff(session: AgentSession, run: RunInfo, signal: AbortSignal) {
     // Its children that this ending stopped never reported to it, so it is told they were stopped.
-    const stopped = this.history.descendants(run.id).filter(child => child.parentId === run.id && child.state !== 'completed' && child.state !== 'failed').map(child => child.id);
+    const stopped = this.history.descendants(run.id).filter(child => !child.machine && child.parentId === run.id && child.state !== 'completed' && child.state !== 'failed').map(child => child.id);
     const limit = AbortSignal.any([AbortSignal.timeout(this.options.windowHandoffTimeout ?? HANDOFF_TIMEOUT), signal]);
     limit.throwIfAborted();
     // It may check facts with tools first, as in any turn. The handoff is its final reply: text next to an earlier tool call never counts.
