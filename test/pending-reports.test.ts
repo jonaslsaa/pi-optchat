@@ -26,17 +26,36 @@ test('recovery keeps quiet starts and partial groups, not Pi queue state or repo
   const reports = open();
   const start = reports.record('window started', memory, { quiet: true });
   assert.ok(start);
-  start.steered = true;
+  reports.beginSend(start, true);
   reports.hold('group', ['one']);
-  reports.record('logged', memory);
+  const logged = reports.record('logged', memory);
+  assert.ok(logged);
+  reports.beginSend(logged, true);
   reports.hold('group', ['one', 'two']);
   memory.append('work', 'logged', undefined, reportReceipt('logged')); // crash before acknowledgement
   assert.deepEqual(saved(), [{ text: 'window started', quiet: true }, { text: 'logged' }, { text: 'one\n\ntwo', count: 2, batch: 'group' }]);
   const recovered = open();
   assert.deepEqual(recovered.ready.map(r => r.text), ['window started', 'one\n\ntwo']);
   assert.ok(recovered.isQuiet('window started'));
-  assert.equal(recovered.ready[0].steered, undefined);
+  assert.deepEqual(recovered.steered, []);
   assert.deepEqual(saved(), [{ text: 'window started', quiet: true }, { text: 'one\n\ntwo', count: 2 }]);
+});
+
+test('a busy turn promotes quiet reports once; retrying at settle clears the steer even for a quiet report', t => {
+  const { memory, open } = fixture(t);
+  const reports = open();
+  const quiet = reports.record('window started', memory, { quiet: true });
+  const first = reports.record('first', memory), second = reports.record('second', memory);
+  assert.ok(quiet && first && second);
+  assert.deepEqual(reports.beginSend(quiet, true), [quiet]);
+  assert.deepEqual(reports.steered, []);
+  assert.deepEqual(reports.beginSend(first, true), [quiet, first]);
+  assert.deepEqual(reports.beginSend(second, true), [second]);
+  reports.acknowledge('first');
+  assert.deepEqual(reports.steered, [quiet, second]);
+  for (const report of reports.steered) assert.deepEqual(reports.beginSend(report, false), [report]);
+  assert.deepEqual(reports.steered, []);
+  assert.deepEqual(reports.ready, [quiet, second], 'retry is not an acknowledgement');
 });
 
 test('a batch hold survives a matching acknowledgement and clears independently of other holds', t => {
@@ -62,7 +81,7 @@ test('a retried steer is suppressed but distinct reports with identical text are
   const reports = open(), receipt = reportReceipt('done');
   reports.record('done', memory, { once: true });
   assert.equal(reports.record('done', memory, { once: true }), undefined);
-  assert.equal(reports.receiptFor('done', memory, [undefined, reportReceipt('other')]), receipt);
+  assert.equal(reports.receiptFor('done', memory, ['input-id', reportReceipt('other')]), receipt);
   assert.equal(reports.receiptFor('done', memory, [receipt]), undefined);
   reports.record('done', memory, { count: 2 });
   assert.equal(reports.receiptFor('done', memory, [receipt]), receipt);

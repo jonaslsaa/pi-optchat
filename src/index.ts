@@ -19,11 +19,11 @@ import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './cor
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
-import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS, type ReportOptions } from './agents.ts';
+import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
-import { PendingReports, type Report } from './pending-reports.ts';
+import { PendingReports, type Report, type ReportOptions } from './pending-reports.ts';
 import { expandSkills, parseSkillBlocks } from './skills.ts';
 import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
@@ -201,19 +201,16 @@ export default function optchat(pi: ExtensionAPI) {
     }
   };
   // Shown as a dark background box, not as the user's own message.
-  const sendReport = (report: Report) => {
-    const message = ({ text, count }: Report) => ({ customType: REPORT_TYPE, content: text, display: true, details: { count } });
-    if (report.quiet) { pi.sendMessage<ReportDetails>(message(report), { deliverAs: 'nextTurn' }); return; }
-    // A running turn takes this report now, ahead of the quiet ones Pi holds for the next turn: they go in first (their held copy is dropped).
-    for (const r of [...idle() ? [] : required().reports.ready.filter(r => r.quiet && !r.steered), report]) {
-      r.steered = !idle();
-      pi.sendMessage<ReportDetails>(message(r), { triggerTurn: true, deliverAs: 'steer' });
+  const sendReport = (reports: PendingReports, report: Report) => {
+    for (const { text, count } of reports.beginSend(report, !idle())) {
+      pi.sendMessage<ReportDetails>({ customType: REPORT_TYPE, content: text, display: true, details: { count } },
+        report.quiet ? { deliverAs: 'nextTurn' } : { triggerTurn: true, deliverAs: 'steer' });
     }
   };
   const deliverReport = async (text: string, options?: ReportOptions) => {
     const { reports, memory } = required();
     const report = reports.record(text, memory, options);
-    if (report && !stopping) sendReport(report);
+    if (report && !stopping) sendReport(reports, report);
   };
   const stop = async () => {
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
@@ -309,13 +306,13 @@ export default function optchat(pi: ExtensionAPI) {
       const queuedReports = reports.ready;
       if (!pendingImport(dir)) {
         // Queued before handoff recovery can start a turn, so a saved window start goes in ahead of that window's handoff.
-        for (const r of queuedReports) if (r.quiet) sendReport(r);
+        for (const r of queuedReports) if (r.quiet) sendReport(reports, r);
         const recover = (work: Promise<void>, what: string) => work.catch(error => ctx.ui.notify(`${what}: ${errorText(error)}`, 'error'));
         // Only an interactive Pi picks cut-off subagents up by itself: a one-shot headless run would stop them again as it exits,
         // and an RPC host (the OptChat app) asks its user first, then sends `resume-cut-off` (pi-optchat/files' resumeCutOff).
         recovery = Promise.all([recover(children.recoverHandoffs(), 'Handoff recovery'), ...ctx.mode === 'tui' ? [recover(children.resumeCutOff(), 'Resuming subagents')] : []]).then(() => {});
       }
-      setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(r); });
+      setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
     } catch (error) {
       await closeWindows?.(); closeWindows = undefined;
       untitle?.(); untitle = undefined; title.clear();
@@ -507,12 +504,14 @@ export default function optchat(pi: ExtensionAPI) {
         const text = textContent(message.content);
         if (bounded.role === 'custom' && bounded.customType === REPORT_TYPE) {
           const { reports, memory } = active;
-          const receipt = reports.receiptFor(text, memory, run.slice(logged).map(m => receipts.get(m)));
+          const receipt = reports.receiptFor(text, memory, [...receipts.values()]);
           if (!receipt) return { message: { ...bounded, content: DUPLICATE_REPORT, display: false } };
           receipts.set(message, receipt);
           // Pi puts a quiet report it held (a window's start) after the report that starts the turn (its handoff): it goes first.
-          const at = run.findLastIndex(m => m.role === 'user' && !reports.isQuiet(textContent(m.content)));
-          if (logged === 0 && reports.isQuiet(text) && receipts.get(run[at])?.startsWith(REPORT_RECEIPT)) ahead = at;
+          if (logged === 0 && reports.isQuiet(text)) {
+            const at = run.findLastIndex(m => m.role === 'user' && !reports.isQuiet(textContent(m.content)));
+            if (receipts.get(run[at])?.startsWith(REPORT_RECEIPT)) ahead = at;
+          }
         } else {
           // The inbox journaled the typed input: match without image references or Pi's image notes.
           const typed = typedText(message.content), skills = parseSkillBlocks(typed.bare);
@@ -592,7 +591,7 @@ export default function optchat(pi: ExtensionAPI) {
     collectUsage(ctx);
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
-    if (active && !fault && !stopping) for (const r of active.reports.ready) if (r.steered) sendReport(r);
+    if (active && !fault && !stopping) for (const r of active.reports.steered) sendReport(active.reports, r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
