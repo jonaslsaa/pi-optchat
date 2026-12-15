@@ -253,7 +253,7 @@ export class Children {
   /** The spawn tools' answer, saying how this spawn's reports will come back. */
   async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string) {
     const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId);
-    return `Started: ${ids.join(', ')}. ${grouped ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
+    return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
   private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
@@ -279,7 +279,8 @@ export class Children {
     const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
-    const batch = groupReports && !connected && ids.length > 1 ? new ReportBatch(ids) : undefined;
+    // Even a single grouped child queues a pause note as a report instead of steering a busy parent.
+    const batch = groupReports && !connected ? new ReportBatch(ids) : undefined;
     // Siblings on one model and directory send the same system prompt, tools and view. Anthropic can't read a cache entry
     // still being written, so their first requests wait until the first sibling starts answering and read its entry instead.
     const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;

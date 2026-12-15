@@ -1081,6 +1081,22 @@ test('with grouped reports, deleting one child of a spawn still lets its sibling
   } finally { await children.close(); removeDir(dir); }
 });
 
+test('with grouped reports, pausing a single child queues its note without steering the busy parent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pause-single-'));
+  const { children, asked, memory } = await busyChildren(dir, [], { settings: () => ({ ...nested(), groupReports: true }) });
+  try {
+    const [boss] = await children.spawn([{ task: 'coordinate' }], dir);
+    const [worker] = await children.spawn([{ task: 'work' }], dir, undefined, boss);
+    await until(() => asked.length === 2);
+    const parent = children.live(boss)!;
+    assert.equal(parent.session.isStreaming, true);
+    await children.interrupt(worker);
+    await until(() => children.live(worker)?.info.state === 'paused');
+    assert.deepEqual(parent.session.getSteeringMessages(), []);
+    assert.deepEqual(parent.pendingReports, [`[${worker}] Interrupted by the user; it waits for their next message, so no report until then.`]);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
 test('resuming before a sibling finishes leaves the pause note in the original batch', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-pause-rejoin-'));
   const reports: string[] = [];
