@@ -26,6 +26,14 @@ export class ReportBatch {
     }
   }
 
+  /** A child leaving for another parent may be the last one this batch was waiting for. */
+  drop(id: string) {
+    if (!this.slots.has(id) || this.slots.get(id)) throw new Error(`${id} has no open slot in this report batch.`);
+    this.slots.delete(id);
+    const reports = [...this.slots.values()].filter(slot => slot !== undefined);
+    if (reports.length && reports.length === this.slots.size) return reports;
+  }
+
   /** Clear only a hold we actually wrote, under its original key. */
   delivered() {
     this.heldBy?.(this.key, []);
