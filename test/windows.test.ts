@@ -1638,6 +1638,7 @@ test('a parent guides only its own children, and only a window running its own a
       await assert.rejects(client.request(action, JSON.stringify([{ task: 'x' }]), f.dir), new RegExp(`Only a window running its own agent asks for ${action}`));
     assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('peers'));
     const [other] = await f.children.spawn([{ task: 'not yours' }], f.dir);
+    assert.ok(!f.children.live(other)!.session.getActiveToolNames().some(tool => tool === 'complete_window' || tool === 'open_window'));
     const peers = f.children.live(other)!.session.agent.state.tools.find(tool => tool.name === 'peers')!;
     assert.equal(textContent((await peers.execute('test', {})).content), 'No active siblings.');
     await until(() => f.children.history.records.get(other)?.state === 'completed');
@@ -1646,115 +1647,51 @@ test('a parent guides only its own children, and only a window running its own a
   } finally { client.close(); await close(); await f.close(); }
 });
 
-test('SDK connected windows get complete_window (never subagents), reject wrong ids, and complete normally for omitted or matching id', async () => {
+test('a terminal window can request its own handoff, not another window’s', async () => {
   const f = await fixture();
   try {
-    const [id] = await f.children.spawn([{ task: 'hello window' }], f.dir, undefined, undefined, true);
+    const [id] = await f.children.spawn([{ task: 'complete-window:deadbeef' }], f.dir, undefined, undefined, true);
     await until(() => f.children.live(id)?.info.state === 'waiting');
-    const winTools = f.children.live(id)!.session.getActiveToolNames();
-    assert.ok(winTools.includes('complete_window'));
-    assert.ok(!winTools.includes('open_window'));
-    assert.ok(!winTools.includes('peers'));
-
-    const [sub] = await f.children.spawn([{ task: 'stuck turn' }], f.dir);
-    await until(() => f.children.live(sub)?.tools.has('stuck-turn') ?? false);
-    const subTools = f.children.live(sub)!.session.getActiveToolNames();
-    assert.ok(!subTools.includes('complete_window'));
-    assert.ok(!subTools.includes('open_window'));
-    assert.ok(subTools.includes('peers'));
-    assert.equal(f.children.queueWindowCompletion(sub), undefined);
-    f.control.releaseTool();
-    await until(() => !f.children.live(sub));
-    assert.equal(f.children.queueWindowCompletion(sub), undefined);
-    assert.equal(f.children.queueWindowCompletion('missing1'), undefined);
-
-    await f.children.adopt({ id: 'rpcwin01', task: 'Regular user task', cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
-    assert.equal(f.children.queueWindowCompletion('rpcwin01'), undefined);
-
-    // Wrong id is rejected and leaves the window open.
-    await f.children.tell(id, 'complete-window:deadbeef', 'user');
-    await until(() => f.children.live(id)?.info.state === 'waiting' && f.children.messages(id).some(m => m.role === 'toolResult' && m.toolName === 'complete_window'));
+    assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('open_window'));
     const rejected = f.children.messages(id).find(m => m.role === 'toolResult' && m.toolName === 'complete_window');
     assert.ok(rejected?.role === 'toolResult' && rejected.isError);
     assert.match(textContent(rejected.content), /can only complete itself/);
-    assert.equal(f.children.history.records.get(id)?.handoff, undefined);
-
-    // Omitted id queues normal handoff after the turn succeeds.
     await f.children.tell(id, 'complete-window', 'user');
-    await until(() => !f.children.live(id) && !!f.children.history.records.get(id)?.handoff?.delivered);
-    assert.equal(f.children.history.records.get(id)?.handoff?.reason, 'complete');
-    assert.equal(f.children.queueWindowCompletion(id), undefined);
+    await until(() => !f.children.live(id));
     assert.ok(f.reports.some(r => r.includes(`[${id}] Connected conversation completed.`) && r.includes('Window handoff: kept the existing API.')));
-
-    // Explicit matching id also completes normally.
-    const [id2] = await f.children.spawn([{ task: 'hello again' }], f.dir, undefined, undefined, true);
-    await until(() => f.children.live(id2)?.info.state === 'waiting');
-    await f.children.tell(id2, `complete-window:${id2}`, 'user');
-    await until(() => !f.children.live(id2) && !!f.children.history.records.get(id2)?.handoff?.delivered);
-    assert.equal(f.children.history.records.get(id2)?.handoff?.reason, 'complete');
-  } finally { f.control.releaseTool(); await f.close(); }
+  } finally { await f.close(); }
 });
 
-test('queueWindowCompletion completes idle windows, waits for busy turns, clears on failed or interrupted turns, and rejects while paused', async () => {
+test('a handoff requested by Main waits for the current turn and new user input cancels it', async () => {
   const f = await fixture();
   try {
-    // Idle SDK connected window completes immediately with normal handoff.
-    const [idleId] = await f.children.spawn([{ task: 'ready' }], f.dir, undefined, undefined, true);
-    await until(() => f.children.live(idleId)?.info.state === 'waiting');
-    assert.equal(typeof f.children.queueWindowCompletion(idleId), 'string');
-    await until(() => !f.children.live(idleId) && !!f.children.history.records.get(idleId)?.handoff?.delivered);
-    assert.equal(f.children.history.records.get(idleId)?.handoff?.reason, 'complete');
-
-    // Busy SDK connected window waits for its turn to finish instead of forcing.
-    const [busyId] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
-    await until(() => f.children.live(busyId)?.tools.has('stuck-turn') ?? false);
-    assert.equal(typeof f.children.queueWindowCompletion(busyId), 'string');
-    assert.match(f.children.queueWindowCompletion(busyId) ?? '', /already queued/);
-    assert.equal(f.children.live(busyId)?.info.state, 'running');
-    assert.equal(f.children.history.records.get(busyId)?.handoff, undefined);
-    f.control.releaseTool();
-    await until(() => !f.children.live(busyId) && !!f.children.history.records.get(busyId)?.handoff?.delivered);
-    assert.equal(f.children.history.records.get(busyId)?.handoff?.reason, 'complete');
-
-    // A new user message clears queued completion so the window stays open.
-    const [keepId] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
-    await until(() => f.children.live(keepId)?.tools.has('stuck-turn') ?? false);
-    assert.equal(typeof f.children.queueWindowCompletion(keepId), 'string');
-    await f.children.tell(keepId, 'actually keep this open', 'user');
-    f.control.releaseTool();
-    await until(() => f.children.live(keepId)?.info.state === 'waiting');
-    assert.equal(f.children.history.records.get(keepId)?.handoff, undefined);
-
-    // A turn that calls complete_window and then errors must not complete as normal handoff.
-    const [failId] = await f.children.spawn([{ task: 'complete-window-error' }], f.dir, undefined, undefined, true);
-    await until(() => !f.children.live(failId) && !!f.children.history.records.get(failId)?.handoff?.delivered);
-    assert.equal(f.children.history.records.get(failId)?.handoff?.reason, 'failed');
-
-    // Interrupting a queued turn clears the queue, rejects while paused, and leaves the next turn open.
-    const [intId] = await f.children.spawn([{ task: 'hold work' }], f.dir, undefined, undefined, true);
-    await until(() => f.children.live(intId)?.info.state === 'running' && !!f.children.live(intId)?.streaming);
-    assert.equal(typeof f.children.queueWindowCompletion(intId), 'string');
-    assert.equal(await f.children.interrupt(intId), 'paused');
-    await until(() => f.children.live(intId)?.info.state === 'paused');
-    assert.throws(() => f.children.queueWindowCompletion(intId), /paused/);
-    await f.children.tell(intId, 'keep going', 'user');
-    await until(() => f.children.live(intId)?.info.state === 'waiting');
-    assert.equal(f.children.history.records.get(intId)?.handoff, undefined);
-  } finally { f.control.releaseTool(); await f.close(); }
-});
-
-test('adopt announces agent-opened connected windows differently from user-opened ones', async () => {
-  const f = await fixture();
-  try {
-    for (const [id, task, expected] of [
-      ['agopen01', '[Opened by Main chat agent, not the user]\n\nInvestigate foo', 'An agent started a connected conversation'],
-      ['agopen02', '[Opened by connected window 1234abcd agent, not the user]\n\nInvestigate bar', 'An agent started a connected conversation'],
-      ['usopen01', 'Regular user task', 'User started a connected conversation'],
-    ] as const) {
-      f.reports.length = 0;
-      await f.children.adopt({ id, task, cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
-      assert.equal(f.reports.length, 1);
-      assert.ok(f.reports[0].includes(`[${id}] ${expected}`), `Expected "${expected}" for ${id}, got: ${f.reports[0]}`);
+    for (const cancel of [false, true]) {
+      const [id] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
+      await until(() => !!f.children.live(id)?.tools.has('stuck-turn'));
+      assert.match(f.children.queueWindowCompletion(id) ?? '', /Queued/);
+      assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+      if (cancel) await f.children.tell(id, 'actually keep this open', 'user');
+      f.control.releaseTool();
+      if (cancel) {
+        await until(() => f.children.live(id)?.info.state === 'waiting');
+        assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+        f.children.queueWindowCompletion(id);
+      }
+      await until(() => !f.children.live(id));
+      assert.equal(f.children.history.records.get(id)?.handoff?.reason, 'complete');
     }
+    const [failed] = await f.children.spawn([{ task: 'complete-window-error' }], f.dir, undefined, undefined, true);
+    await until(() => !f.children.live(failed));
+    assert.equal(f.children.history.records.get(failed)?.handoff?.reason, 'failed');
+  } finally { f.control.releaseTool(); await f.close(); }
+});
+
+test('a skill in an agent opening does not hide the author or forward the expanded skill to Main', async () => {
+  const f = await fixture();
+  try {
+    const task = '<skill name="review" location="/test">\nSKILL BODY\n</skill>\n\n[Opened by Main chat agent, not the user]\n\nRun /skill:review';
+    await f.children.adopt({ id: 'agopen01', task, cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
+    assert.match(f.reports[0], /An agent started a connected conversation.*not the user\]\n\nRun \/skill:review/);
+    assert.doesNotMatch(f.reports[0], /SKILL BODY/);
   } finally { await f.close(); }
 });

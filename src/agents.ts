@@ -14,7 +14,7 @@ import { completeWindowTool } from './window-tools.ts';
 import { searchTool } from './core/tools.ts';
 import { isView, VIEW } from './core/memory.ts';
 import { childView } from './child-view.ts';
-import { expandSkills } from './skills.ts';
+import { expandSkills, parseSkillBlocks } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { memoryGeneration } from './replica-sync.ts';
@@ -1138,8 +1138,9 @@ export class Children {
   }
   async adopt(window: RemoteWindow, { announce = true } = {}) {
     const { id, cwd, task } = window;
-    const starter = AGENT_OPENED_WINDOW.test(task) ? 'An agent' : 'User';
-    if (this.registerWindow(window) && announce) await this.report(`[${id}] ${starter} started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
+    const opening = parseSkillBlocks(task)?.body ?? task;
+    const byAgent = AGENT_OPENED_WINDOW.test(opening);
+    if (this.registerWindow(window) && announce) await this.report(`[${id}] ${byAgent ? 'An agent' : 'User'} started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${byAgent ? opening : task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
   }
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     run.handoff = { reason, ...(written?.unread?.length ? { unread: written.unread } : {}) }; run.ended = Date.now();

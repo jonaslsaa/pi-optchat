@@ -14,7 +14,7 @@ const Open = Type.Object({
 const Complete = Type.Object({ id: Type.Optional(Type.String({ minLength: 1 })) });
 
 export function completeWindowTool(complete: (id: string | undefined, ctx: ExtensionContext) => Promise<string>, self: boolean): ToolDefinition<typeof Complete> {
-  return { name: 'complete_window', label: 'Complete connected window', parameters: Complete,
+  return { name: 'complete_window', label: 'Request handoff', parameters: Complete,
     description: `Hand ${self ? 'this conversation' : 'the connected conversation named by id'} back to Main when the user wants to wrap it up, not just because work finished. A busy window waits for its turn to finish.`,
     async execute(_call, { id }, _signal, _update, ctx) { return result(await complete(id, ctx)); },
   };
