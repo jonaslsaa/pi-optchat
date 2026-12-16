@@ -1133,17 +1133,18 @@ export class Children {
     const pending: { id: string; run: RunInfo; written: RemoteHandoff }[] = [];
     for (const window of queuedWindows(this.profileDirectory)) {
       if (!window.reason && alive(window.pid)) continue;
-      const { reason = 'disconnected', text, undelivered: missed, unread, ...rest } = window, known = this.history.records.get(window.id);
+      const { reason = 'disconnected' } = window, known = this.history.records.get(window.id);
       if (known && placement(known) === 'machine') continue;
       try {
         if (!known || known.window && !known.handoff?.delivered) {
-          // Its own ending wins over the `owner-stopped` one a restart gave a record whose window was gone by then.
-          if (known && !isActiveRun(known)) delete known.handoff;
-          else this.registerWindow(rest);
+          if (!known || isActiveRun(known)) this.registerWindow(window);
           const run = this.history.records.get(window.id);
-          if (run?.window && !run.handoff) {
-            this.prepareRemoteEnd(run, reason, { text, undelivered: missed, unread });
-            pending.push({ id: window.id, run, written: { text, undelivered: missed, unread } });
+          if (run?.window) {
+            // A lost /complete reply queues the same ending. Keep its saved text and guidance (and
+            // thus its receipt), but let the window's own ending replace a restart's `owner-stopped`.
+            if (run.handoff?.reason === reason) this.inheritChildren(run.id);
+            else this.prepareRemoteEnd(run, reason, window);
+            pending.push({ id: window.id, run, written: window });
           } else unqueueWindow(this.profileDirectory, window.id);
         } else unqueueWindow(this.profileDirectory, window.id);
       } catch (error) { this.warn(`Could not take the handoff of window ${window.id}: ${String(error)}`); }

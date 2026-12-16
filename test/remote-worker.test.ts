@@ -678,6 +678,11 @@ for (const cut of ['before', 'after', 'handoff', ...(soak ? ['grouped', 'held'] 
   else assert.equal(result.signal, 'SIGKILL', result.stderr);
   const finished = readRuns(workspace).filter(run => run.state === 'completed');
   assert.equal(finished.length, cut === 'grouped' ? 2 : 1);
+  // /complete lost its reply. The surviving RPC window queues the same ending for the next worker.
+  if (cut === 'handoff') queueWindow(workspace, {
+    id: 'window', pid: process.pid, task: 'window', cwd: workspace, model: 'fixture', thinking: 'off',
+    reason: 'complete', text: 'finished task', undelivered: ['missed steer'],
+  });
   const f = await setup(t, 4, false, workspace);
   f.bridge();
   await until(() => f.idle.length);
@@ -685,6 +690,10 @@ for (const cut of ['before', 'after', 'handoff', ...(soak ? ['grouped', 'held'] 
   assert.equal(results.length, 1);
   assert.equal(results[0].text.match(/finished task/g)?.length, finished.length);
   for (const run of finished) assert.ok(results[0].text.includes(`[${run.id}]`));
+  if (cut === 'handoff') {
+    assert.equal(results[0].text, finished[0].handoff?.text);
+    assert.deepEqual(readRuns(workspace)[0].guidance.map(g => g.text), ['missed steer']);
+  }
   if (cut !== 'held') assert.deepEqual(f.calls, [], 'the completed task must not run again');
 });
 

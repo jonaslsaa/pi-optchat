@@ -25,7 +25,7 @@ Outbox.prototype.record = function (...args) {
 };
 if (cut === 'handoff') {
   await children.adopt({ id: 'window', pid: process.pid, task: 'window', cwd: dir, model: 'fixture', thinking: 'off' }, { announce: false });
-  await children.endRemote('window', 'complete', { text: 'finished task' });
+  await children.endRemote('window', 'complete', { text: 'finished task', undelivered: ['missed steer'] });
 } else {
   const task = { task: 'task', model: 'fixture/fixture' };
   const ids = await children.spawn(grouped ? [task, task] : [task], dir);
