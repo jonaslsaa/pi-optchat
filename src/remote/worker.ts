@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import type { Socket } from 'node:net';
 import { homedir } from 'node:os';
+import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
@@ -181,14 +181,15 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     .catch(error => warn(`Could not resume remote agents: ${String(error)}`)).finally(keepAlive());
   function accept(socket: Socket) {
     let directory = cwd;
-    if (closing) { socket.destroy(); return; }
-    socket.once('close', keepAlive());
-    socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
+      if (closing) { socket.destroy(); return; }
       if (frame.kind === 'hello') {
         if (frame.version !== REMOTE_PROTOCOL) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         if (frame.context) seed(frame.context);
         directory = frame.cwd === undefined ? cwd : taskDirectory(homedir(), frame.cwd);
+        // Liveness probes and failed handshakes are not a Home connection.
+        socket.once('close', keepAlive());
+        socket.once('close', () => { if (socket === link) { link = undefined; disconnected(); } });
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
         try {

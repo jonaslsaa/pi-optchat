@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -423,7 +424,7 @@ test('a grouped window report still belongs to the window after deleting its fir
   assert.match(window.messages[0], /Deleted by the user.*finished hold second/s);
 });
 
-test('an idle worker stays up for Home and for an empty local window after Home leaves', async t => {
+test('an idle worker stays up for Home and even an empty window, but not for a socket probe', async t => {
   const f = await setup(t), shutdown = t.mock.fn();
   await f.restart(shutdown);
   const disconnect = f.bridge();
@@ -435,8 +436,11 @@ test('an idle worker stays up for Home and for an empty local window after Home 
   await window.request('list-agents');
   await delay(300);
   assert.equal(shutdown.mock.callCount(), 0);
+  const probe = createConnection(profileSocket(f.workspace, 'remote'));
+  await once(probe, 'connect');
   window.close();
-  await until(() => shutdown.mock.callCount() === 1);
+  try { await until(() => shutdown.mock.callCount() === 1); }
+  finally { probe.destroy(); }
 });
 
 test('a disconnected worker finishes offline before exiting and replays its durable report on restart', async t => {
