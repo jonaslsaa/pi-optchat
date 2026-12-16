@@ -8,6 +8,7 @@ import { MemoryReplica } from '../memory-replica.ts';
 import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
 import { runTranscript } from '../transcript.ts';
+import { streamTranscript } from './transcripts.ts';
 import { Outbox } from './outbox.ts';
 import { drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
@@ -121,6 +122,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
       if (link !== socket) throw new Error('Worker handshake required.');
       if (frame.kind === 'ack') { outbox.ack(frame.seq); return; }
+      if (frame.kind === 'pull') { void streamTranscript(socket, children.history.records.get(frame.id), frame.id); return; }
       if (frame.kind !== 'request') throw new Error('Unknown worker request.');
       const run = async () => {
         const reply = await execute(dir, frame, perform);
