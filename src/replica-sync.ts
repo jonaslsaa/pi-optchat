@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { record } from './core/cache.ts';
 import { ACTIVE_MEMORY, generationPath, memoryDirectory } from './profiles.ts';
-import { atomicWrite, publishFile } from './store.ts';
+import { atomicWrite, replaceFile, syncDirectory } from './store.ts';
 
 /** Only a profile's active memory and its two settings files cross. All offsets and sizes count bytes. */
 export interface MemoryManifest { generation: string; files: Record<string, number | string>; staged?: Record<string, number> }
@@ -20,6 +20,8 @@ function path(dir: string, root: string, name: string) {
   throw new Error(`Not a memory file: ${name}`);
 }
 
+const DELTA = /^(.+\.jsonl)\.(\d+)\.delta$/;
+
 /** Like FileReader, capture the view before the tree, the tree before the log, and images last. The owner can append meanwhile. */
 function* names(root: string, staged?: Record<string, number>) {
   yield* metadata;
@@ -32,6 +34,14 @@ function* names(root: string, staged?: Record<string, number>) {
       else if (staged && name.endsWith('.part')) {
         const original = name.slice(0, -5);
         if (log.test(original) || image.test(original)) staged[original] = statSync(join(dir, file)).size;
+      } else if (staged) {
+        const match = DELTA.exec(file);
+        if (match) {
+          const original = `${sub}/${match[1]}`, expectedBase = Number(match[2]);
+          if (log.test(original) && staged[original] === undefined && statSync(join(dir, match[1]), { throwIfNoEntry: false })?.size === expectedBase) {
+            staged[original] = expectedBase + statSync(join(dir, file)).size;
+          }
+        }
       }
     }
   }
@@ -124,32 +134,110 @@ export function readMemoryChunk(dir: string, generation: string, file: MemoryPla
   return read(source, offset, Math.min(file.size - offset, CHUNK));
 }
 
-/** On the replica, in order, with one writer. Never append directly to a file a worker may be reading. */
+const deltaPath = (file: string, base: number) => `${file}.${base}.delta`;
+
+/** On the replica, in order, with one writer. Full files stage in `.part`; incremental log appends stage only
+ * their tail bytes in `.<base>.delta` so Linux ext4 never copies a multi-MB daily log on every message, and a crash
+ * after commit before cleanup can never apply a stale delta to a grown file. Flushed once per file at commit. */
 export function stageMemoryChunk(dir: string, generation: string, name: string, offset: number, data: Uint8Array) {
   const file = path(dir, generationPath(dir, generation), name), part = file + '.part';
-  if (offset === 0) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  else {
-    if (log.test(name) && statSync(file, { throwIfNoEntry: false })?.size === offset) copyFileSync(file, part, constants.COPYFILE_FICLONE);
-    if (statSync(part, { throwIfNoEntry: false })?.size !== offset) throw new Error(`Replica changed: ${name}; retry sync.`);
+  if (offset === 0) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const existing = statSync(file, { throwIfNoEntry: false })?.size;
+    if (existing !== undefined) rmSync(deltaPath(file, existing), { force: true });
+    const fd = openSync(part, 'w+', 0o600);
+    try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    return;
   }
-  const fd = openSync(part, offset ? 'a+' : 'w+', 0o600);
-  try { writeFileSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
+  if (statSync(part, { throwIfNoEntry: false })?.size === offset) {
+    const fd = openSync(part, 'a+', 0o600);
+    try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    return;
+  }
+  if (log.test(name)) {
+    const base = statSync(file, { throwIfNoEntry: false })?.size;
+    if (base !== undefined && offset >= base) {
+      const tail = offset - base, delta = deltaPath(file, base);
+      if (tail === 0 || statSync(delta, { throwIfNoEntry: false })?.size === tail) {
+        if (tail === 0) rmSync(part, { force: true });
+        const fd = openSync(delta, tail ? 'a+' : 'w+', 0o600);
+        try { writeFileSync(fd, data); } finally { closeSync(fd); }
+        return;
+      }
+    }
+  }
+  throw new Error(`Replica changed: ${name}; retry sync.`);
 }
 
-/** Check every staged file before publishing any of them. Atomic renames in dependency order keep the current
- * generation readable too. A disconnect or crash at any point can restart from a fresh manifest. */
+function fsyncFile(file: string) {
+  const fd = openSync(file, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function appendDelta(file: string, delta: string, base: number, deltaSize: number) {
+  const src = openSync(delta, 'r'), dst = openSync(file, 'r+');
+  const buffer = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(1, deltaSize)));
+  try {
+    if (fstatSync(dst).size !== base) throw new Error(`Replica changed: ${file}; retry sync.`);
+    let copied = 0;
+    while (copied < deltaSize) {
+      const want = Math.min(buffer.length, deltaSize - copied);
+      const n = readSync(src, buffer, 0, want, copied);
+      if (n <= 0) throw new Error(`Incomplete delta for ${file}; retry sync.`);
+      let written = 0;
+      while (written < n) written += writeSync(dst, buffer, written, n - written, base + copied + written);
+      copied += n;
+    }
+    fsyncSync(dst);
+  } catch (error) {
+    try { truncateSync(file, base); } catch {}
+    throw error;
+  } finally {
+    closeSync(src); closeSync(dst);
+  }
+  rmSync(delta, { force: true });
+}
+
+type CommitOp =
+  | { kind: 'replace'; file: string; part: string }
+  | { kind: 'append'; file: string; delta: string; base: number; deltaSize: number };
+
+/** Check every staged file before publishing any of them. Atomic renames and verified log appends in dependency order
+ * keep the current generation readable too. A disconnect or crash at any point can restart from a fresh manifest. */
 export function commitMemoryPlan(dir: string, plan: MemoryPlan) {
   const root = generationPath(dir, plan.generation);
-  const files = plan.files.map(({ name, size, digest }) => {
+  const ops: CommitOp[] = plan.files.map(({ name, size, digest }) => {
     const file = path(dir, root, name), part = file + '.part';
     if (size === 0) stageMemoryChunk(dir, plan.generation, name, 0, Buffer.alloc(0));
-    const actual = digest && existsSync(part) ? hash(part) : { digest: undefined, size: statSync(part, { throwIfNoEntry: false })?.size };
-    if (actual.size !== size || actual.digest !== digest) throw new Error(`Incomplete or changed ${name}; retry sync.`);
-    return file;
+    if (existsSync(part)) {
+      const actual = digest ? hash(part) : { digest: undefined, size: statSync(part, { throwIfNoEntry: false })?.size };
+      if (actual.size !== size || actual.digest !== digest) throw new Error(`Incomplete or changed ${name}; retry sync.`);
+      return { kind: 'replace', file, part };
+    }
+    if (log.test(name) && !digest && existsSync(file)) {
+      const base = statSync(file).size, delta = deltaPath(file, base);
+      const deltaSize = statSync(delta, { throwIfNoEntry: false })?.size;
+      if (deltaSize !== undefined && base + deltaSize === size) return { kind: 'append', file, delta, base, deltaSize };
+    }
+    throw new Error(`Incomplete or changed ${name}; retry sync.`);
   });
   mkdirSync(join(root, 'main'), { recursive: true, mode: 0o700 });
-  for (const file of files) publishFile(file + '.part', file);
-  atomicWrite(join(dir, ACTIVE_MEMORY), JSON.stringify(plan.generation));
+  for (const op of ops) if (op.kind === 'replace') fsyncFile(op.part);
+  let pendingDir: string | undefined;
+  for (const op of ops) {
+    if (op.kind === 'replace') {
+      const parent = dirname(op.file);
+      if (pendingDir && pendingDir !== parent) syncDirectory(pendingDir);
+      replaceFile(op.part, op.file);
+      pendingDir = parent;
+    } else {
+      if (pendingDir) { syncDirectory(pendingDir); pendingDir = undefined; }
+      appendDelta(op.file, op.delta, op.base, op.deltaSize);
+    }
+  }
+  if (pendingDir) syncDirectory(pendingDir);
+  const activeFile = join(dir, ACTIVE_MEMORY), activeValue = JSON.stringify(plan.generation);
+  if (!existsSync(activeFile) || readFileSync(activeFile, 'utf8') !== activeValue) atomicWrite(activeFile, activeValue);
   atomicWrite(join(dir, 'sync.json'), JSON.stringify({ state: 'complete', committed: plan.generation }));
 }
 

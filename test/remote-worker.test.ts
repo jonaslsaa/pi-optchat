@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -801,4 +801,103 @@ test(`reliability: repeated lost events and ACKs (SEED=${traceSeed})`, async t =
     assert.deepEqual(results(new PendingReports(f.dir).ready.map(report => report.text)), main);
   }
   assert.equal(f.calls.length, main.length + chat.length);
+});
+
+test('unchanged Context is omitted on spawn/tell/resume and resent only when it changes', async t => {
+  const f = await setup(t);
+  const wireOps: { action: string; hasContext: boolean }[] = [];
+  f.bridge(frame => {
+    if (frame.kind === 'request') {
+      wireOps.push({ action: frame.operation.action, hasContext: 'context' in frame.operation && frame.operation.context !== undefined });
+    }
+    return false;
+  });
+
+  // First spawn after hello has the same context as hello, so context is omitted.
+  const id = await f.start('hold context');
+  await until(() => f.release.has('hold context'));
+  const contextFile = join(f.workspace, 'context.json');
+  const firstIno = statSync(contextFile).ino;
+  const firstSpawn = wireOps.find(o => o.action === 'spawn');
+  assert.equal(firstSpawn?.hasContext, false);
+
+  // Tell with unchanged context omits context and does not rewrite context.json.
+  await f.home.tell(id, 'steer one');
+  assert.equal(wireOps.at(-1)?.action, 'tell');
+  assert.equal(wireOps.at(-1)?.hasContext, false);
+  assert.equal(statSync(contextFile).ino, firstIno);
+
+  // Append a message so Home's view changes: the next tell MUST ship the updated context and update context.json.
+  f.memory.append('user', 'changed view');
+  await f.memory.settle();
+  await f.home.tell(id, 'steer two');
+  assert.equal(wireOps.at(-1)?.action, 'tell');
+  assert.equal(wireOps.at(-1)?.hasContext, true);
+  assert.match(readFileSync(contextFile, 'utf8'), /changed view/);
+  const updatedIno = statSync(contextFile).ino;
+
+  // Once acked, the following tell with the same updated view omits context again.
+  await f.home.tell(id, 'steer three');
+  assert.equal(wireOps.at(-1)?.hasContext, false);
+  assert.equal(statSync(contextFile).ino, updatedIno);
+
+  // Finish and resume with unchanged context: resume omits context too.
+  f.release.get('hold context')!();
+  await until(() => !f.children.active && f.reports.ready.length > 0);
+  await f.home.resumeByUser(id, 'follow up');
+  await until(() => !f.children.active);
+  assert.equal(wireOps.at(-1)?.action, 'resume');
+  assert.equal(wireOps.at(-1)?.hasContext, false);
+});
+
+test('reconnect delivers active and changed runs first and skips unchanged historical finished runs', async t => {
+  const f = await setup(t);
+  const disconnect = f.bridge();
+  // Seed 40 historical finished runs on the worker and sync them to Home.
+  for (let i = 0; i < 40; i++) {
+    const id = `hist${String(i).padStart(4, '0')}`;
+    f.children.history.save({ id, task: `old ${i}`, cwd: f.workspace, model: 'fixture', thinking: 'off',
+      state: 'completed', started: 100 + i, ended: 200 + i, depth: 1, guidance: [], parentSession: 'main', report: `done ${i}` });
+  }
+  const activeId = await f.start('hold active');
+  await until(() => f.release.has('hold active') && f.home.history.records.has('hist0039'));
+  disconnect();
+
+  // Modify one historical run while offline so it differs from Home's copy.
+  const modifiedId = 'hist0005';
+  const prev = f.children.history.records.get(modifiedId)!;
+  f.children.history.save({ ...prev, report: 'updated offline' });
+
+  // Reconnect and record every `run` frame sent before `ready`.
+  const beforeReady: string[] = [];
+  let sawReady = false;
+  f.bridge(frame => {
+    if (frame.kind === 'run' && !sawReady) beforeReady.push(frame.run.id);
+    if (frame.kind === 'ready') sawReady = true;
+    return false;
+  });
+  await until(() => sawReady);
+
+  // Only the active run and the modified run should be sent — the 39 unchanged historical runs are skipped,
+  // and the active run arrives before the modified finished run.
+  assert.deepEqual(beforeReady, [activeId, modifiedId]);
+  assert.equal(f.home.history.records.get(modifiedId)?.report, 'updated offline');
+
+  // Even without `known` (raw/older client), active runs still precede historical finished runs.
+  const raw = createConnection(profileSocket(f.workspace, 'remote'));
+  const rawOrder: string[] = [];
+  const rawReady = Promise.withResolvers<void>();
+  receive<ToHome>(raw, frame => {
+    if (frame.kind === 'run') rawOrder.push(frame.run.id);
+    if (frame.kind === 'ready') rawReady.resolve();
+  }, rawReady.reject);
+  send(raw, { kind: 'hello', version: REMOTE_PROTOCOL });
+  try {
+    await rawReady.promise;
+    assert.equal(rawOrder[0], activeId);
+    assert.equal(rawOrder.length, 41);
+  } finally { raw.destroy(); }
+
+  f.release.get('hold active')!();
+  await until(() => !f.children.active);
 });

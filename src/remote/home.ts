@@ -7,16 +7,29 @@ import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
 import { isActiveRun, isRun } from '../run-record.ts';
 import { TranscriptPulls } from './transcripts.ts';
-import { REMOTE_PROTOCOL, listen, receive, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
+import { REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
 
 type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
+type Link = {
+  socket: Socket;
+  pulls: TranscriptPulls;
+  announcedIdle?: boolean;
+  sentContextHash?: string;
+  ackedContextHash?: string;
+  canOmitSpawnContext?: boolean;
+};
 
 const tracksContact = (operation: Operation) => operation.action === 'spawn' || operation.action === 'tell' || operation.action === 'resume';
+function omitContext(operation: Operation): Operation {
+  if (!('context' in operation) || !operation.context) return operation;
+  const { context: _, ...rest } = operation;
+  return rest;
+}
 
 /** Local app announcements outlive individual links. A reconnect reissues unanswered requests with the same opId. */
 export class RemoteHome {
   private readonly catalogs = new Map<Socket, string[]>();
-  private readonly links = new Map<string, { socket: Socket; pulls: TranscriptPulls; announcedIdle?: boolean }>();
+  private readonly links = new Map<string, Link>();
   private readonly pending = new Map<string, Pending>();
   private closing = false;
   private readonly ready = new Set<Socket>();
@@ -87,8 +100,20 @@ export class RemoteHome {
       if (frame.kind === 'link' && !machine && frame.machine) {
         machine = frame.machine;
         this.links.get(machine)?.socket.destroy();
-        this.links.set(machine, { socket, pulls: new TranscriptPulls(socket, this.children, warn) });
-        try { send(socket, { kind: 'hello', version: REMOTE_PROTOCOL, cwd: frame.cwd, context: await this.children.remoteContext() }); }
+        const link: Link = { socket, pulls: new TranscriptPulls(socket, this.children, warn) };
+        this.links.set(machine, link);
+        try {
+          const context = await this.children.remoteContext();
+          if (this.links.get(machine) !== link || socket.destroyed) return;
+          link.sentContextHash = contextHash(context);
+          const known: Record<string, string> = {};
+          for (const run of this.children.history.records.values()) {
+            if (run.machine !== machine || isActiveRun(run) || run.cutOff || run.pausedOnClose) continue;
+            const hasSession = run.sessionFile && existsSync(run.sessionFile) ? 1 : 0;
+            known[run.id] = `${runDigest(run)}:${hasSession}`;
+          }
+          send(socket, { kind: 'hello', version: REMOTE_PROTOCOL, cwd: frame.cwd, context, known });
+        }
         catch (error) { throw new Error(`Cannot seed ${machine}: ${String(error)}`); } // receive closes the link and warns Home.
         return;
       }
@@ -109,6 +134,8 @@ export class RemoteHome {
         case 'ready': {
           const known = new Set(frame.ids);
           for (const run of this.children.history.records.values()) if (run.machine === machine && isActiveRun(run) && !known.has(run.id)) this.children.forget(machine, run.id);
+          link.ackedContextHash = link.sentContextHash;
+          link.canOmitSpawnContext = frame.contextOmit === true;
           this.ready.add(socket);
           pulls.next();
           this.route(machine, socket);
@@ -160,7 +187,8 @@ export class RemoteHome {
     const cancel = () => reject(signal?.reason);
     signal?.addEventListener('abort', cancel, { once: true });
     const contact = tracksContact(operation);
-    let timeout: NodeJS.Timeout | undefined, waitingForLink = false, sent = false, replied = false;
+    const opContextHash = 'context' in operation && operation.context ? contextHash(operation.context) : undefined;
+    let timeout: NodeJS.Timeout | undefined, waitingForLink = false, sent = false, replied = false, sentOn: Socket | undefined;
     const route = (socket?: Socket) => {
       if (!socket && waitingForLink) return; // A failed handshake doesn't buy another offline budget.
       waitingForLink = !socket;
@@ -174,14 +202,25 @@ export class RemoteHome {
           if (!sent) this.update(machine, { useMemory: true });
         }
         sent = true;
-        send(socket, request);
+        sentOn = socket;
+        const link = this.links.get(machine);
+        const canOmit = !!opContextHash && link?.socket === socket && link.ackedContextHash === opContextHash
+          && (operation.action !== 'spawn' || link.canOmitSpawnContext === true);
+        send(socket, canOmit ? { kind: 'request', opId, operation: omitContext(operation) } : request);
       }
     };
     this.pending.set(opId, {
       machine, request, route,
       finish: reply => {
         replied = true;
-        if ('error' in reply) reject(new Error(reply.error)); else resolve(reply.text);
+        if ('error' in reply) reject(new Error(reply.error));
+        else {
+          if (opContextHash && sentOn) {
+            const link = this.links.get(machine);
+            if (link?.socket === sentOn) link.ackedContextHash = opContextHash;
+          }
+          resolve(reply.text);
+        }
       },
     });
     const retry = setInterval(() => { if (!this.links.has(machine)) this.update(machine); }, 500);

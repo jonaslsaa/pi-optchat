@@ -405,7 +405,7 @@ export class Children {
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
     let view: string;
-    try { view = root?.context.view ?? await this.memory.launch(signal); } finally { this.settling--; }
+    try { view = root?.context?.view ?? await this.memory.launch(signal); } finally { this.settling--; }
     const parent = parentId ? this.parentRun(parentId) : undefined;
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? level(parent) + 1 : 1;
@@ -458,7 +458,7 @@ export class Children {
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: root?.context.session ?? this.options.parentSession ?? (parentId && this.history.records.get(parentId)?.parentSession) ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
+          parentSession: root?.context?.session ?? this.options.parentSession ?? (parentId && this.history.records.get(parentId)?.parentSession) ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;

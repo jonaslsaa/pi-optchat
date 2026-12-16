@@ -4,14 +4,14 @@ import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
-import type { RunInfo } from '../run-record.ts';
+import { isActiveRun, type RunInfo } from '../run-record.ts';
 import { Children, taskDirectory } from '../agents.ts';
 import { runPage } from '../core/tools.ts';
 import { UsageLedger } from '../usage.ts';
 import { createWindowTitler } from '../window-title.ts';
 import { createHandoffSummarizer } from '../handoff.ts';
 import { serveWindows } from '../window-bridge.ts';
-import { checkWorkspace, readContext } from './workspace.ts';
+import { checkWorkspace } from './workspace.ts';
 import { MemoryReplica } from '../memory-replica.ts';
 import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
@@ -19,7 +19,7 @@ import { runTranscript } from '../transcript.ts';
 import { streamTranscript } from './transcripts.ts';
 import { reportReceipt } from '../pending-reports.ts';
 import { Outbox } from './outbox.ts';
-import { REMOTE_PROTOCOL, drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+import { REMOTE_PROTOCOL, drain, listen, receive, runDigest, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
 // Home retries within minutes. Keep a full day of receipts, including uncertain operations across worker restarts.
 const DAY = 86_400_000;
@@ -80,17 +80,23 @@ export async function serveWorker(dir: string, cwd: string, registry: ModelRegis
 }
 
 function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
-  { builtins, noticeMs = 180_000, shutdown, idleMs = 120_000 }: WorkerOptions) {
+  { builtins, noticeMs = 180_000, shutdown, idleMs = 600_000 }: WorkerOptions) {
   pruneReceipts(dir, warn);
   let link: Socket | undefined, timer: NodeJS.Timeout | undefined, closing = false;
   const publish = (frame: ToHome) => { if (link) send(link, frame); };
   // Changes to runs still flow during a snapshot. Wait to replay the journal until Home sees ready.
   let syncing = false;
   const outbox = new Outbox(dir, event => { if (!syncing) publish({ kind: 'event', event }); });
-  let context = readContext(dir);
+  const contextFile = join(dir, 'context.json');
+  let lastContextJson = existsSync(contextFile) ? readFileSync(contextFile, 'utf8') : undefined;
+  let context: Context | undefined = lastContextJson ? JSON.parse(lastContextJson) : undefined;
   const memory = new MemoryReplica(join(dir, 'replica'), context ?? { view: '' }, (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
   function seed(next: Context) {
-    atomicWrite(join(dir, 'context.json'), JSON.stringify(next));
+    const serialized = JSON.stringify(next);
+    if (serialized !== lastContextJson) {
+      atomicWrite(contextFile, serialized);
+      lastContextJson = serialized;
+    }
     context = next; memory.seed = next;
   }
   const compactor = () => context?.settings.compactor ?? defaults.compactor;
@@ -144,7 +150,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     }, noticeMs).unref();
   }
   async function perform(op: Operation, directory: string) {
-    if ('context' in op) seed(op.context);
+    if ('context' in op && op.context) seed(op.context);
     switch (op.action) {
       case 'spawn': {
         if (!op.ids.length || op.ids.length !== op.tasks.length || new Set(op.ids).size !== op.ids.length ||
@@ -193,13 +199,28 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
         try {
+          // Send active/transferable runs first, then unsynced finished runs; skip historical runs Home already has identically.
+          const active: RunInfo[] = [], finished: RunInfo[] = [];
           for (const run of children.history.records.values()) {
-            if (send(socket, { kind: 'run', run: projection(run) }) === false) await drain(socket);
+            if (isActiveRun(run) || run.cutOff || run.pausedOnClose) {
+              active.push(projection(run));
+              continue;
+            }
+            const projected = projection(run);
+            const known = frame.known?.[run.id];
+            if (known) {
+              const [digest, hasSession] = known.split(':');
+              if (digest === runDigest(projected) && (!run.sessionFile || hasSession === '1')) continue;
+            }
+            finished.push(projected);
+          }
+          for (const run of [...active, ...finished]) {
+            if (send(socket, { kind: 'run', run }) === false) await drain(socket);
             if (link !== socket || !socket.writable) return;
           }
         } finally { if (link === socket) syncing = false; }
         lastIdle = idle();
-        publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle });
+        publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle, contextOmit: true });
         outbox.replay(); return;
       }
       if (link !== socket) throw new Error('Worker handshake required.');

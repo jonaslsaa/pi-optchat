@@ -10,7 +10,7 @@ import { Children } from '../src/agents.ts';
 import { runPage, searchTool } from '../src/core/tools.ts';
 import { applyMemoryDelta, commitMemoryPlan, markMemorySync, memoryDelta, memoryDirectory, memoryGeneration, memoryManifest,
   memoryPlan, placement, readMemory, readMemoryChunk, readRun, readRuns, stageMemoryChunk, type RunInfo } from '../src/files.ts';
-import { Memory } from '../src/memory.ts';
+import { Memory, MemoryReader } from '../src/memory.ts';
 import { MemoryReplica } from '../src/memory-replica.ts';
 import { RunHistory } from '../src/runs.ts';
 import { atomicWrite } from '../src/store.ts';
@@ -314,4 +314,82 @@ test(`reliability: resume a growing replica across torn UTF-8 records and lost c
     assert.ok(reader.text(1) === text);
     assert.deepEqual(plan().files, []);
   }
+});
+
+test('delta-staged log appends ignore stale deltas after a simulated post-commit crash', async () => {
+  const home = temp(), replica = temp(), name = 'main/2026-12-16.jsonl';
+  const row = (i: number, body: string) => JSON.stringify({ i, date: '2026-12-16T00:00:00.000Z', kind: 'user', text: body }) + '\n';
+  atomicWrite(join(home, name), row(0, 'initial'));
+  sync(home, replica);
+  const firstSize = readFileSync(join(replica, name)).length;
+
+  // Append a second message and sync normally via delta staging.
+  appendFileSync(join(home, name), row(1, 'second '.repeat(10)));
+  sync(home, replica);
+  const secondSize = readFileSync(join(replica, name)).length;
+  assert.ok(secondSize > firstSize);
+
+  // Simulate a crash that left an old .<firstSize>.delta file on disk after the file already grew to secondSize.
+  writeFileSync(join(replica, `${name}.${firstSize}.delta`), 'stale-bytes');
+  assert.equal(memoryManifest(replica).staged?.[name], undefined);
+
+  // A third message larger than the stale delta must sync from secondSize without skipping bytes.
+  appendFileSync(join(home, name), row(2, 'third '.repeat(40)));
+  sync(home, replica);
+  assert.equal(readFileSync(join(replica, name), 'utf8'), readFileSync(join(home, name), 'utf8'));
+  assert.equal((await readMemory(replica)).root.length, 3);
+});
+
+test('MemoryReader incrementally tails appended messages, summaries, and views, and falls back on shrink or rewrite', async () => {
+  const home = temp(), replica = temp();
+  await writeMemory(home, 'alpha', 'beta');
+  sync(home, replica);
+
+  const reader = new MemoryReader();
+  const first = await reader.read(replica);
+  assert.equal(first.root.length, 2);
+  assert.equal(first.text(0), 'alpha');
+  assert.equal(first.text(1), 'beta');
+
+  // Append messages and summaries (plus updated view.json) — incremental tail must match a fresh readMemory().
+  await writeMemory(home, 'gamma', 'delta');
+  sync(home, replica);
+  const tailed = await reader.read(replica);
+  const fresh = await readMemory(replica);
+  assert.equal(tailed, first, 'same-generation append updates the cached Memory in place');
+  assert.equal(tailed.root.length, 4);
+  assert.equal(tailed.render(), fresh.render());
+  assert.deepEqual(tailed.entries(), fresh.entries());
+
+  // A torn trailing line in main/ is skipped while partial, then picked up cleanly once completed.
+  const mainFile = join(replica, 'main', readdirSync(join(replica, 'main')).sort().at(-1)!);
+  const fullLine = JSON.stringify({ i: 4, kind: 'user', text: 'epsilon', date: '2026-12-16T00:00:00.000Z' }) + '\n';
+  appendFileSync(mainFile, fullLine.slice(0, 20));
+  assert.equal((await reader.read(replica)).root.length, 4);
+  appendFileSync(mainFile, fullLine.slice(20));
+  const completed = await reader.read(replica);
+  assert.equal(completed.root.length, 5);
+  assert.equal(completed.text(4), 'epsilon');
+
+  // Replacing a log with shorter content triggers a clean full reload.
+  writeFileSync(mainFile, readFileSync(mainFile, 'utf8').replace('alpha', 'a'));
+  const reloaded = await reader.read(replica);
+  assert.notEqual(reloaded, first);
+  assert.equal(reloaded.text(0), 'a');
+  assert.equal(reloaded.root.length, 5);
+});
+
+test('MemoryReplica.view skips loading the replica on cold start until newer messages sync', async () => {
+  const home = temp(), replica = temp();
+  await writeMemory(home, 'zero', 'one');
+  sync(home, replica);
+  const upToDateView = (await readMemory(home)).render();
+
+  const cold = new MemoryReplica(replica, { view: upToDateView, generation: '.' }, () => {});
+  assert.equal(await cold.view(), upToDateView);
+
+  await writeMemory(home, 'two');
+  sync(home, replica);
+  const updated = await cold.view();
+  assert.match(updated, /2\+1\|user: two/);
 });
