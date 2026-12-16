@@ -487,7 +487,8 @@ test('Main and both kinds of connected windows advertise remote spawn only while
   try {
     const turns = [
       { names: [] },
-      { names: ['lab'] },
+      { names: ['lab'], nested: true },
+      { names: ['lab'], patch: { subagentLevels: 1 } },
       { names: ['lab'], patch: { subagentLevels: 2 }, nested: true },
       { names: ['lab'], patch: { maxAgents: 1 } },
       { names: [] },
