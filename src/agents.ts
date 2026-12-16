@@ -890,6 +890,12 @@ export class Children {
    * with none, it pauses until the next message (from the user or a tell). Only stop() ends a run.
    */
   async interrupt(id: string): Promise<'continued' | 'paused'> {
+    const machine = this.history.records.get(id)?.machine;
+    if (machine && this.remote) {
+      const result = await this.remote.call(machine, { action: 'interrupt', id });
+      if (result !== 'continued' && result !== 'paused') throw new Error(`Unexpected interrupt result from ${machine}.`);
+      return result;
+    }
     const live = this.running.get(id);
     if (live?.info.state === 'paused') return 'paused';
     if (!live || !['running', 'waiting'].includes(live.info.state)) throw new Error(`No running subagent ${id}.`);
@@ -946,6 +952,10 @@ export class Children {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const run = this.history.records.get(id), text = message.trim();
     if (!run) throw new Error(`No subagent ${id}.`);
+    if (run.machine && this.remote && from === 'user') {
+      if (run.parentId) throw new Error(`Only ${id}'s parent ${run.parentId} can resume it.`);
+      return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() });
+    }
     requireLocal(run);
     if (!text) throw new Error('Message is empty.');
     if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);

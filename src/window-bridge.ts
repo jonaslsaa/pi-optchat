@@ -191,7 +191,11 @@ export async function serveWindows(directory: string, children: Children, availa
               send({ kind: 'reply', id: frame.id, text }); return;
             }
             // Esc and Alt+Up in the window, as agent-view.ts does them in the main one.
-            if (frame.action === 'interrupt') { send({ kind: 'reply', id: frame.id, text: await started(children.interrupt(child)) }); return; }
+            if (frame.action === 'interrupt') {
+              const action = children.interrupt(child);
+              const text = await (children.history.records.get(child)?.machine ? action : started(action));
+              send({ kind: 'reply', id: frame.id, text }); return;
+            }
             // The Agents page's stop: the agent and its own agents end, and its report says the user stopped it.
             if (frame.action === 'stop') {
               if (!attached) throw new Error('Only an agent you attached to stops from here; /complete ends this conversation');

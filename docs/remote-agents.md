@@ -4,11 +4,25 @@ This is the Pi side of the bridge, **not a standalone SSH client**. Home is the 
 
 ## App contract
 
-- Use `profileSocket(dir, 'remote')` from `pi-optchat/files` at each end (mode 0600 `remote.sock` or a Windows pipe). No window handshakes, no handoff on EOF. The app owns machine configuration, worker installation/startup, connection lifetime and [replica sync](storage.md#making-a-read-only-memory-replica). Use matching pi-optchat versions. The bridge is trusted like the profile's other local sockets: never expose it over plain TCP.
-- Keep one **local** connection to Home. Send an `Announcement` line `{"kind":"machines","machines":["lab"]}` on connect and whenever the configured list changes. Home replies on the catalog with `CatalogEvent` lines. `{"kind":"connect","machine":"lab"}` asks the app to connect or reconnect; coalesce repeated requests. Home checks the worker after restart, requests a link for new calls, and asks again on unexpected disconnect even if no call is pending.
+- Use `profileSocket(dir, 'remote')` from `pi-optchat/files` at each end (mode 0600 `remote.sock` or a Windows pipe). No window handshakes, no handoff on EOF. The app owns machine configuration, worker installation/startup, connection lifetime and [replica sync](storage.md#making-a-read-only-memory-replica). Use matching pi-optchat versions. Before opening a link, compare `REMOTE_PROTOCOL` from `pi-optchat/files` on both ends; refuse a mismatch. The bridge is trusted like the profile's other local sockets: never expose it over plain TCP.
+- Keep one **local** connection to Home. Send an `Announcement` line `{"kind":"machines","machines":["lab"]}` on connect and whenever the configured list changes. Home replies on the catalog with `CatalogEvent` lines. `{"kind":"connect","machine":"lab"}` asks the app to connect or reconnect; coalesce repeated requests. On startup Home checks machines with saved runs or window-delivery receipts for overnight reports. An unused machine stays asleep until a call targets it or the app opens a link itself. Home asks again on unexpected disconnect during work, even if no call is pending.
 - For each connected machine, open a **separate** Home socket, prefix `{"kind":"link","machine":"lab"}\n`, then pipe bytes both ways to the worker's socket. Home initiates the handshake. Close both ends on disconnect. All frames are UTF-8 JSON followed by LF. Only the catalog and link prefix concern the app; see `src/remote/protocol.ts` for Pi's frames.
-- Sync into `<workspace>/replica` independently. The handshake, spawns and tells carry a frozen view, instructions, session and profile settings from Home into `context.json` so launch needn't wait. Pi on the worker uses local credentials, extensions and paths. It writes its own runs, latest launch context, operation receipts and outbox outside the replica. It never opens Home's profile or lock.
+- Sync into `<workspace>/replica` independently. The handshake, spawns, tells and user resumes carry a frozen view, instructions, session and profile settings from Home into `context.json` so launch needn't wait. Pi on the worker uses local credentials, extensions and paths. It writes its own runs, latest launch context, operation receipts and outbox outside the replica. It never opens Home's profile or lock.
 - Start the app's disconnect timer only on `{"kind":"idle","machine":"lab"}` and cancel it on `{"kind":"busy","machine":"lab"}` or disconnect. No pipe inspection is needed: Home waits for the worker to confirm no active children, outstanding events or held groups, and checks for pending calls, transcript downloads and active runs. A deliberate idle disconnect stays disconnected until needed. On loss during work the worker keeps running; after three minutes it advises running roots that Home may be offline. Restarting the worker resumes cut-off roots using their saved sessions.
+
+## Memory sync
+
+Use one writer and the `pi-optchat/files` helpers. For small copies the [one-shot API](storage.md#making-a-read-only-memory-replica) still works. For large copies:
+
+1. Ask Home for `memoryGeneration(profile)`, then the worker for `memoryManifest(replica, generation)`. This includes staged bytes even when that generation isn't active yet.
+2. On Home, `memoryPlan(profile, manifest)` gives the generation and ordered file ranges. For each file, start at `file.offset`. While below `file.size`, send `readMemoryChunk(profile, plan.generation, file, offset)` (at most 256 KiB) to `stageMemoryChunk(replica, plan.generation, file.name, offset, bytes)` and advance by the byte count. Respect backpressure between chunks.
+3. On the worker, `commitMemoryPlan(replica, plan)` checks all staged sizes and mutable file hashes, installs whole files in dependency order, then publishes the generation and readiness. Commit even if there were no bytes to send. After interruption or a changed file, start again at step 1: logs and images resume, mutable files restart.
+
+Call `markMemorySync(replica, 'offline')` on disconnect or `markMemorySync(replica, 'failed')` on failure. This ends the worker's wait early on a first copy, but never hides a previously completed replica.
+
+## Agent controls
+
+`attachAgent` on Home can interrupt, guide, stop or resume a projected agent. Interrupt waits for the worker's answer; a user resume keeps the original conversation and marks the guidance as coming from the user. Only Main's own finished subagents can be resumed this way. For live token and tool events, attach at the worker's `windows.sock`; Home holds projections and finished transcripts, not live Pi sessions.
 
 ## Connected windows
 

@@ -7,7 +7,7 @@ import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
 import { isActiveRun, isRun } from '../run-record.ts';
 import { TranscriptPulls } from './transcripts.ts';
-import { listen, receive, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
+import { REMOTE_PROTOCOL, listen, receive, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
 
 type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
 
@@ -18,17 +18,19 @@ export class RemoteHome {
   private readonly pending = new Map<string, Pending>();
   private closing = false;
   private readonly ready = new Set<Socket>();
-  /** Remains true across an intentional idle disconnect. Unknown after Home restarts: reconnect to drain reports. */
-  private readonly idle = new Set<string>();
+  // A catalog entry alone means available, not used. Revisit known workers once after restart to drain overnight reports.
+  private readonly draining = new Set<string>();
   // Main already has PendingReports receipts. For windows, remember the one event per machine
   // that might be replayed: no second event is sent until the worker has persisted our ACK.
   private delivered: Map<string, string>;
   constructor(private readonly receipts: string, private readonly children: Children, private readonly available: () => boolean, private readonly retryMs = 3000) {
     this.delivered = new Map(existsSync(receipts) ? JSON.parse(readFileSync(receipts, 'utf8')) : []);
+    for (const run of children.history.records.values()) if (run.machine) this.draining.add(run.machine);
+    for (const machine of this.delivered.keys()) this.draining.add(machine);
   }
   get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))]; }
   private needsLink(machine: string) {
-    return !this.idle.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
+    return this.draining.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
       || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);
   }
   private update(machine: string, catalog?: Socket) {
@@ -51,7 +53,7 @@ export class RemoteHome {
     socket.on('close', () => {
       this.catalogs.delete(socket); this.ready.delete(socket);
       if (machine && this.links.get(machine)?.socket === socket) {
-        if (this.links.get(machine)?.pulls.busy) this.idle.delete(machine);
+        if (this.links.get(machine)?.pulls.busy) this.draining.add(machine);
         this.links.delete(machine);
         this.route(machine);
       }
@@ -66,8 +68,8 @@ export class RemoteHome {
         machine = frame.machine;
         this.links.get(machine)?.socket.destroy();
         this.links.set(machine, { socket, pulls: new TranscriptPulls(socket, this.children, warn) });
-        this.idle.delete(machine);
-        try { send(socket, { kind: 'hello', version: 1, context: await this.children.remoteContext() }); }
+        this.draining.add(machine);
+        try { send(socket, { kind: 'hello', version: REMOTE_PROTOCOL, context: await this.children.remoteContext() }); }
         catch (error) { throw new Error(`Cannot seed ${machine}: ${String(error)}`); } // receive closes the link and warns Home.
         return;
       }
@@ -82,7 +84,7 @@ export class RemoteHome {
       if (this.closing || link?.socket !== socket || socket.destroyed) return;
       const { pulls } = link;
       if (frame.kind === 'idle' || frame.kind === 'ready') {
-        if (frame.idle) this.idle.add(machine); else this.idle.delete(machine);
+        if (frame.idle) this.draining.delete(machine); else this.draining.add(machine);
       }
       switch (frame.kind) {
         case 'ready': {

@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
 import { runPage, searchTool } from '../src/core/tools.ts';
-import { applyMemoryDelta, memoryDelta, memoryDirectory, memoryManifest, placement, readMemory, readRun, readRuns, type RunInfo } from '../src/files.ts';
+import { applyMemoryDelta, commitMemoryPlan, markMemorySync, memoryDelta, memoryDirectory, memoryGeneration, memoryManifest,
+  memoryPlan, placement, readMemory, readMemoryChunk, readRun, readRuns, stageMemoryChunk, type RunInfo } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { MemoryReplica } from '../src/memory-replica.ts';
 import { RunHistory } from '../src/runs.ts';
@@ -101,13 +102,19 @@ test('a rotated log can end with either a torn line or a complete record missing
     assert.equal((await readMemory(replica)).text(1), 'message 1');
     assert.deepEqual(memoryDelta(home, memoryManifest(replica)).files, []);
   }
+  const home = temp(), replica = temp(), file = join(home, 'main/large.jsonl');
+  const large = JSON.stringify({ text: 'quoted \" }'.repeat(60_000) + '}' });
+  atomicWrite(file, large.slice(0, -2)); // Ends on a brace inside a string, not the end of the object.
+  assert.deepEqual(memoryPlan(home, memoryManifest(replica)).files, []);
+  appendFileSync(file, large.slice(-2));
+  assert.equal(memoryPlan(home, memoryManifest(replica)).files[0].size, large.length);
 });
 
 test('memory tool waits end at the deadline or immediately on a failed first sync', async () => {
   const replica = temp();
   await assert.rejects(new MemoryReplica(replica, seed, () => {}, 5).read(), /did not finish in time.*<chat>.*retry later/);
-  for (const state of ['offline', 'failed']) {
-    atomicWrite(join(replica, 'sync.json'), JSON.stringify({ state }));
+  for (const state of ['offline', 'failed'] as const) {
+    markMemorySync(replica, state);
     await assert.rejects(new MemoryReplica(replica, seed, () => {}).read(AbortSignal.timeout(1000)), new RegExp(`${state}.*<chat>`));
   }
 });
@@ -154,4 +161,57 @@ test('an import becomes visible only when its generation is fully installed', as
   assert.equal(existsSync(join(replica, 'usage.jsonl')), false);
   sync(home, replica);
   assert.equal((await readMemory(memoryDirectory(replica))).text(0), 'new');
+});
+
+test('an interrupted first copy, append and import resume mid-record without exposing a partial log', async () => {
+  const home = temp(), replica = temp(), name = 'main/2026-12-14.jsonl';
+  const plan = () => memoryPlan(home, memoryManifest(replica, memoryGeneration(home)));
+  const record = (i: number) => JSON.stringify({ i, date: '2026-12-14', kind: 'user', text: '🍋'.repeat(160_000) }) + '\n';
+  const next = `memories/${randomUUID()}`;
+  for (const [generation, contents] of [['.', record(0)], ['.', record(0) + record(1)], [next, record(0)]]) {
+    const target = join(home, generation, name), published = join(memoryDirectory(replica), name);
+    atomicWrite(target, contents + '{"i":');
+    atomicWrite(join(home, 'active-memory.json'), JSON.stringify(generation));
+    const initial = plan(), file = initial.files[0];
+    assert.equal(file.size, Buffer.byteLength(contents));
+    const first = readMemoryChunk(home, generation, file, file.offset);
+    assert.equal(first.length, 256 * 1024);
+    stageMemoryChunk(replica, generation, name, file.offset, first);
+    assert.throws(() => commitMemoryPlan(replica, initial), /Incomplete/);
+    if (existsSync(published)) {
+      markMemorySync(replica, 'offline');
+      assert.equal(memoryGeneration(replica), '.');
+      assert.equal((await new MemoryReplica(replica, seed, () => {}, 0).read()).root.length, generation === '.' ? 1 : 2);
+    } else {
+      assert.equal(existsSync(join(replica, 'active-memory.json')), false);
+      assert.equal(existsSync(join(replica, 'sync.json')), false);
+    }
+    const resumed = plan(), rest = resumed.files[0];
+    assert.equal(rest.offset, file.offset + first.length);
+    for (let offset = rest.offset; offset < rest.size;) {
+      const data = readMemoryChunk(home, generation, rest, offset);
+      stageMemoryChunk(replica, generation, name, offset, data);
+      offset += data.length;
+    }
+    commitMemoryPlan(replica, resumed);
+    assert.equal(memoryGeneration(replica), generation);
+    assert.equal(readFileSync(join(memoryDirectory(replica), name), 'utf8'), contents);
+    assert.deepEqual(plan().files, []);
+  }
+});
+
+test('chunk transfers reject private paths, out-of-order bytes and a mutable file changed mid-transfer', () => {
+  const home = temp(), replica = temp();
+  atomicWrite(join(home, 'AGENTS.md'), 'original');
+  const plan = memoryPlan(home, memoryManifest(replica)), file = plan.files[0];
+  for (const name of ['../usage.jsonl', 'main/../../config.json', 'runs/a.jsonl']) {
+    assert.throws(() => readMemoryChunk(home, '.', { ...file, name }, 0), /Not a memory file/);
+    assert.throws(() => stageMemoryChunk(replica, '.', name, 0, Buffer.of(1)), /Not a memory file/);
+  }
+  assert.throws(() => memoryManifest(replica, '../other'), /Invalid memory generation/);
+  assert.throws(() => stageMemoryChunk(replica, '.', file.name, 1, Buffer.of(1)), /Replica changed/);
+  atomicWrite(join(home, 'AGENTS.md'), 'modified');
+  stageMemoryChunk(replica, '.', file.name, 0, readMemoryChunk(home, '.', file, 0));
+  assert.throws(() => commitMemoryPlan(replica, plan), /changed/);
+  assert.equal(existsSync(join(replica, 'AGENTS.md')), false);
 });

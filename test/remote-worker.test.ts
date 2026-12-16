@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
-import { attachAgent, profileSocket, readRuns } from '../src/files.ts';
+import { REMOTE_PROTOCOL, attachAgent, profileSocket, readRuns } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { PendingReports } from '../src/pending-reports.ts';
 import { serveHome } from '../src/remote/home.ts';
@@ -79,6 +79,27 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     },
     async restart() { await worker.close(); worker = await open(); } };
 }
+
+test('the catalog is lazy on first use, then reconnects known workers on Home restart', async t => {
+  const f = await setup(t);
+  const started = f.start('hold first use');
+  await until(() => f.connects.length > 0);
+  let version: number | undefined;
+  f.bridge(frame => { if (frame.kind === 'hello') version = frame.version; return false; });
+  await started;
+  assert.equal(version, REMOTE_PROTOCOL);
+  await until(() => f.release.has('hold first use'));
+  f.release.get('hold first use')!();
+  await until(() => f.reports.ready.length && f.idle.length);
+  writeFileSync(join(f.dir, 'remote-window-receipts.json'), JSON.stringify([['receipts-only', 'event']]));
+  await f.restartHome();
+  const catalog = createConnection(profileSocket(f.dir, 'remote')), events: string[] = [];
+  t.after(() => catalog.destroy());
+  receive<CatalogEvent>(catalog, frame => { events.push(frame.machine); }, assert.fail);
+  send(catalog, { kind: 'machines', machines: ['unused', 'lab', 'receipts-only'] });
+  await until(() => events.includes('receipts-only'));
+  assert.deepEqual(events, ['lab', 'receipts-only']);
+});
 
 test('a lost spawn reply retries one opId; a lost event ACK replays one durable report after worker restart', async t => {
   const f = await setup(t);
@@ -216,6 +237,25 @@ test('a slow live tell may exceed the reconnect deadline; zoom does not wait beh
   await sent;
   await until(() => f.memory.root.some(entry => entry.kind === 'user' && f.memory.text(entry.i).includes('Direct guidance')));
   assert.equal(slow.mock.callCount(), 1);
+});
+
+test('an app attached through Home can pause, guide and resume a remote agent as the user', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('hold pause');
+  const close = await serveWindows(f.dir, f.home, () => true, async () => {});
+  const agent = await attachAgent(f.dir, id, () => {});
+  try {
+    await until(() => f.release.has('hold pause'));
+    assert.equal(await agent.interrupt(), 'paused');
+    await until(() => f.home.history.records.get(id)?.state === 'paused');
+    await agent.say('finish now');
+    await until(() => f.home.history.records.get(id)?.state === 'completed');
+    await agent.resume('hold user resume');
+    await until(() => f.release.has('hold user resume'));
+    assert.equal(f.children.history.records.get(id)?.guidance.at(-1)?.from, 'user');
+    assert.ok(f.calls.at(-1)?.messages.join('').includes('finish now'));
+    await agent.stop();
+  } finally { agent.close(); await close(); }
 });
 
 test('an attached remote agent propagates worker refusal instead of acknowledging stop locally', async t => {

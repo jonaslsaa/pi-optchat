@@ -16,7 +16,7 @@ import { atomicWrite } from '../store.ts';
 import { runTranscript } from '../transcript.ts';
 import { streamTranscript } from './transcripts.ts';
 import { Outbox } from './outbox.ts';
-import { drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+import { REMOTE_PROTOCOL, drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
 /** Mutations are serialized across connections. Save the intent before running: after a process crash an
  * incomplete receipt means uncertain, never permission to launch a second copy or repeat a steer. */
@@ -95,7 +95,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     }, noticeMs).unref();
   }
   async function perform(op: Operation) {
-    if (op.action === 'spawn' || op.action === 'tell') seed(op.context);
+    if ('context' in op) seed(op.context);
     switch (op.action) {
       case 'spawn': {
         if (!op.ids.length || op.ids.length !== op.tasks.length || new Set(op.ids).size !== op.ids.length ||
@@ -108,6 +108,8 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         return children.start(op.tasks, cwd, undefined, undefined, op.adopt, op);
       }
       case 'tell': return children.tell(op.id, op.message, op.source);
+      case 'interrupt': return children.interrupt(op.id);
+      case 'resume': return children.resumeByUser(op.id, op.message);
       case 'stop': await children.stop(op.id); return 'Stopped.';
       case 'delete': if (children.history.records.has(op.id)) await children.remove(op.id); return 'Deleted.';
       case 'zoom': {
@@ -124,7 +126,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
       if (frame.kind === 'hello') {
-        if (frame.version !== 1) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
+        if (frame.version !== REMOTE_PROTOCOL) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         if (frame.context) seed(frame.context);
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
