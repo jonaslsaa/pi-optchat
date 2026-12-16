@@ -214,6 +214,22 @@ test('a remote root adopted from a window is a peer of its new coordinator’s c
   assert.ok(f.children.transcript(one, two));
 });
 
+test('a lost window release is repaired by the next worker snapshot before Main adopts the root', async t => {
+  const f = await setup(t);
+  let dropped = false;
+  f.bridge(frame => dropped = frame.kind === 'release');
+  const window = await f.window();
+  const [id] = await window.spawn(['hold survivor']);
+  await f.home.endRemote('window01', 'complete', { text: 'done' });
+  assert.equal(f.home.history.records.get(id)!.parentId, undefined);
+  await until(() => dropped);
+  assert.equal(f.children.live(id)!.info.homeWindow, 'window01');
+  f.bridge();
+  const reply = await f.home.start([{ task: 'hold boss' }], f.dir, undefined, undefined, [id], 'lab');
+  assert.equal(f.home.history.records.get(id)!.parentId, reply.slice(9, 17));
+  assert.equal(readRuns(f.workspace).find(run => run.id === id)!.homeWindow, undefined);
+});
+
 test('a grouped window report still belongs to the window after deleting its first child', async t => {
   const f = await setup(t, 2, true); f.bridge();
   const window = await f.window();

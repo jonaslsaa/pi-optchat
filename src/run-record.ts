@@ -17,6 +17,8 @@ export interface RunInfo {
   parentSession: string; sessionFile?: string; started: number; ended?: number;
   parentId?: string; depth: number;
   state: RunState; report?: string;
+  /** RPC window that handed this subtree to Main. Provenance, not a live parent. */
+  inheritedFrom?: string;
   /** The machine owning this projected subagent; never a session to resume here. */
   machine?: string;
   /** Worker root whose parent lives on Home, not in the worker's Children. */
@@ -42,6 +44,7 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.title === undefined || typeof value.title === 'string')
     && (value.sessionFile === undefined || typeof value.sessionFile === 'string')
     && (value.report === undefined || typeof value.report === 'string')
+    && (value.inheritedFrom === undefined || typeof value.inheritedFrom === 'string')
     && (value.machine === undefined || typeof value.machine === 'string' && !!value.machine)
     && (value.homeWindow === undefined || typeof value.homeWindow === 'string' && /^[a-zA-Z0-9-]+$/.test(value.homeWindow))
     && (value.connected === undefined || typeof value.connected === 'boolean')
