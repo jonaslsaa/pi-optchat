@@ -37,7 +37,7 @@ export function registerWindowTools(pi: ExtensionAPI, queue: (id: string) => str
     if (!role || role === registered) return;
     registered = role;
     if (app) pi.registerTool({ name: 'open_window', label: 'Open connected window', parameters: Open,
-      description: 'Open a separate conversation for the user in a background tab connected to Main. For delegated work use spawn instead.',
+      description: 'Open a background tab connected to Main when the user wants a separate conversation. For delegated work use spawn instead.',
       async execute(_call, args, _signal, _update, context) { return result(await desktop(context, { ...args, action: 'open' })); },
     });
     pi.registerTool(completeWindowTool(async (id, context) => {
@@ -45,7 +45,7 @@ export function registerWindowTools(pi: ExtensionAPI, queue: (id: string) => str
         if (!id) throw new Error('Name the connected window to complete by id.');
         const queued = queue(id);
         if (queued) return queued;
-        if (!app) throw new Error(`No terminal window ${id} to complete here.`);
+        if (!app) throw new Error(`No connected terminal conversation ${id} here. For an app window, use Complete in the app or ask that window to wrap up.`);
       }
       return desktop(context, { action: 'complete', id });
     }, self));
