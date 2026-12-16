@@ -16,7 +16,7 @@ import { receive, send, type CatalogEvent, type ToHome, type ToWorker } from '..
 import { OFFLINE, serveWorker } from '../src/remote/worker.ts';
 import { connectWindow } from '../src/window-client.ts';
 import { serveWindows } from '../src/window-bridge.ts';
-import { isSibling } from '../src/runs.ts';
+import { isSibling, queueWindow } from '../src/runs.ts';
 import { memoryTools } from '../src/tools.ts';
 import { emptyUsage, UsageLedger } from '../src/usage.ts';
 import { runTranscript, textContent } from '../src/transcript.ts';
@@ -31,20 +31,20 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const calls: Sent[] = [], release = new Map<string, () => void>();
   runtime.registerProvider('fixture', fixtureProvider(calls, request => {
-    const task = request.split('Your task:\n').at(-1)!;
+    const task = request.startsWith('Ending:') && request.includes('hold summary') ? 'hold summary' : request.split('Your task:\n').at(-1)!;
     if (task.startsWith('hold')) return new Promise<string>(resolve => release.set(task, () => resolve(`finished ${task}`)));
   }));
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
   const memory = new Memory(dir, async () => 'summary'), reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
   const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
-    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports }) });
+    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
   const open = () => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
-  const idle: string[] = [];
-  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); }, warn);
+  const idle: string[] = [], busy: string[] = [];
+  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); if (frame.kind === 'busy') busy.push(frame.machine); }, warn);
   send(catalog, { kind: 'machines', machines: ['lab'] });
   const bridge = (drop?: (frame: ToWorker | ToHome) => boolean) => {
     const a = createConnection(profileSocket(dir, 'remote')), b = createConnection(profileSocket(workspace, 'remote'));
@@ -72,7 +72,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     };
     return { messages, spawn };
   };
-  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, memory, reports,
+  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, memory, reports,
     async restartHome(session?: string) {
       await close(); await home.close();
       home = openHome(session); close = await serveHome(dir, home, () => true, warn, 500);
@@ -179,6 +179,26 @@ test('Home asks for a new link after spawn without another call and waits for th
   assert.equal(f.reports.length, 1);
   assert.match(f.reports.ready[0].text, /finished hold overnight/);
   assert.equal(f.home.history.records.get(id)?.state, 'completed');
+});
+
+test('a reconnect reports ready even when busy and a slow recovered handoff does not block new work', async t => {
+  const f = await setup(t);
+  const drop = f.bridge();
+  await until(() => f.idle.length);
+  drop();
+  queueWindow(f.workspace, { id: 'queued', pid: process.pid, cwd: f.workspace, reason: 'disconnected', task: 'hold summary', model: 'fixture', thinking: 'off' });
+  await f.restart();
+  await until(() => f.release.has('hold summary'));
+  try {
+    f.bridge();
+    await until(() => f.busy.length);
+    const started = f.start('new work');
+    await until(() => f.calls.some(sent => sent.last.endsWith('new work')));
+    await started;
+  } finally { f.release.get('hold summary')!(); }
+  await until(() => f.idle.length > 1);
+  assert.deepEqual(f.busy, ['lab']);
+  assert.ok(f.reports.ready.some(report => report.text.includes('finished hold summary')));
 });
 
 test('a slow live tell may exceed the reconnect deadline; zoom does not wait behind it', async t => {

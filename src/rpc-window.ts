@@ -36,8 +36,9 @@ async function windowMemory(dir: string, worker: boolean) {
       read: (signal?: AbortSignal) => replica.read(signal),
       settings() {
         const context = readContext(dir);
-        replica.seed = context?.view ?? '';
-        return { memorySearch: context?.settings.memorySearch ?? defaults.memorySearch, instructions: context?.instructions ?? IMPORT_GUIDANCE };
+        if (!context) throw new Error('Connect this worker to Home before opening a window. Its initial context is missing.');
+        replica.seed = context.view;
+        return { memorySearch: context.settings.memorySearch ?? defaults.memorySearch, instructions: context.instructions };
       },
       view: () => replica.view(),
     };
@@ -70,8 +71,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   // Its branch only: a marker on a branch the user left behind ends nothing here.
   const ended = ctx.sessionManager.getBranch().findLast(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
   const after = ended ? Date.parse(ended.timestamp) : undefined;
-  if (!existsSync(dir)) throw new Error(`Profile ${profile} does not exist.`);
+  if (!existsSync(dir)) throw new Error(workspace ? `Worker workspace ${dir} does not exist.` : `Profile ${profile} does not exist.`);
   const memory = await windowMemory(dir, !!workspace);
+  let config = memory.settings();
+  const owner = workspace ? 'worker' : 'main window';
   type Connection = Awaited<ReturnType<typeof connectWindow>>;
   let connection: Connection | undefined, registered = false, queued = false, completed = false, closed = false;
   /** What the owner takes from a registered window (see REMOTE_ACTIONS): an older one starts no agents for it. */
@@ -92,9 +95,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
-    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ' · main window not reachable'}`}`);
+    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
-  /** `required`: only when the window opens with --optchat-connect join; later it falls back to the queue like any window. */
+  /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
     if (connection) return;
     let opened: Connection | undefined;
@@ -112,7 +115,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         connection = undefined; registered = false; publish();
       }, 2000);
       connection = opened;
-    } catch (error) { if (required) throw error; }
+    } catch (error) {
+      if (required && workspace) throw new Error(`Cannot reach the worker in ${dir}. Start it before opening a window.`, { cause: error });
+      if (required) throw error;
+    }
   };
   const self = (): RemoteWindow => {
     const model = ctx.model, session = ctx.sessionManager.getSessionFile();
@@ -136,7 +142,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           registered = true;
           notifiedCompleting = withCompleting;
           if (queued) { unqueueWindow(dir, id); queued = false; }
-        } catch (error) { if (!quiet) ctx.ui.notify(`OptChat could not register this window with the main one: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
+        } catch (error) { if (!quiet) ctx.ui.notify(`OptChat could not register this window with the ${owner}: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
       }
       if (!registered && !queued) { queueWindow(dir, self()); queued = true; }
     } finally { syncing = undefined; publish(); }
@@ -175,14 +181,15 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     pi.setActiveTools([...tools, 'tell_main', ...search ? ['search'] : []]);
   };
   try { await connect(requireOwner); } catch (error) { clearInterval(reconnect); throw error; }
-  syncTools(memory.settings().memorySearch);
+  syncTools(config.memorySearch);
   publish();
 
   /** A spawn waits for memory to settle, which can take minutes; timing out would drop this window's connection. */
   const delegate = async (action: 'spawn' | 'spawn-machine' | 'tell' | 'models', text?: string) => {
     await register({ quiet: true });
-    if (!connection || !registered) throw new Error('No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
-    if (!owns.includes(action)) throw new Error(`The main window runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
+    if (!connection || !registered) throw new Error(workspace ? 'Cannot reach the worker. Retry once it is running.'
+      : 'No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
+    if (!owns.includes(action)) throw new Error(`The ${owner} runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
     return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000 }) ?? '';
   };
 
@@ -215,9 +222,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     },
     async beforeRun(event: BeforeAgentStartEvent) {
-      const config = memory.settings();
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
       if (!handingOff) {
+        config = memory.settings();
         const fresh = await memory.view();
         if (fresh !== view || anchor === undefined) { view = fresh; anchoring = true; }
       }
@@ -247,7 +254,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (!text.trim()) throw new Error('Message is empty');
       if (task === undefined) throw new Error('Send your first request first');
       await register();
-      if (!connection || !registered) throw new Error('No main window is reachable');
+      if (!connection || !registered) throw new Error(`No ${owner} is reachable`);
       // Frames run in order on the owner, so this can wait behind a spawn settling memory (see delegate).
       await connection.request('tell-main', text, undefined, { from, timeout: 30 * 60_000 });
     },
@@ -291,13 +298,13 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const undelivered = snapshot.filter(item => item.startsWith(MAIN_GUIDANCE));
       const unread = snapshot.filter(item => !item.startsWith(MAIN_GUIDANCE));
       if (task !== undefined) try { text = await writeHandoff(command, undelivered, unread); }
-      catch (error) { command.ui.notify(`This window could not write its handoff, so the main window's compactor writes it: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
+      catch (error) { command.ui.notify(`This window could not write its handoff, so the ${owner}'s compactor writes it: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
       // Anything else that arrived on the wire while writeHandoff ran is added here so both the window's summary and the owner's fallback carry it.
       const all = [...missed, ...late];
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
-      pi.appendEntry(COMPLETED_TYPE, {});
+      pi.appendEntry(COMPLETED_TYPE, { window: id });
       completed = true; clearInterval(reconnect); publish();
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'

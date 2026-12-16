@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { getSupportedThinkingLevels, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
@@ -46,7 +46,7 @@ import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 
-const binding = 'optchat.profile';
+const binding = 'optchat.profile', workerBinding = 'optchat.worker-workspace';
 /** The profile a session is bound to; the latest binding wins. */
 function boundProfile(entries: readonly FileEntry[]) {
   const saved = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === binding);
@@ -360,7 +360,9 @@ export default function optchat(pi: ExtensionAPI) {
     stopping = false;
     const entries = ctx.sessionManager.getEntries(), boundName = boundProfile(entries);
     // A session with conversation in it belongs to its profile. One that is only bound (a fresh `/optchat profile` session) may still pick another.
-    const settled = boundName !== undefined && entries.some(e => e.type === 'message' || e.type === 'custom_message');
+    const populated = entries.some(e => e.type === 'message' || e.type === 'custom_message');
+    const settled = boundName !== undefined && populated;
+    const savedWorker = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === workerBinding);
     const flag = pi.getFlag('optchat-profile');
     try {
       const workspace = pi.getFlag('optchat-worker');
@@ -368,10 +370,16 @@ export default function optchat(pi: ExtensionAPI) {
       if (windowDir !== undefined) {
         if (ctx.mode !== 'rpc' || typeof windowDir !== 'string' || !windowDir.trim() || workspace !== undefined || pi.getFlag('optchat-agent') !== undefined)
           throw new Error('--optchat-worker-window needs an RPC workspace and cannot run with --optchat-worker or --optchat-agent.');
-        if (rpcWindow?.session !== ctx.sessionManager.getSessionId())
-          await joinBusy(typeof flag === 'string' ? flag : 'remote', ctx, { workspace: windowDir, requireOwner: true });
+        // A display name is not an identity: only a session we bound to this workspace may bring history.
+        const dir = resolve(windowDir);
+        if ((populated || savedWorker) && savedWorker?.data !== dir)
+          throw new Error('This session does not belong to this worker workspace. Open a fresh session.');
+        if (rpcWindow?.session === ctx.sessionManager.getSessionId()) return;
+        await joinBusy(typeof flag === 'string' ? flag : 'remote', ctx, { workspace: dir, requireOwner: true });
+        if (!savedWorker) pi.appendEntry(workerBinding, dir);
         return;
       }
+      if (savedWorker) throw new Error('This session belongs to a worker workspace. Reopen it with --optchat-worker-window.');
       if (workspace !== undefined) {
         if (ctx.mode !== 'rpc' || typeof workspace !== 'string' || !workspace.trim() || flag !== undefined) throw new Error('--optchat-worker needs an RPC workspace, not a profile.');
         worker ??= await serveWorker(workspace, ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), { builtins: () => loadedBuiltins(pi) });

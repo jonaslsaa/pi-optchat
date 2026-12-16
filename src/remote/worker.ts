@@ -1,9 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { Children } from '../agents.ts';
 import { runPage } from '../core/tools.ts';
+import { UsageLedger } from '../usage.ts';
+import { createWindowTitler } from '../window-title.ts';
 import { createHandoffSummarizer } from '../handoff.ts';
 import { serveWindows } from '../window-bridge.ts';
 import { checkWorkspace, readContext } from './workspace.ts';
@@ -45,7 +48,7 @@ export async function serveWorker(dir: string, cwd: string, registry: ModelRegis
   try {
     const service = openWorker(dir, cwd, registry, warn, options);
     worker = service;
-    const windows = await serveWindows(dir, service.children, () => true, service.report, { worker: true });
+    const windows = await serveWindows(dir, service.children, () => true, service.report, { worker: true, generateTitle: service.generateTitle });
     return { children: service.children, close: () => close(() => service.close(windows)) };
   } catch (error) { await close(worker?.close); throw error; }
 }
@@ -63,10 +66,13 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     atomicWrite(join(dir, 'context.json'), JSON.stringify(next));
     context = next; memory.seed = next.view;
   }
+  const compactor = () => context?.settings.compactor ?? defaults.compactor;
+  const usage = new UsageLedger(dir);
+  const account = (message: AssistantMessage) => usage.compression(message, 'compactor', context?.session ?? '');
   const parent = (id: string) => children.history.records.get(id)?.homeWindow;
   const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
-    async (text, options) => outbox.record({ text, ...options }), warn, dir, {
-      summarizeHandoff: createHandoffSummarizer(registry, () => context?.settings.compactor ?? defaults.compactor, () => {}),
+    async (text, { count, quiet } = {}) => outbox.record({ text, count, quiet }), warn, dir, {
+      summarizeHandoff: createHandoffSummarizer(registry, compactor, account, undefined, dir),
       get parentSession() { return context?.session; },
       builtins, settings: () => context?.settings ?? defaults,
       hold: (key, texts) => outbox.hold(key, texts.length ? { parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
@@ -111,7 +117,9 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
     }
   }
-  let queue = children.recoverHandoffs().then(() => children.resumeCutOff()).then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
+  // Ownership transfers synchronously. The compactor may take minutes; don't queue commands behind it.
+  void children.recoverHandoffs().catch(error => warn(`Could not recover worker handoffs: ${String(error)}`));
+  let queue = children.resumeCutOff().then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
   function accept(socket: Socket) {
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
@@ -153,6 +161,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   }
   return {
     children, accept, report: async (text: string) => outbox.record({ text }),
+    generateTitle: createWindowTitler(children, registry, compactor, account, dir),
     async close(windows?: () => Promise<void>) {
       closing = true; clearTimeout(timer); children.deferHandoffs();
       await windows?.(); await queue; await children.close();

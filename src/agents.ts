@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type InputSource, type ModelRegistry } from '@earendil-works/pi-coding-agent';
@@ -21,7 +21,7 @@ import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
-import { alive, markForRestart, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
@@ -1173,16 +1173,10 @@ export class Children {
     const from = run.window?.session;
     if (run.sessionFile || !from || !existsSync(from)) return;
     const copy = join(this.profileDirectory, 'runs', `${run.id}.jsonl`);
-    const after = run.window?.after;
     try {
-      if (after === undefined) copyFileSync(from, copy);
-      else {
-        // A Pi session can span several /complete conversations. Keep only this one's entries, including usage.
-        const entries = sdk.parseSessionEntries(readFileSync(from, 'utf8')).filter(entry => entry.type === 'session'
-          || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after);
-        if (!entries.length) return;
-        atomicWrite(copy, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
-      }
+      const own = windowEntries(from, run.id, run.window?.after);
+      if (!own.length) return;
+      atomicWrite(copy, own.map(entry => JSON.stringify(entry)).join('\n') + '\n');
       run.sessionFile = copy; this.save(run);
     } catch (error) { this.warn(`Could not copy the transcript of window ${run.id}: ${String(error)}`); return; }
     // Its turns, the handoff's too, count as this profile's, as a subagent's do.
