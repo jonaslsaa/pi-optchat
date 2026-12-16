@@ -4,9 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkS
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { getCurrentSystemPrompt, getCurrentTools, type SystemMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
+import { record } from '../src/core/cache.ts';
+import { RemoteHome } from '../src/remote/home.ts';
 import { createProfile, loadConfig, lockProfile, profilePath, profileSocket, saveConfig } from '../src/profiles.ts';
 import { textContent } from '../src/transcript.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
@@ -473,6 +476,31 @@ test('a window\'s spawn starts its subagents on the owner, as their parent: thei
   } finally { release(); await window.close(); await owner.close(); }
 });
 
+test('Main and both kinds of connected windows advertise remote spawn only while machines are attached', async t => {
+  let machines: string[] = [];
+  t.mock.getter(RemoteHome.prototype, 'machines', () => machines);
+  const name = profile(), owner = await rpc(name), window = await rpc(name);
+  const terminal = await connectWindow(profilePath(name), () => {}, () => {});
+  try {
+    for (const [turn, names] of [[], ['lab'], []].entries()) {
+      machines = names;
+      await owner.ask(`Main ${turn}`);
+      await window.ask(`RPC ${turn}`);
+      await terminal.request(turn ? 'say' : 'start', `Terminal ${turn}`, root);
+      const child = () => owner.sent.find(s => s.last.endsWith(`Terminal ${turn}`));
+      await until(() => !!child());
+      // Pi sends updates to the previous prompt and tool definitions, not a fresh copy every time.
+      const systems: SystemMessage[] = JSON.parse(child()!.system);
+      for (const [chat, messages] of Object.entries({ main: owner.session.messages, rpc: window.session.messages, terminal: systems })) {
+        const spawn = getCurrentTools(messages).find(tool => tool.name === 'spawn');
+        assert.ok(spawn && record(spawn.parameters) && record(spawn.parameters.properties), `no spawn in ${chat} on turn ${turn}`);
+        assert.equal(Object.hasOwn(spawn.parameters.properties, 'machine'), !!names.length, `${chat} schema on turn ${turn}`);
+        assert.equal(getCurrentSystemPrompt(messages).includes('Remote machines attached'), !!names.length, `${chat} prompt on turn ${turn}`);
+      }
+    }
+  } finally { terminal.close(); await window.close(); await owner.close(); }
+});
+
 test('an older owner only receives ordinary spawns, still as bare tasks', async () => {
   const name = profile(), spawns: unknown[] = [];
   const legacy = createServer(socket => {
@@ -509,7 +537,7 @@ test('a connected window starts, zooms and receives a report from a dedicated RP
     await until(() => existsSync(join(workspace, 'context.json')));
     const args = { tasks: [{ task: 'build' }], machine: 'lab' };
     assert.match(await window.ask(`CALL spawn ${JSON.stringify(args)}`) ?? '', /Started:/);
-    assert.match(window.sent[0].system, /Configured machines.*alpha.*lab.*zulu.*Use only when the user asks/);
+    assert.match(window.sent[0].system, /Remote machines attached.*alpha.*lab.*zulu/);
     const role = window.role(); assert.ok(role?.role === 'window');
     const run = readRuns(profilePath(name)).find(run => run.machine === 'lab')!;
     assert.equal(run.parentId, role.id); assert.equal(run.sessionFile, undefined);
@@ -533,7 +561,7 @@ test('a worker window starts on Home’s handshake, uses the replica and queues 
   const owner = await rpc(name);
   t.after(owner.close);
   await owner.ask('The colour is teal.');
-  assert.doesNotMatch(owner.sent[0].system, /Configured machines/);
+  assert.doesNotMatch(owner.sent[0].system, /Remote machines attached/);
   const start = () => rpc('', undefined, 'rpc', false, undefined, { worker: workspace });
   const worker = await start();
   t.after(worker.close);
@@ -547,7 +575,7 @@ test('a worker window starts on Home’s handshake, uses the replica and queues 
   home.pipe(satellite).pipe(home);
   await until(() => existsSync(join(workspace, 'context.json')));
   await owner.ask('Which machines?');
-  assert.match(owner.sent.at(-1)!.system, /Configured machines.*lab/);
+  assert.match(owner.sent.at(-1)!.system, /Remote machines attached.*lab/);
   const window = await rpc('display-only', undefined, 'rpc', true, undefined, { workerWindow: workspace });
   t.after(window.close);
   const first = window.role();
