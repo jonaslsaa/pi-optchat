@@ -214,3 +214,29 @@ test('main-chat images are hidden under the agent view and come back after', asy
   assert.match(await frame(), /IMAGE_BYTES/);
   tui.stop();
 });
+
+test('a projected agent takes guidance and stop requests without a local Pi session', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-agent-view-'));
+  const memory = new Memory(dir, async input => input.source.slice(0, 100), () => {});
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'test', model: 'test', thinking: 'high' }), () => '', async () => {}, () => {}, dir);
+  const tell = t.mock.method(children, 'tell', async () => 'Sent'), stop = t.mock.method(children, 'stop', async () => {});
+  const run = children.project('lab', { id: 'deadbeef', task: 'Build', cwd: dir, model: 'test', thinking: 'high',
+    parentSession: 'parent', depth: 1, started: Date.now(), state: 'running', guidance: [] });
+  const view = new AgentView({ id: run.id, children, tui: new TuiMainScreen(new OffscreenTerminal()), rows: () => 24,
+    redraw: () => {}, done: () => {}, color: (_tone, text) => text });
+  try {
+    const text = () => plain(view.render(100));
+    assert.match(text(), /lab · running/);
+    assert.doesNotMatch(text(), /Ended|Ctrl\+C interrupt|edit queued/);
+    view.handleInput('x'); view.handleInput('\r');
+    assert.deepEqual(tell.mock.calls[0].arguments, [run.id, 'x', 'user']);
+    view.handleInput('\x18');
+    assert.match(text(), /Press Ctrl\+X again/);
+    view.handleInput('\x18');
+    assert.deepEqual(stop.mock.calls[0].arguments, [run.id]);
+    children.project('lab', { ...run, state: 'completed', ended: Date.now() });
+    assert.match(text(), /Finished/);
+    assert.doesNotMatch(text(), /Ctrl\+X stop/);
+  } finally { view.dispose(); await children.close(); await memory.close(); removeDir(dir); }
+});
