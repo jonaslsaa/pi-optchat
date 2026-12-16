@@ -230,8 +230,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
       syncTools(config.memorySearch);
       event.systemPromptOptions.customPrompt = allowSearch(`${WINDOW}\n\n${VIEW_DOC}${config.memorySearch ? SEARCH_DOC : ''}`, config.memorySearch);
-      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE].join('\n\n');
       await register();
+      const machines = registered && owns.includes('machines') && await connection?.request('machines').catch(() => undefined);
+      const hint = machines && `Remote machines for spawn({ machine }): ${machines}.`;
+      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint].filter(Boolean).join('\n\n');
     },
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {

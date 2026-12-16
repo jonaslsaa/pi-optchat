@@ -41,6 +41,7 @@ test('Home lists machine projections, but never recovers, resumes, adopts or rem
   assert.deepEqual(children.history.records.get(run.id), run);
   await children.recoverHandoffs(); await children.resumeCutOff();
   await assert.rejects(children.tell(run.id, 'hi'), /runs on lab/);
+  await assert.rejects(children.interrupt(run.id), /runs on lab/);
   await assert.rejects(children.resumeByUser('cut', 'hi'), /runs on lab/);
   await assert.rejects(children.start([{ task: 'manage' }], dir, undefined, undefined, [run.id]), /runs on lab/);
   await assert.rejects(children.remove('ending'), /runs on lab/);
@@ -82,6 +83,7 @@ test('a new launch waits for the delta covering its frozen view, but keeps older
   const newer = (await readMemory(home)).render();
   const source = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {});
   assert.equal(await source.launch(), newer);
+  markMemorySync(replica, 'syncing');
   const [zoom] = memoryTools(signal => source.read(signal));
   const opened = zoom.execute('', { id: 2 });
   const older = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {}, 0);
@@ -101,6 +103,8 @@ test('a rebuilt view never uses the previous generation, even from a warm cache 
   const view = (await readMemory(memoryDirectory(home))).render();
   source.seed = { view, generation: next };
   assert.equal(await source.view(old.render()), view);
+  await assert.rejects(source.read(), /Memory sync is out of date/);
+  markMemorySync(replica, 'syncing');
   await assert.rejects(source.read(), /Memory sync did not finish/);
   sync(home, replica);
   assert.equal((await source.read()).text(0), 'new zero');
@@ -126,13 +130,54 @@ test('a rotated log can end with either a torn line or a complete record missing
   assert.equal(memoryPlan(home, memoryManifest(replica)).files[0].size, large.length);
 });
 
-test('memory tool waits end at the deadline or immediately on a failed first sync', async () => {
-  const replica = temp();
+test('memory tool waits end at the deadline or immediately on a failed first sync, and resume waiting on syncing', async () => {
+  const home = temp(), replica = temp();
   await assert.rejects(new MemoryReplica(replica, seed, () => {}, 5).read(), /did not finish in time.*<chat>.*retry later/);
   for (const state of ['offline', 'failed'] as const) {
     markMemorySync(replica, state);
     await assert.rejects(new MemoryReplica(replica, seed, () => {}).read(AbortSignal.timeout(1000)), new RegExp(`${state}.*<chat>`));
   }
+  markMemorySync(replica, 'syncing');
+  const source = new MemoryReplica(replica, seed, () => {});
+  const waiting = source.read(AbortSignal.timeout(5000));
+  await writeMemory(home, 'retried');
+  sync(home, replica);
+  assert.equal((await waiting).text(0), 'retried');
+});
+
+test('live sync status stays separate from the committed generation across offline, failed, syncing and legacy markers', async () => {
+  const home = temp(), replica = temp(), next = `memories/${randomUUID()}`;
+  await writeMemory(home, 'first', 'second'); sync(home, replica);
+  await writeMemory(home, 'third');
+  const newer = (await readMemory(home)).render();
+
+  // Preserve committed generation even when transitioning from a legacy marker without `committed`.
+  atomicWrite(join(replica, 'sync.json'), JSON.stringify({ state: 'complete' }));
+  markMemorySync(replica, 'offline');
+  assert.deepEqual(JSON.parse(readFileSync(join(replica, 'sync.json'), 'utf8')), { state: 'offline', committed: '.' });
+  const sameGen = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {});
+  assert.equal((await sameGen.read(AbortSignal.timeout(1000))).text(1), 'second', 'offline fallback returns immediately without burning 30s');
+
+  // Marking syncing resumes waiting for the newer delta on the same generation.
+  markMemorySync(replica, 'syncing');
+  const waited = sameGen.read(AbortSignal.timeout(5000));
+  sync(home, replica);
+  assert.equal((await waited).text(2), 'third');
+
+  // After a rebuild, offline/failed fail fast instead of burning 30s, while syncing waits for the new generation.
+  await writeMemory(join(home, next), 'rebuilt zero');
+  atomicWrite(join(home, 'active-memory.json'), JSON.stringify(next));
+  const rebuiltView = (await readMemory(memoryDirectory(home))).render();
+  const rebuilt = new MemoryReplica(replica, { view: rebuiltView, generation: next }, () => {});
+  for (const state of ['offline', 'failed'] as const) {
+    markMemorySync(replica, state);
+    assert.equal(JSON.parse(readFileSync(join(replica, 'sync.json'), 'utf8')).committed, '.');
+    await assert.rejects(rebuilt.read(AbortSignal.timeout(1000)), new RegExp(`${state}.*<chat>`));
+  }
+  markMemorySync(replica, 'syncing');
+  const pendingRebuild = rebuilt.read(AbortSignal.timeout(5000));
+  sync(home, replica);
+  assert.equal((await pendingRebuild).text(0), 'rebuilt zero');
 });
 
 test('incremental copies send dependencies before readers, skip private files and retain a good snapshot during a torn update', async () => {

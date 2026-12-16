@@ -39,9 +39,10 @@ function* names(root: string, staged?: Record<string, number>) {
 
 function hash(file: string) {
   const digest = createHash('sha256'), fd = openSync(file, 'r'), buffer = Buffer.allocUnsafe(CHUNK);
+  let size = 0;
   try {
-    for (let n; (n = readSync(fd, buffer)) > 0;) digest.update(buffer.subarray(0, n));
-    return digest.digest('hex');
+    for (let n; (n = readSync(fd, buffer)) > 0; size += n) digest.update(buffer.subarray(0, n));
+    return { digest: digest.digest('hex'), size };
   } finally { closeSync(fd); }
 }
 
@@ -51,7 +52,7 @@ export function memoryManifest(dir: string, generation = memoryGeneration(dir)):
   const root = generationPath(dir, generation), files: MemoryManifest['files'] = {}, staged: Record<string, number> = {};
   for (const name of names(root, staged)) {
     const file = path(dir, root, name), stat = statSync(file, { throwIfNoEntry: false });
-    if (stat) files[name] = metadata.includes(name) ? hash(file) : stat.size;
+    if (stat) files[name] = metadata.includes(name) ? hash(file).digest : stat.size;
   }
   return { generation, files, staged };
 }
@@ -100,8 +101,8 @@ export function memoryPlan(dir: string, replica: MemoryManifest): MemoryPlan {
     const file = path(dir, root, name), have = replica.generation === generation ? replica.files[name] : undefined;
     if (metadata.includes(name)) {
       if (!existsSync(file)) continue;
-      const digest = hash(file);
-      if (digest !== have) files.push({ name, offset: 0, size: statSync(file).size, digest });
+      const { digest, size } = hash(file);
+      if (digest !== have) files.push({ name, offset: 0, size, digest });
       continue;
     }
     const length = statSync(file).size;
@@ -131,7 +132,8 @@ export function stageMemoryChunk(dir: string, generation: string, name: string, 
     if (log.test(name) && statSync(file, { throwIfNoEntry: false })?.size === offset) copyFileSync(file, part, constants.COPYFILE_FICLONE);
     if (statSync(part, { throwIfNoEntry: false })?.size !== offset) throw new Error(`Replica changed: ${name}; retry sync.`);
   }
-  writeFileSync(part, data, { flag: offset ? 'a' : 'w', mode: 0o600 });
+  const fd = openSync(part, offset ? 'a+' : 'w+', 0o600);
+  try { writeFileSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 /** Check every staged file before publishing any of them. Atomic renames in dependency order keep the current
@@ -141,22 +143,32 @@ export function commitMemoryPlan(dir: string, plan: MemoryPlan) {
   const files = plan.files.map(({ name, size, digest }) => {
     const file = path(dir, root, name), part = file + '.part';
     if (size === 0) stageMemoryChunk(dir, plan.generation, name, 0, Buffer.alloc(0));
-    if (statSync(part, { throwIfNoEntry: false })?.size !== size || digest && hash(part) !== digest) throw new Error(`Incomplete or changed ${name}; retry sync.`);
-    const fd = openSync(part, 'r+');
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    const actual = digest && existsSync(part) ? hash(part) : { digest: undefined, size: statSync(part, { throwIfNoEntry: false })?.size };
+    if (actual.size !== size || actual.digest !== digest) throw new Error(`Incomplete or changed ${name}; retry sync.`);
     return file;
   });
   mkdirSync(join(root, 'main'), { recursive: true, mode: 0o700 });
   for (const file of files) publishFile(file + '.part', file);
   atomicWrite(join(dir, ACTIVE_MEMORY), JSON.stringify(plan.generation));
-  atomicWrite(join(dir, 'sync.json'), JSON.stringify({ state: 'complete' }));
+  atomicWrite(join(dir, 'sync.json'), JSON.stringify({ state: 'complete', committed: plan.generation }));
 }
 
-/** End a first-sync wait early, without hiding a previously published replica from offline readers. */
-export function markMemorySync(dir: string, state: 'offline' | 'failed') {
+interface MemorySyncStatus { state?: string; committed?: string }
+export function readMemorySync(dir: string): MemorySyncStatus {
   const file = join(dir, 'sync.json');
-  if (existsSync(file) && JSON.parse(readFileSync(file, 'utf8')).state === 'complete') return;
-  atomicWrite(file, JSON.stringify({ state }));
+  if (!existsSync(file)) return {};
+  const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!record(parsed)) return {};
+  const state = typeof parsed.state === 'string' ? parsed.state : undefined;
+  const committed = typeof parsed.committed === 'string' ? parsed.committed : state === 'complete' ? memoryGeneration(dir) : undefined;
+  return { state, committed };
+}
+
+/** Record live sync progress or failure without discarding the last committed replica on disk. */
+export function markMemorySync(dir: string, state: 'syncing' | 'offline' | 'failed') {
+  let committed: string | undefined;
+  try { committed = readMemorySync(dir).committed; } catch { /* replace damaged marker */ }
+  atomicWrite(join(dir, 'sync.json'), JSON.stringify({ state, committed }));
 }
 
 /** One-shot convenience for small copies. */

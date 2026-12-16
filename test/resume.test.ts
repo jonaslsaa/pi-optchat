@@ -133,7 +133,7 @@ test('only a cold resume replaces the view; tool steps and a warm reopen keep th
     now += hour + 1;
     await first.tell(id, 'resume nobody'); // The fixture calls a tool, then takes another step.
     await until(() => !first.active);
-    const fresh = memory.render() + launch.slice(launch.indexOf('</chat>') + '</chat>'.length);
+    const view = memory.render(), fresh = view + launch.slice(launch.indexOf('</chat>') + '</chat>'.length);
     assert.match(fresh, /New decision/);
     assert.deepEqual(requests.slice(2), [[fresh, 'still warm', 'resume nobody'], [fresh, 'still warm', 'resume nobody']]);
     await first.close();
@@ -147,7 +147,8 @@ test('only a cold resume replaces the view; tool steps and a warm reopen keep th
     assert.equal(users(later, id)[0], launch);
     assert.doesNotMatch(runTranscript(later.transcript(id)!), /<chat>|New decision|Another decision/);
     const entries = SessionManager.open(later.history.records.get(id)!.sessionFile!).getBranch();
-    assert.equal(entries.filter(e => e.type === 'custom' && e.customType === 'optchat-child-view').length, 1);
+    const snapshots = entries.flatMap(e => e.type === 'custom' && e.customType === 'optchat-child-view' ? [e.data] : []);
+    assert.deepEqual(snapshots, [{ generation: '.' }, { generation: '.', view }]);
   } finally { await cleanup(first, ...later ? [later] : []); }
 });
 

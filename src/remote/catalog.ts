@@ -1,4 +1,4 @@
-export const REMOTE_PROTOCOL = 1;
+export const REMOTE_PROTOCOL = 2;
 
 /** The app keeps a local catalog socket and pipes a separate link per connected machine. */
 export type Announcement = { kind: 'machines'; machines: string[] } | { kind: 'link'; machine: string };
