@@ -16,6 +16,7 @@ import { childView } from './child-view.ts';
 import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
+import { memoryGeneration } from './replica-sync.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
@@ -290,7 +291,7 @@ export class Children {
   }
   async remoteContext() { return this.context(await this.memory.view()); }
   private context(view: string) {
-    return { view, settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
+    return { view, generation: memoryGeneration(this.profileDirectory), settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
   }
   /** Runs at work now: running, waiting for children, or stopping; not paused. */
   get working() { return [...this.running.values()].map(live => live.info).concat(this.projected).filter(isRunning); }

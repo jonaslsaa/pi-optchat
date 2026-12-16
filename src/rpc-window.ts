@@ -31,13 +31,13 @@ const RECONNECT_MS = 5000;
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
 async function windowMemory(dir: string, worker: boolean) {
   if (worker) {
-    const replica = new MemoryReplica(join(dir, 'replica'), '', () => {});
+    const replica = new MemoryReplica(join(dir, 'replica'), { view: '' }, () => {});
     return {
       read: (signal?: AbortSignal) => replica.read(signal),
       settings() {
         const context = readContext(dir);
         if (!context) throw new Error('Connect this worker to Home before opening a window. Its initial context is missing.');
-        replica.seed = context.view;
+        replica.seed = context;
         return { memorySearch: context.settings.memorySearch ?? defaults.memorySearch, instructions: context.instructions };
       },
       view: () => replica.view(),

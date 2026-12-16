@@ -10,7 +10,7 @@ import type { Settings } from '../settings.ts';
 import { REMOTE_PROTOCOL, type Announcement, type CatalogEvent } from './catalog.ts';
 export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent };
 
-export type Context = { view: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
+export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
 export type Root = { ids: string[]; parent?: string; context: Context };
 export type Operation =
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)

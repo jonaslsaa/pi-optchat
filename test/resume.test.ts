@@ -95,7 +95,7 @@ const hour = 60 * 60 * 1000;
 test('a worker launches before sync and logs guidance and deletion away from the replica', async () => {
   const { dir, make, requests, cleanup } = await setup('optchat-worker-');
   const events: string[] = [], seed = '<chat>\n0+2|frozen\n</chat>';
-  const replica = new MemoryReplica(join(dir, 'replica'), seed, (kind, text) => events.push(`${kind}: ${text}`));
+  const replica = new MemoryReplica(join(dir, 'replica'), { view: seed }, (kind, text) => events.push(`${kind}: ${text}`));
   const worker = make('satellite', nested, replica);
   try {
     const [id] = await worker.spawn([{ task: 'check' }], dir);

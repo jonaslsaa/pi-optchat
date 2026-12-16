@@ -16,7 +16,7 @@ import { atomicWrite } from '../src/store.ts';
 import { memoryTools } from '../src/tools.ts';
 
 const temp = () => mkdtempSync(join(tmpdir(), 'remote-core-'));
-const seed = '<chat>\n0+1|user: frozen\n</chat>';
+const seed = { view: '<chat>\n0+1|user: frozen\n</chat>' };
 const sync = (home: string, replica: string) => applyMemoryDelta(replica, memoryDelta(home, memoryManifest(replica)));
 async function writeMemory(dir: string, ...texts: string[]) {
   const memory = new Memory(dir, async () => 'summary');
@@ -58,7 +58,7 @@ test('a frozen view and remote transcript pages work immediately; memory tools w
     assert.equal(signal, controller.signal);
     return id === '12345678' ? { page: runPage('first second third', offset, limit) } : undefined;
   });
-  assert.equal(await source.launch(), seed);
+  assert.equal(await source.launch(), seed.view);
   assert.deepEqual((await zoom.execute('', { id: '12345678', offset: 6, limit: 6 }, controller.signal)).content,
     [{ type: 'text', text: 'second\n[characters 6-12 of 18; go on with offset 12]' }]);
   const waiting = date.execute('', { id: 0 }, controller.signal);
@@ -80,14 +80,30 @@ test('a new launch waits for the delta covering its frozen view, but keeps older
   await writeMemory(home, 'first', 'second'); sync(home, replica);
   await writeMemory(home, 'third');
   const newer = (await readMemory(home)).render();
-  const source = new MemoryReplica(replica, newer, () => {});
+  const source = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {});
   assert.equal(await source.launch(), newer);
   const [zoom] = memoryTools(signal => source.read(signal));
   const opened = zoom.execute('', { id: 2 });
-  const older = new MemoryReplica(replica, newer, () => {}, 0);
+  const older = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {}, 0);
   assert.equal((await older.read()).text(1), 'second', 'timeout still allows reading the previous sync');
   sync(home, replica);
   assert.deepEqual((await opened).content, [{ type: 'text', text: '2+1|user: third' }]);
+});
+
+test('a rebuilt view never uses the previous generation, even from a warm cache or a timed-out read', async () => {
+  const home = temp(), replica = temp(), next = `memories/${randomUUID()}`;
+  await writeMemory(home, 'old zero', 'old one'); sync(home, replica);
+  const source = new MemoryReplica(replica, { ...seed, generation: '.' }, () => {}, 0);
+  const old = await source.read();
+  assert.equal(old.text(1), 'old one');
+  await writeMemory(join(home, next), 'new zero');
+  atomicWrite(join(home, 'active-memory.json'), JSON.stringify(next));
+  const view = (await readMemory(memoryDirectory(home))).render();
+  source.seed = { view, generation: next };
+  assert.equal(await source.view(old.render()), view);
+  await assert.rejects(source.read(), /Memory sync did not finish/);
+  sync(home, replica);
+  assert.equal((await source.read()).text(0), 'new zero');
 });
 
 test('a rotated log can end with either a torn line or a complete record missing its newline', async () => {

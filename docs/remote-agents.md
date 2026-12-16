@@ -18,7 +18,7 @@ Use one writer and the `pi-optchat/files` helpers. For small copies the [one-sho
 2. On Home, `memoryPlan(profile, manifest)` gives the generation and ordered file ranges. For each file, start at `file.offset`. While below `file.size`, send `readMemoryChunk(profile, plan.generation, file, offset)` (at most 256 KiB) to `stageMemoryChunk(replica, plan.generation, file.name, offset, bytes)` and advance by the byte count. Respect backpressure between chunks.
 3. On the worker, `commitMemoryPlan(replica, plan)` checks all staged sizes and mutable file hashes, installs whole files in dependency order, then publishes the generation and readiness. Commit even if there were no bytes to send. After interruption or a changed file, start again at step 1: logs and images resume, mutable files restart.
 
-Call `markMemorySync(replica, 'offline')` on disconnect or `markMemorySync(replica, 'failed')` on failure. This ends the worker's wait early on a first copy, but never hides a previously completed replica.
+Call `markMemorySync(replica, 'offline')` on disconnect or `markMemorySync(replica, 'failed')` on failure. This ends the worker's wait early on a first copy, but never hides a previously completed replica. Home stamps its context with the active generation. After a rebuild the worker uses the new frozen view and waits for a matching replica: the previous generation’s message IDs can mean something else.
 
 ## Agent controls
 

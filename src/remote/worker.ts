@@ -61,10 +61,10 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   let syncing = false;
   const outbox = new Outbox(dir, event => { if (!syncing) publish({ kind: 'event', event }); });
   let context = readContext(dir);
-  const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
+  const memory = new MemoryReplica(join(dir, 'replica'), context ?? { view: '' }, (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
   function seed(next: Context) {
     atomicWrite(join(dir, 'context.json'), JSON.stringify(next));
-    context = next; memory.seed = next.view;
+    context = next; memory.seed = next;
   }
   const compactor = () => context?.settings.compactor ?? defaults.compactor;
   const usage = new UsageLedger(dir);

@@ -88,6 +88,7 @@ test('the catalog is lazy on first use, then reconnects known workers on Home re
   f.bridge(frame => { if (frame.kind === 'hello') version = frame.version; return false; });
   await started;
   assert.equal(version, REMOTE_PROTOCOL);
+  assert.equal(JSON.parse(readFileSync(join(f.workspace, 'context.json'), 'utf8')).generation, '.');
   await until(() => f.release.has('hold first use'));
   f.release.get('hold first use')!();
   await until(() => f.reports.ready.length && f.idle.length);
