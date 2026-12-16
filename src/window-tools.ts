@@ -8,7 +8,7 @@ const Open = Type.Object({
   prompt: Type.Optional(Type.String({ description: 'Opening message from this agent. Omit to leave the conversation empty.' })),
   cwd: Type.Optional(Type.String({ description: 'Folder on the destination. Defaults to this folder, or the machine default when switching.' })),
   model: Type.Optional(Type.String({ description: 'provider/id from models(). Defaults to this model.' })),
-  thinking: Type.Optional(Type.Enum([...THINKING])),
+  thinking: Type.Optional(Type.Unsafe<typeof THINKING[number]>({ type: 'string', enum: [...THINKING] })),
   machine: Type.Optional(Type.String({ description: 'Attached machine ID or @local. Defaults to this machine.' })),
 });
 const Complete = Type.Object({ id: Type.Optional(Type.String({ minLength: 1 })) });
