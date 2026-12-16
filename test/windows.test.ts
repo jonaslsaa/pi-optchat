@@ -1339,7 +1339,7 @@ test('an ended window writes its own handoff from its cached context, and the co
     await f.children.finish(id, 'complete');
     const text = f.children.history.records.get(id)?.handoff?.text ?? '';
     assert.match(text, /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
-    assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: the user completed it/);
+    assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: it was handed back to the main chat/);
     assertCachedPrefix(f.contexts);
     assert.equal(f.summaries.length, 0);
     // The handoff is a turn in the window's own transcript, so its usage is counted with the window's.
