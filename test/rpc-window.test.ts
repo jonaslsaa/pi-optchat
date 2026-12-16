@@ -44,13 +44,14 @@ const logged = (name: string) => readdirSync(join(profilePath(name), 'main')).fl
   .map(line => { const entry: unknown = JSON.parse(line); return entry && typeof entry === 'object' && 'text' in entry ? String(entry.text) : ''; });
 
 /** An RPC session on `profile`, as a host like T3 Code starts one per thread. */
-async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
+async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { windowTools?: ExtensionUIContext['input']; worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: Sent[] = [], notes: string[] = [], errors: string[] = [], roles: Role[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', fixtureProvider(sent, hold));
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 }, cacheWarming: 'off', retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
+    appendSystemPrompt: flags.windowTools ? ['OptChat desktop: window tools v1.'] : [],
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
   const manager = flags.sessionFile ? SessionManager.open(flags.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
@@ -62,6 +63,7 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
   if (connect) session.extensionRunner.setFlagValue('optchat-connect', connect);
   const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), notify: message => { notes.push(message); },
     setStatus: (key, text) => { if (key === ROLE_STATUS && text) roles.push(JSON.parse(text) as Role); },
+    ...flags.windowTools && { input: flags.windowTools },
     select: async () => { throw new Error('an RPC session must not ask'); } };
   // As Pi's RPC mode binds them: /complete waits for the handoff turn with waitForIdle.
   const cancelled = async () => ({ cancelled: true });
@@ -1228,4 +1230,22 @@ test('a report for a window that is writing its handoff goes to the main chat, n
     assert.match(owner.sent.find(s => s.last.startsWith(`[${late.id}] Reply:`))!.last, new RegExp(`connected window ${late.parentId}`));
     assert.match(delivered, new RegExp(`Transferred to Main.*${late.id}`));
   } finally { releaseChild(); releaseHandoff(); await window.close(); await owner.close(); }
+});
+
+
+test('only desktop RPC sessions get window tools and only Main needs a target', async t => {
+  const name = profile(), calls: unknown[] = [];
+  const host = () => rpc(name, undefined, 'rpc', true, undefined, { windowTools: async (title, request) => {
+    assert.equal(title, 'optchat.window');
+    calls.push(JSON.parse(request!));
+    return 'Accepted';
+  } });
+  const main = await host(), side = await host(), other = await rpc(name);
+  t.after(async () => { await other.close(); await side.close(); await main.close(); });
+  assert.match(await main.ask('CALL complete_window {}') ?? '', /Name the connected window/);
+  assert.equal(await main.ask('CALL open_window {"title":"Side","prompt":"Start"}'), 'Reply: Accepted');
+  assert.equal(await side.ask('CALL complete_window {}'), 'Reply: Accepted');
+  await other.ask('Hello');
+  assert.ok(!other.session.getActiveToolNames().includes('open_window'));
+  assert.deepEqual(calls, [{ action: 'open', title: 'Side', prompt: 'Start' }, { action: 'complete' }]);
 });
