@@ -36,8 +36,8 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
   const memory = new Memory(dir, async () => 'summary'), reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
-  const openHome = () => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
-    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession: 'main', settings: () => ({ maxAgents, subagentLevels: 3, groupReports }) });
+  const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
   const open = () => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined });
   let worker = await open();
@@ -72,9 +72,9 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     return { messages, spawn };
   };
   return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, memory, reports,
-    async restartHome() {
+    async restartHome(session?: string) {
       await close(); await home.close();
-      home = openHome(); close = await serveHome(dir, home, () => true, warn, 500);
+      home = openHome(session); close = await serveHome(dir, home, () => true, warn, 500);
     },
     async restart() { await worker.close(); worker = await open(); } };
 }
@@ -292,7 +292,7 @@ test('finished runs zoom offline across Home restarts; resume refreshes the copy
   const first = new UsageLedger(f.dir).entries;
   assert.equal(first.length, 1);
   assert.equal(first[0].role, 'subagent'); assert.equal(first[0].session, 'main'); assert.equal(first[0].runId, id);
-  await f.restartHome();
+  await f.restartHome('next session');
   const [zoom] = memoryTools(() => f.memory, (id, page, signal) => f.home.page(id, page, signal));
   const chat = async () => textContent((await zoom.execute('', { id }, AbortSignal.timeout(1000))).content);
   assert.match(await chat(), /talk\|Reply: .*first task/s);
@@ -308,7 +308,8 @@ test('finished runs zoom offline across Home restarts; resume refreshes the copy
   assert.deepEqual(pulls, [id]);
   assert.match(await chat(), /first task.*finished hold again/s);
   const ledger = new UsageLedger(f.dir);
-  assert.equal(ledger.entries.length, 2); assert.deepEqual(ledger.entries[0], first[0]);
+  assert.deepEqual(ledger.entries.map(entry => entry.session), ['main', 'next session']);
+  assert.deepEqual(ledger.entries[0], first[0]);
   let lost = false;
   f.bridge(frame => lost = frame.kind === 'deleted');
   const deletion = f.home.remove(id);
@@ -337,6 +338,19 @@ test('reconnect catches up a large finished transcript after a broken transfer; 
   f.bridge(); await until(() => f.idle.length > idle);
   assert.equal(readRuns(f.dir)[0].sessionFile, copy);
   assert.equal(readFileSync(copy, 'utf8'), data);
+  await f.home.remove(id);
+  assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
+});
+
+test('deleting a parent also removes a finished descendant only Home still has', async t => {
+  const f = await setup(t); f.bridge();
+  const parent = await f.start('hold parent');
+  const [child] = await f.children.spawn([{ task: 'finished child' }], f.workspace, undefined, parent);
+  await until(() => f.home.history.records.get(child)?.sessionFile);
+  const copy = f.home.history.records.get(child)!.sessionFile!;
+  f.children.history.records.delete(child);
+  await f.home.remove(parent);
+  assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
 });
 
 test('a reused RPC window keeps and transfers only the new conversation, including its usage', async t => {

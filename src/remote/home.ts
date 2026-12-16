@@ -87,8 +87,8 @@ export class RemoteHome {
           const known = new Set(frame.ids);
           for (const run of this.children.history.records.values()) if (run.machine === machine && isActiveRun(run) && !known.has(run.id)) this.children.forget(machine, run.id);
           this.ready.add(socket);
-          this.route(machine, socket);
           pulls.next();
+          this.route(machine, socket);
           break;
         }
         case 'idle': this.update(machine); break;
@@ -101,7 +101,10 @@ export class RemoteHome {
           break;
         }
         case 'transcript': pulls.receive(frame); if (!pulls.busy) this.update(machine); break;
-        case 'deleted': this.children.forget(machine, frame.id); break;
+        case 'deleted':
+          pulls.drop(frame.id);
+          this.children.forget(machine, frame.id);
+          this.update(machine); break;
         case 'event':
           if (this.delivered.get(machine) !== frame.event.id) {
             await this.children.remoteReport(frame.event);

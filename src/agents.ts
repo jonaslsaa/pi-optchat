@@ -1121,6 +1121,7 @@ export class Children {
         // A Pi session can span several /complete conversations. Keep only this one's entries, including usage.
         const entries = sdk.parseSessionEntries(readFileSync(from, 'utf8')).filter(entry => entry.type === 'session'
           || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after);
+        if (!entries.length) return;
         atomicWrite(copy, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
       }
       run.sessionFile = copy; this.save(run);
@@ -1194,12 +1195,12 @@ export class Children {
     const record = this.history.records.get(id);
     if (!record) throw new Error(`No subagent ${id}.`);
     if (record.machine && this.remote) {
+      // 'deleted' frames can break the tree before the reply, or go missing entirely on reconnect.
+      const descendants = new Set(this.history.descendants(id).map(child => child.id));
       await this.remote.call(record.machine, { action: 'delete', id });
-      // A replayed receipt confirms deletion even if the original 'deleted' frames were lost.
-      if (this.history.records.has(id)) {
-        for (const child of this.history.descendants(id)) this.forget(record.machine, child.id);
-        this.forget(record.machine, id);
-      }
+      for (const child of this.history.descendants(id)) descendants.add(child.id);
+      for (const child of descendants) this.forget(record.machine, child);
+      this.forget(record.machine, id);
       return;
     }
     requireLocal(record);

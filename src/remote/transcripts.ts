@@ -5,11 +5,13 @@ import { isActiveRun, type RunInfo } from '../run-record.ts';
 import { drain, send, type Transcript } from './protocol.ts';
 
 /** Worker: stream bytes, not lines. A single Pi entry (e.g. an image) can exceed the frame limit. */
-export async function streamTranscript(socket: Socket, run: RunInfo | undefined, id: string) {
+export async function streamTranscript(socket: Socket, id: string, current: () => RunInfo | undefined) {
+  const run = current();
   if (run?.sessionFile && !isActiveRun(run)) {
     try {
       for await (const chunk of createReadStream(run.sessionFile, { highWaterMark: 256 * 1024 })) {
-        if (!socket.writable || isActiveRun(run)) break;
+        if (!socket.writable) return;
+        if (current() !== run) throw new Error('Run changed during transfer.');
         if (send(socket, { kind: 'transcript', id, data: chunk.toString('base64') }) === false) await drain(socket);
       }
     } catch (error) {
@@ -25,8 +27,9 @@ export class TranscriptPulls {
   private current?: { run: RunInfo; chunks: Buffer[] };
   constructor(private readonly socket: Socket, private readonly children: Children, private readonly warn: (message: string) => void) {}
   get busy() { return !!this.current || this.queued.size > 0; }
+  drop(id: string) { this.queued.delete(id); }
   observe(run: RunInfo) {
-    if (run.sessionFile || isActiveRun(run)) this.queued.delete(run.id);
+    if (run.sessionFile || isActiveRun(run)) this.drop(run.id);
     else this.queued.add(run.id);
   }
   next() {
