@@ -44,7 +44,7 @@ const logged = (name: string) => readdirSync(join(profilePath(name), 'main')).fl
   .map(line => { const entry: unknown = JSON.parse(line); return entry && typeof entry === 'object' && 'text' in entry ? String(entry.text) : ''; });
 
 /** An RPC session on `profile`, as a host like T3 Code starts one per thread. */
-async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { worker?: string; workerWindow?: string; sessionFile?: string } = {}) {
+async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: Sent[] = [], notes: string[] = [], errors: string[] = [], roles: Role[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -54,7 +54,8 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
   const manager = flags.sessionFile ? SessionManager.open(flags.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
-  const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager });
+  const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager,
+    tools: flags.tools, excludeTools: flags.excludeTools });
   if (flags.workerWindow) session.extensionRunner.setFlagValue('optchat-worker-window', flags.workerWindow);
   if (flags.worker) session.extensionRunner.setFlagValue('optchat-worker', flags.worker);
   if (flag) session.extensionRunner.setFlagValue('optchat-profile', name);
@@ -499,6 +500,27 @@ test('Main and both kinds of connected windows advertise remote spawn only while
       }
     }
   } finally { terminal.close(); await window.close(); await owner.close(); }
+});
+
+test('changing the spawn schema does not reactivate an allowlisted search when memory search is off', async t => {
+  let machines: string[] = [];
+  t.mock.getter(RemoteHome.prototype, 'machines', () => machines);
+  const owner = await rpc(profile(), undefined, 'rpc', true, undefined, { tools: ['read', 'spawn', 'search'] });
+  t.after(owner.close);
+  for (const names of [[], ['lab'], []]) {
+    machines = names;
+    await owner.ask('Which tools?');
+    assert.deepEqual(getCurrentTools(owner.session.messages).map(tool => tool.name).sort(), ['read', 'spawn']);
+  }
+});
+
+test('excluding spawn also hides the attached machines from the prompt', async t => {
+  t.mock.getter(RemoteHome.prototype, 'machines', () => ['lab']);
+  const owner = await rpc(profile(), undefined, 'rpc', true, undefined, { excludeTools: ['spawn'] });
+  t.after(owner.close);
+  await owner.ask('Which tools?');
+  assert.ok(!getCurrentTools(owner.session.messages).some(tool => tool.name === 'spawn'));
+  assert.doesNotMatch(getCurrentSystemPrompt(owner.session.messages), /Remote machines attached/);
 });
 
 test('an older owner only receives ordinary spawns, still as bare tasks', async () => {

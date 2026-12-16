@@ -113,12 +113,15 @@ export function registerSpawn(pi: ExtensionAPI, tool: Pick<ToolDefinition<typeof
   const register = () => pi.registerTool({ ...tool, name: 'spawn', parameters });
   register();
   return (machines?: string[]) => {
+    const active = pi.getActiveTools();
     const next = machines?.length ? HOME_SPAWN : SPAWN;
     if (next !== parameters) {
       parameters = next;
       register();
+      // Pi's registry refresh reactivates allowlisted tools, even ones we disabled for this turn.
+      pi.setActiveTools(active);
     }
-    return machinesHint(machines);
+    return active.includes('spawn') ? machinesHint(machines) : '';
   };
 }
 export type Task = Static<typeof TASKS>[number];
