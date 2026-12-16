@@ -13,6 +13,7 @@ export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent };
 
 export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
 export type Root = { ids: string[]; parent?: string; context?: Context };
+export type ResolvedRoot = { ids: string[]; parent?: string; context: Context };
 export type Operation =
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
   | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context?: Context }
@@ -20,14 +21,14 @@ export type Operation =
   | { action: 'stop' | 'delete' | 'interrupt'; id: string }
   | { action: 'zoom'; id: string; page: PageRequest };
 export type Request = { kind: 'request'; opId: string; operation: Operation };
-export type Reply = { kind: 'reply'; opId: string } & ({ text: string } | { error: string });
+export type Reply = { kind: 'reply'; opId: string; contextHash?: string } & ({ text: string } | { error: string });
 export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
 export type ToWorker = Request | { kind: 'pull'; id: string }
   | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context; known?: Record<string, string> }
   | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
-  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean; contextOmit?: boolean } | { kind: 'idle'; idle: boolean };
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean; contextHash?: string } | { kind: 'idle'; idle: boolean };
 
 export function contextHash(context: Context): string {
   return createHash('sha256').update(JSON.stringify(context)).digest('hex');
@@ -43,7 +44,7 @@ export function runDigest(run: RunInfo): string {
   ])).digest('hex').slice(0, 16);
 }
 
-const MAX_FRAME = 4_000_000;
+export const MAX_FRAME = 4_000_000;
 export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | CatalogEvent) {
   if (!socket.writable) return;
   if (socket.writableLength > MAX_FRAME) { socket.destroy(); return; }

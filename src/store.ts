@@ -66,7 +66,6 @@ export function appendJson(file: string, value: unknown, size?: number) {
   } finally { closeSync(fd); }
 }
 const logs = (dir: string) => existsSync(dir) ? readdirSync(dir).filter(n => n.endsWith('.jsonl')).sort() : [];
-const DAILY_LOG = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
 function readRecordsFrom(file: string, offset: number, size: number, warn: (s: string) => void): { items: unknown[]; nextOffset: number; readSize: number } {
   const length = size - offset;
   if (length <= 0) return { items: [], nextOffset: offset, readSize: size };
@@ -122,17 +121,9 @@ function records(dir: string, warn: (s: string) => void): unknown[] {
   }
   return result;
 }
-/** Cheaply inspect the last record of the newest daily main log to learn the message count without reading the whole log. */
-export function logTailCount(directory: string): number | undefined {
-  const main = join(directory, 'main');
-  const files = logs(main);
-  if (!files.length) return 0;
-  if (!files.every(name => DAILY_LOG.test(name))) return undefined;
-  for (let idx = files.length - 1; idx >= 0; idx--) {
-    const file = join(main, files[idx]);
-    const stat = statSync(file, { throwIfNoEntry: false });
-    if (!stat || stat.size === 0) continue;
-    const length = Math.min(stat.size, 65_536), offset = stat.size - length;
+function lastLineEntryIndex(file: string, size: number): number | undefined {
+  for (const cap of [4096, 65_536]) {
+    const length = Math.min(size, cap), offset = size - length;
     const buf = Buffer.allocUnsafe(length), fd = openSync(file, 'r');
     let got = 0;
     try {
@@ -145,15 +136,35 @@ export function logTailCount(directory: string): number | undefined {
     const slice = buf.subarray(0, got);
     let end = slice.length;
     while (end > 0 && (slice[end - 1] === 10 || slice[end - 1] === 13 || slice[end - 1] === 32 || slice[end - 1] === 9)) end--;
-    if (end === 0) continue;
+    if (end === 0) {
+      if (offset === 0) return -1;
+      continue;
+    }
     const prevNl = slice.lastIndexOf(10, end - 1);
-    if (prevNl === -1 && offset > 0) return undefined;
+    if (prevNl === -1 && offset > 0) continue;
     try {
       const parsed: unknown = JSON.parse(slice.toString('utf8', prevNl + 1, end));
-      return isEntry(parsed) ? parsed.i + 1 : undefined;
+      return isEntry(parsed) ? parsed.i : undefined;
     } catch { return undefined; }
   }
-  return 0;
+  return undefined;
+}
+/** Cheaply inspect the tail record of every non-empty log file in `main/` to learn the message count without reading
+ * full logs. Checks every file so backwards dates or timezone changes never hide newer entries behind an older name. */
+export function logTailCount(directory: string): number | undefined {
+  const main = join(directory, 'main');
+  const files = logs(main);
+  if (!files.length) return 0;
+  let maxIndex = -1;
+  for (const name of files) {
+    const file = join(main, name);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat || stat.size === 0) continue;
+    const last = lastLineEntryIndex(file, stat.size);
+    if (last === undefined) return undefined;
+    if (last > maxIndex) maxIndex = last;
+  }
+  return maxIndex + 1;
 }
 
 /** Memory as files in one directory: `main/` and `tree/` hold dated JSONL, each line fsynced as it is appended; `view.json` and
@@ -209,8 +220,8 @@ export class FileStore implements Store {
     return file && mimeType ? { mimeType, data: readFileSync(join(this.directory, 'images', file)) } : undefined;
   }
 }
-type FileCursor = { ino: number; mtimeMs: number; size: number; offset: number };
-type ViewCursor = { ino: number; mtimeMs: number; size: number; text?: string };
+type FileCursor = { ino: bigint; mtimeNs: bigint; ctimeNs: bigint; size: number; offset: number };
+type ViewCursor = { ino: bigint; mtimeNs: bigint; ctimeNs: bigint; size: number; text?: string };
 export type FileDelta = { entries: Entry[]; tree: Summary[]; view?: string; viewChanged: boolean; commit: () => void };
 
 /** A FileStore's directory as it is, for a process that must not change it: loading creates nothing, and every write is dropped. */
@@ -221,11 +232,11 @@ export class FileReader extends FileStore {
     this.cursors.main.clear();
     this.cursors.tree.clear();
     const viewPath = join(this.directory, 'view.json');
-    const viewStat = statSync(viewPath, { throwIfNoEntry: false });
+    const viewStat = statSync(viewPath, { bigint: true, throwIfNoEntry: false });
     let saved: string | undefined;
     if (viewStat) {
       try { saved = readFileSync(viewPath, 'utf8'); } catch { saved = ''; }
-      this.viewCursor = { ino: viewStat.ino, mtimeMs: viewStat.mtimeMs, size: viewStat.size, text: saved };
+      this.viewCursor = { ino: viewStat.ino, mtimeNs: viewStat.mtimeNs, ctimeNs: viewStat.ctimeNs, size: Number(viewStat.size), text: saved };
     } else {
       this.viewCursor = undefined;
     }
@@ -240,31 +251,32 @@ export class FileReader extends FileStore {
   private scanInitial(sub: 'main' | 'tree'): unknown[] {
     const dir = join(this.directory, sub), result: unknown[] = [];
     for (const name of logs(dir)) {
-      const file = join(dir, name), stat = statSync(file);
-      const { items, nextOffset, readSize } = readRecordsFrom(file, 0, stat.size, this.warn);
-      this.cursors[sub].set(name, { ino: stat.ino, mtimeMs: stat.mtimeMs, size: readSize, offset: nextOffset });
+      const file = join(dir, name), stat = statSync(file, { bigint: true });
+      const { items, nextOffset, readSize } = readRecordsFrom(file, 0, Number(stat.size), this.warn);
+      this.cursors[sub].set(name, { ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: readSize, offset: nextOffset });
       for (const item of items) result.push(item);
     }
     return result;
   }
-  /** Read only newly appended bytes from `tree/` and `main/`. Returns `'reload'` if any tracked file vanished,
-   * shrank, or changed inode. Validates records before returning `commit()` so callers can keep the prior snapshot on error. */
-  tail(): FileDelta | 'reload' {
+  /** Read only newly appended bytes from `tree/` and `main/`. Returns `'unchanged'` when no file changed,
+   * `'reload'` if any tracked file vanished, shrank, changed inode, or was overwritten in place. */
+  tail(): FileDelta | 'unchanged' | 'reload' {
     const viewPath = join(this.directory, 'view.json');
-    const viewStat = statSync(viewPath, { throwIfNoEntry: false });
+    const viewStat = statSync(viewPath, { bigint: true, throwIfNoEntry: false });
     let nextViewCursor = this.viewCursor, viewChanged = false;
     if (!viewStat && this.viewCursor) {
       viewChanged = true; nextViewCursor = undefined;
-    } else if (viewStat && (!this.viewCursor || viewStat.ino !== this.viewCursor.ino || viewStat.mtimeMs !== this.viewCursor.mtimeMs || viewStat.size !== this.viewCursor.size)) {
+    } else if (viewStat && (!this.viewCursor || viewStat.ino !== this.viewCursor.ino || viewStat.mtimeNs !== this.viewCursor.mtimeNs || viewStat.ctimeNs !== this.viewCursor.ctimeNs || Number(viewStat.size) !== this.viewCursor.size)) {
       viewChanged = true;
       let text: string;
       try { text = readFileSync(viewPath, 'utf8'); } catch { text = ''; }
-      nextViewCursor = { ino: viewStat.ino, mtimeMs: viewStat.mtimeMs, size: viewStat.size, text };
+      nextViewCursor = { ino: viewStat.ino, mtimeNs: viewStat.mtimeNs, ctimeNs: viewStat.ctimeNs, size: Number(viewStat.size), text };
     }
     const treeUpdates = this.scanTail('tree');
     if (treeUpdates === 'reload') return 'reload';
     const mainUpdates = this.scanTail('main');
     if (mainUpdates === 'reload') return 'reload';
+    if (!viewChanged && treeUpdates.next.size === 0 && mainUpdates.next.size === 0) return 'unchanged';
     if (!mainUpdates.items.every(isEntry)) throw new Error('Invalid/noncontiguous OptChat log; refusing to change it.');
     if (!treeUpdates.items.every(isSummary)) throw new Error('Invalid OptChat summary record.');
     const entries = mainUpdates.items, tree = treeUpdates.items;
@@ -285,19 +297,19 @@ export class FileReader extends FileStore {
     for (const name of tracked.keys()) if (!current.has(name)) return 'reload';
     const items: unknown[] = [], next = new Map<string, FileCursor>();
     for (const name of current) {
-      const file = join(dir, name), stat = statSync(file), prev = tracked.get(name);
+      const file = join(dir, name), stat = statSync(file, { bigint: true }), size = Number(stat.size), prev = tracked.get(name);
       if (prev) {
-        if (stat.ino !== prev.ino || stat.size < prev.size) return 'reload';
-        if (stat.size === prev.size && prev.offset === prev.size) {
-          if (stat.mtimeMs !== prev.mtimeMs) return 'reload';
+        if (stat.ino !== prev.ino || size < prev.size) return 'reload';
+        if (size === prev.size && prev.offset === prev.size) {
+          if (stat.mtimeNs !== prev.mtimeNs || stat.ctimeNs !== prev.ctimeNs) return 'reload';
           continue;
         }
-        const { items: added, nextOffset, readSize } = readRecordsFrom(file, prev.offset, stat.size, this.warn);
-        next.set(name, { ino: stat.ino, mtimeMs: stat.mtimeMs, size: readSize, offset: nextOffset });
+        const { items: added, nextOffset, readSize } = readRecordsFrom(file, prev.offset, size, this.warn);
+        next.set(name, { ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: readSize, offset: nextOffset });
         for (const item of added) items.push(item);
       } else {
-        const { items: added, nextOffset, readSize } = readRecordsFrom(file, 0, stat.size, this.warn);
-        next.set(name, { ino: stat.ino, mtimeMs: stat.mtimeMs, size: readSize, offset: nextOffset });
+        const { items: added, nextOffset, readSize } = readRecordsFrom(file, 0, size, this.warn);
+        next.set(name, { ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: readSize, offset: nextOffset });
         for (const item of added) items.push(item);
       }
     }

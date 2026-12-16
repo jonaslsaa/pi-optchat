@@ -7,18 +7,20 @@ import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
 import { isActiveRun, isRun } from '../run-record.ts';
 import { TranscriptPulls } from './transcripts.ts';
-import { REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
+import { MAX_FRAME, REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
 
 type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
 type Link = {
   socket: Socket;
   pulls: TranscriptPulls;
   announcedIdle?: boolean;
-  sentContextHash?: string;
+  tracksContext?: boolean;
   ackedContextHash?: string;
-  canOmitSpawnContext?: boolean;
+  /** Context-carrying ops currently in flight on this link (opId -> true if full context was sent). */
+  inFlightContext: Map<string, boolean>;
 };
 
+const MAX_HELLO_BYTES = MAX_FRAME - 65_536;
 const tracksContact = (operation: Operation) => operation.action === 'spawn' || operation.action === 'tell' || operation.action === 'resume';
 function omitContext(operation: Operation): Operation {
   if (!('context' in operation) || !operation.context) return operation;
@@ -100,19 +102,28 @@ export class RemoteHome {
       if (frame.kind === 'link' && !machine && frame.machine) {
         machine = frame.machine;
         this.links.get(machine)?.socket.destroy();
-        const link: Link = { socket, pulls: new TranscriptPulls(socket, this.children, warn) };
+        const link: Link = { socket, pulls: new TranscriptPulls(socket, this.children, warn), inFlightContext: new Map() };
         this.links.set(machine, link);
         try {
           const context = await this.children.remoteContext();
           if (this.links.get(machine) !== link || socket.destroyed) return;
-          link.sentContextHash = contextHash(context);
-          const known: Record<string, string> = {};
-          for (const run of this.children.history.records.values()) {
-            if (run.machine !== machine || isActiveRun(run) || run.cutOff || run.pausedOnClose) continue;
-            const hasSession = run.sessionFile && existsSync(run.sessionFile) ? 1 : 0;
-            known[run.id] = `${runDigest(run)}:${hasSession}`;
+          const hello: Extract<import('./protocol.ts').ToWorker, { kind: 'hello' }> = { kind: 'hello', version: REMOTE_PROTOCOL, cwd: frame.cwd, context };
+          // Bound optional `known` catalog by UTF-8 byte length so an oversized hello falls back to a full snapshot.
+          const budget = MAX_HELLO_BYTES - Buffer.byteLength(JSON.stringify(hello), 'utf8') - 12;
+          if (budget > 0) {
+            const known: Record<string, string> = {};
+            let used = 0, fits = true;
+            for (const run of this.children.history.records.values()) {
+              if (run.machine !== machine || isActiveRun(run) || run.cutOff || run.pausedOnClose) continue;
+              const value = `${runDigest(run)}:${run.sessionFile && existsSync(run.sessionFile) ? 1 : 0}`;
+              const entryBytes = Buffer.byteLength(JSON.stringify(run.id), 'utf8') + Buffer.byteLength(JSON.stringify(value), 'utf8') + 2;
+              if (used + entryBytes > budget) { fits = false; break; }
+              known[run.id] = value;
+              used += entryBytes;
+            }
+            if (fits && used > 0) hello.known = known;
           }
-          send(socket, { kind: 'hello', version: REMOTE_PROTOCOL, cwd: frame.cwd, context, known });
+          send(socket, hello);
         }
         catch (error) { throw new Error(`Cannot seed ${machine}: ${String(error)}`); } // receive closes the link and warns Home.
         return;
@@ -134,8 +145,8 @@ export class RemoteHome {
         case 'ready': {
           const known = new Set(frame.ids);
           for (const run of this.children.history.records.values()) if (run.machine === machine && isActiveRun(run) && !known.has(run.id)) this.children.forget(machine, run.id);
-          link.ackedContextHash = link.sentContextHash;
-          link.canOmitSpawnContext = frame.contextOmit === true;
+          link.tracksContext = typeof frame.contextHash === 'string';
+          link.ackedContextHash = link.tracksContext && frame.contextHash ? frame.contextHash : undefined;
           this.ready.add(socket);
           pulls.next();
           this.route(machine, socket);
@@ -204,23 +215,34 @@ export class RemoteHome {
         sent = true;
         sentOn = socket;
         const link = this.links.get(machine);
-        const canOmit = !!opContextHash && link?.socket === socket && link.ackedContextHash === opContextHash
-          && (operation.action !== 'spawn' || link.canOmitSpawnContext === true);
-        send(socket, canOmit ? { kind: 'request', opId, operation: omitContext(operation) } : request);
+        let wire: Request = request;
+        if (opContextHash && link?.socket === socket) {
+          const hasMutating = [...link.inFlightContext.values()].some(Boolean);
+          const canOmit = link.tracksContext === true && !hasMutating && link.ackedContextHash === opContextHash;
+          if (!canOmit) link.ackedContextHash = undefined;
+          link.inFlightContext.set(opId, !canOmit);
+          if (canOmit) wire = { kind: 'request', opId, operation: omitContext(operation) };
+        }
+        send(socket, wire);
       }
     };
     this.pending.set(opId, {
       machine, request, route,
       finish: reply => {
         replied = true;
-        if ('error' in reply) reject(new Error(reply.error));
-        else {
-          if (opContextHash && sentOn) {
-            const link = this.links.get(machine);
-            if (link?.socket === sentOn) link.ackedContextHash = opContextHash;
+        if (opContextHash && sentOn) {
+          const link = this.links.get(machine);
+          if (link?.socket === sentOn) {
+            link.inFlightContext.delete(opId);
+            if (link.tracksContext && link.inFlightContext.size === 0) {
+              link.ackedContextHash = typeof reply.contextHash === 'string' && reply.contextHash ? reply.contextHash : undefined;
+            } else if (typeof reply.contextHash !== 'string') {
+              link.ackedContextHash = undefined;
+            }
           }
-          resolve(reply.text);
         }
+        if ('error' in reply) reject(new Error(reply.error));
+        else resolve(reply.text);
       },
     });
     const retry = setInterval(() => { if (!this.links.has(machine)) this.update(machine); }, 500);
@@ -231,6 +253,14 @@ export class RemoteHome {
       return await promise;
     } finally {
       clearTimeout(timeout); clearInterval(retry); signal?.removeEventListener('abort', cancel);
+      if (!replied && opContextHash && sentOn) {
+        const link = this.links.get(machine);
+        if (link?.socket === sentOn) {
+          const mutating = link.inFlightContext.get(opId);
+          link.inFlightContext.delete(opId);
+          if (mutating) link.ackedContextHash = undefined;
+        }
+      }
       if (contact && sent && !replied && !this.closing) this.draining.add(machine);
       this.pending.delete(opId); this.update(machine);
     }

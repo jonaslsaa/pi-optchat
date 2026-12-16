@@ -1,6 +1,6 @@
 import { Memory as CoreMemory, VIEW, type Compressor, type MemoryOptions } from './core/memory.ts';
 import type { Saved, Store } from './core/store.ts';
-import { FileReader, FileStore, fingerprint, storeFor } from './store.ts';
+import { FileReader, FileStore, storeFor } from './store.ts';
 
 /** A memory in a profile directory, which also holds its local files (browser page, runs, imports) whatever the store. */
 export class Memory extends CoreMemory {
@@ -32,23 +32,21 @@ export async function readMemory(directory: string) {
 /** Incrementally refreshes a read-only Memory from disk: tails appended log bytes on same-directory growth
  * and falls back to a full reload when the generation changes or any tracked file shrinks or is replaced. */
 export class MemoryReader {
-  private state?: { directory: string; key: string; store: FileReader; memory: Memory };
+  private state?: { directory: string; store: FileReader; memory: Memory };
   async read(directory: string): Promise<Memory> {
-    const key = fingerprint(directory);
-    if (this.state?.directory === directory && this.state.key === key) return this.state.memory;
     if (this.state?.directory === directory) {
       const delta = this.state.store.tail();
+      if (delta === 'unchanged') return this.state.memory;
       if (delta !== 'reload') {
         this.state.memory.applyDelta(delta);
         delta.commit();
-        this.state.key = key;
         return this.state.memory;
       }
     }
     const store = new FileReader(directory, () => {});
     const memory = new Memory({ directory, store, saved: store.load() }, () => Promise.reject(new Error('This memory is read-only.')), () => {});
     await memory.close();
-    this.state = { directory, key, store, memory };
+    this.state = { directory, store, memory };
     return memory;
   }
 }

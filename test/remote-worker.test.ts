@@ -16,7 +16,7 @@ import { REMOTE_PROTOCOL, applyMemoryDelta, attachAgent, memoryDelta, memoryDire
 import { Memory } from '../src/memory.ts';
 import { PendingReports } from '../src/pending-reports.ts';
 import { serveHome } from '../src/remote/home.ts';
-import { receive, send, type CatalogEvent, type ToHome, type ToWorker } from '../src/remote/protocol.ts';
+import { MAX_FRAME, receive, send, type CatalogEvent, type ToHome, type ToWorker } from '../src/remote/protocol.ts';
 import { OFFLINE, serveWorker } from '../src/remote/worker.ts';
 import { connectWindow } from '../src/window-client.ts';
 import { serveWindows } from '../src/window-bridge.ts';
@@ -900,4 +900,162 @@ test('reconnect delivers active and changed runs first and skips unchanged histo
 
   f.release.get('hold active')!();
   await until(() => !f.children.active);
+});
+
+test('live saves and deletes during snapshot backpressure are never overwritten or resurrected', async t => {
+  const f = await setup(t);
+  // Seed many large finished runs so the reconnect snapshot overflows the socket send buffer and awaits drain().
+  const bigReport = 'x'.repeat(250_000);
+  for (let i = 0; i < 12; i++) {
+    const id = `snap${String(i).padStart(4, '0')}`;
+    f.children.history.save({ id, task: `task ${i}`, cwd: f.workspace, model: 'fixture', thinking: 'off',
+      state: 'completed', started: 100 + i, ended: 200 + i, depth: 1, guidance: [], parentSession: 'main', report: bigReport });
+  }
+  const mutatedId = 'snap0010', deletedId = 'snap0011';
+
+  // Open a raw bridge where we pause reading on the Home side as soon as `hello` is forwarded,
+  // forcing the worker snapshot loop into `drain()`, then mutate + delete queued runs before resuming.
+  const worker = createConnection(profileSocket(f.workspace, 'remote'));
+  const home = createConnection(profileSocket(f.dir, 'remote'));
+  t.after(() => { worker.destroy(); home.destroy(); });
+  let paused = false, sawReady = false;
+  receive<ToWorker>(home, frame => {
+    send(worker, frame);
+    if (frame.kind === 'hello' && !paused) {
+      paused = true;
+      worker.pause();
+    }
+  }, assert.fail);
+  receive<ToHome>(worker, frame => {
+    send(home, frame);
+    if (frame.kind === 'ready') sawReady = true;
+  }, assert.fail);
+  send(home, { kind: 'link', machine: 'lab', cwd: f.workspace });
+
+  await until(() => paused);
+  // Give the worker loop time to start streaming the snapshot and block on drain().
+  await delay(80);
+  const current = f.children.history.records.get(mutatedId)!;
+  f.children.history.save({ ...current, report: 'live update during drain' });
+  f.children.history.remove(deletedId);
+
+  worker.resume();
+  await until(() => sawReady);
+  assert.equal(f.home.history.records.get(mutatedId)?.report, 'live update during drain');
+  assert.equal(f.home.history.records.has(deletedId), false);
+});
+
+test('context omission handles failed ops, concurrent requests, omitted spawn frozen view, and legacy workers', async t => {
+  // 1. Handshake A -> failed tell B -> tell/spawn A must NOT omit A; omitted spawn must still receive frozen view A.
+  const f = await setup(t);
+  const sentOps: { action: string; hasContext: boolean; view?: string }[] = [];
+  f.bridge(frame => {
+    if (frame.kind === 'request') {
+      const ctx = 'context' in frame.operation ? frame.operation.context : undefined;
+      sentOps.push({ action: frame.operation.action, hasContext: ctx !== undefined, view: ctx?.view });
+    }
+    return false;
+  });
+
+  // Handshake with view A, then spawn with omitted context and verify the child STILL gets frozen view A (not memory.launch()).
+  f.memory.append('user', 'frozen-view-A');
+  await f.memory.settle();
+  const id = await f.start('hold frozen');
+  await until(() => f.release.has('hold frozen'));
+  assert.equal(sentOps.at(-1)?.action, 'spawn');
+  assert.equal(sentOps.at(-1)?.hasContext, false);
+  const spawnedUserText = JSON.stringify(f.calls.at(-1)?.messages ?? []);
+  assert.match(spawnedUserText, /frozen-view-A/, 'omitted spawn still uses worker seeded frozen context view');
+
+  // Now simulate Home sending a failing tell with context B that ACTUALLY reaches the worker
+  // (worker calls seed(B) before rejecting because `deadbeef` does not exist on the worker),
+  // followed by an op with context A: Home MUST see worker acked B and resend full context A.
+  f.home.history.save({ id: 'deadbeef', task: 'ghost', cwd: f.workspace, model: 'fixture', thinking: 'off',
+    state: 'running', started: 1, depth: 1, guidance: [], parentSession: 'main', machine: 'lab' });
+  const ctxA = await f.home.remoteContext();
+  const ctxB = { ...ctxA, view: `${ctxA.view}\n<!-- B -->` };
+  let override: typeof ctxA | undefined = ctxB;
+  const origRemoteContext = f.home.remoteContext.bind(f.home);
+  f.home.remoteContext = async () => override ?? origRemoteContext();
+
+  await assert.rejects(f.home.tell('deadbeef', 'fail with B'), /No running subagent deadbeef/);
+  assert.equal(sentOps.at(-1)?.action, 'tell');
+  assert.equal(sentOps.at(-1)?.hasContext, true);
+  assert.match(readFileSync(join(f.workspace, 'context.json'), 'utf8'), /<!-- B -->/);
+
+  // Next op uses context A: worker has B (reported in error reply contextHash), so Home MUST resend full A!
+  override = ctxA;
+  await f.home.tell(id, 'recover A');
+  assert.equal(sentOps.at(-1)?.action, 'tell');
+  assert.equal(sentOps.at(-1)?.hasContext, true);
+  assert.doesNotMatch(readFileSync(join(f.workspace, 'context.json'), 'utf8'), /<!-- B -->/);
+
+  // 2. Concurrent requests: from settled A, fire tell(B) and tell(A) concurrently before tell(B) replies.
+  //    tell(A) must NOT omit A against the stale A ACK while tell(B) is mutating worker context!
+  sentOps.length = 0;
+  let callCount = 0;
+  f.home.remoteContext = async () => (++callCount === 1 ? ctxB : ctxA);
+  const [r1, r2] = await Promise.all([f.home.tell(id, 'concurrent B'), f.home.tell(id, 'concurrent A')]);
+  assert.match(r1, /queued|sent/i); assert.match(r2, /queued|sent/i);
+  assert.equal(sentOps.length, 2);
+  assert.equal(sentOps[0].hasContext, true);
+  assert.equal(sentOps[1].hasContext, true, 'concurrent tell(A) must not omit while mutating tell(B) is in flight');
+  assert.doesNotMatch(readFileSync(join(f.workspace, 'context.json'), 'utf8'), /<!-- B -->/);
+
+  f.home.remoteContext = origRemoteContext;
+  f.release.get('hold frozen')!();
+  await until(() => !f.children.active);
+
+  // 3. Legacy worker (ready & replies omit contextHash): Home MUST always send full context on spawn and tell.
+  const legacySeen: { action: string; hasContext: boolean }[] = [];
+  const legacySock = createConnection(profileSocket(f.dir, 'remote'));
+  t.after(() => legacySock.destroy());
+  let legacyReady = false;
+  receive<ToWorker>(legacySock, frame => {
+    if (frame.kind === 'hello') {
+      // Legacy ready omits contextHash.
+      send(legacySock, { kind: 'ready', ids: [], idle: true });
+      legacyReady = true;
+    } else if (frame.kind === 'request') {
+      legacySeen.push({ action: frame.operation.action, hasContext: 'context' in frame.operation && frame.operation.context !== undefined });
+      // Legacy reply omits contextHash.
+      send(legacySock, { kind: 'reply', opId: frame.opId, text: 'ok' });
+    }
+  }, assert.fail);
+  send(legacySock, { kind: 'link', machine: 'oldbox', cwd: f.workspace });
+  await until(() => legacyReady);
+  await f.home.start([{ task: 'one' }], f.workspace, undefined, undefined, undefined, 'oldbox');
+  await f.home.start([{ task: 'two' }], f.workspace, undefined, undefined, undefined, 'oldbox');
+  assert.deepEqual(legacySeen, [{ action: 'spawn', hasContext: true }, { action: 'spawn', hasContext: true }]);
+});
+
+test('hello bounds optional known catalog by UTF-8 byte length and falls back to full snapshot', async t => {
+  const f = await setup(t);
+  // Seed finished runs on both worker and Home, and override Home's context view with multi-byte UTF-8 emojis
+  // whose UTF-8 byte length (4 bytes/emoji) pushes `hello` over MAX_HELLO_BYTES (while UTF-16 `.length` is half as large).
+  for (let i = 0; i < 20; i++) {
+    const id = `know${String(i).padStart(4, '0')}`;
+    const run = { id, task: `done ${i}`, cwd: f.workspace, model: 'fixture', thinking: 'off' as const,
+      state: 'completed' as const, started: 100 + i, ended: 200 + i, depth: 1, guidance: [], parentSession: 'main', report: 'ok' };
+    f.children.history.save(run);
+    f.home.history.save({ ...run, machine: 'lab' });
+  }
+  const orig = f.home.remoteContext.bind(f.home);
+  const emojiView = '🌍'.repeat(983_600); // UTF-16 length = 1,967,200, UTF-8 bytes = 3,934,400 (> MAX_FRAME - 65_536 - known)
+  f.home.remoteContext = async () => ({ ...(await orig()), view: emojiView });
+
+  let helloBytes = 0, hadKnown: boolean | undefined, sawReady = false, runsBeforeReady = 0;
+  f.bridge(frame => {
+    if (frame.kind === 'hello') {
+      helloBytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
+      hadKnown = frame.known !== undefined;
+    }
+    if (frame.kind === 'run' && !sawReady) runsBeforeReady++;
+    if (frame.kind === 'ready') sawReady = true;
+    return false;
+  });
+  await until(() => sawReady);
+  assert.ok(helloBytes > 3_930_000 && helloBytes <= MAX_FRAME, `hello frame (${helloBytes} bytes) fits within MAX_FRAME`);
+  assert.equal(hadKnown, false, 'oversized known catalog is omitted so hello stays under MAX_FRAME');
+  assert.equal(runsBeforeReady, 20, 'worker falls back cleanly to full snapshot when known is omitted');
 });

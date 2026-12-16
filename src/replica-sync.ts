@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { record } from './core/cache.ts';
 import { ACTIVE_MEMORY, generationPath, memoryDirectory } from './profiles.ts';
 import { atomicWrite, replaceFile, syncDirectory } from './store.ts';
@@ -21,9 +21,87 @@ function path(dir: string, root: string, name: string) {
 }
 
 const DELTA = /^(.+\.jsonl)\.(\d+)\.delta$/;
+const STAGED_FILE = 'staged.json';
+type StageRecord = { ino: number; size: number; digest?: string };
+/** Staged `.part` / `.<base>.delta` files written by this process without per-chunk fsyncs.
+ * Across a process restart or crash, only files durably flushed into `staged.json` are trusted. */
+const liveStaged = new Map<string, { ino: number; size: number }>();
+
+function readStageCheckpoint(dir: string): Record<string, StageRecord> {
+  const file = join(dir, STAGED_FILE);
+  if (!existsSync(file)) return {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!record(parsed)) return {};
+    const out: Record<string, StageRecord> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (record(v) && typeof v.ino === 'number' && typeof v.size === 'number' && (v.digest === undefined || typeof v.digest === 'string')) {
+        out[k] = { ino: v.ino, size: v.size, digest: v.digest };
+      }
+    }
+    return out;
+  } catch { return {}; }
+}
+
+function stageKey(dir: string, stagePath: string) {
+  return relative(resolve(dir), resolve(stagePath)).split(sep).join('/');
+}
+
+function recordLiveStage(stagePath: string) {
+  const stat = statSync(stagePath);
+  liveStaged.set(resolve(stagePath), { ino: stat.ino, size: stat.size });
+}
+
+function clearLiveStage(stagePath: string) {
+  liveStaged.delete(resolve(stagePath));
+}
+
+function isVerifiedStage(dir: string, stagePath: string, checkpoint?: Record<string, StageRecord>): number | undefined {
+  const stat = statSync(stagePath, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile()) return undefined;
+  const full = resolve(stagePath);
+  const live = liveStaged.get(full);
+  if (live && live.ino === stat.ino && live.size === stat.size) return stat.size;
+  const saved = (checkpoint ?? readStageCheckpoint(dir))[stageKey(dir, stagePath)];
+  if (saved && saved.ino === stat.ino && saved.size === stat.size && saved.digest && hash(stagePath).digest === saved.digest) {
+    liveStaged.set(full, { ino: stat.ino, size: stat.size });
+    return stat.size;
+  }
+  return undefined;
+}
+
+function flushStagedCheckpoint(dir: string) {
+  const prefix = resolve(dir) + sep;
+  const checkpoint: Record<string, StageRecord> = {};
+  for (const [full, live] of [...liveStaged.entries()]) {
+    if (!full.startsWith(prefix)) continue;
+    const stat = statSync(full, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile() || stat.ino !== live.ino || stat.size !== live.size) {
+      liveStaged.delete(full);
+      continue;
+    }
+    fsyncFile(full);
+    checkpoint[stageKey(dir, full)] = { ino: stat.ino, size: stat.size, digest: hash(full).digest };
+  }
+  const file = join(dir, STAGED_FILE);
+  if (Object.keys(checkpoint).length) atomicWrite(file, JSON.stringify(checkpoint));
+  else rmSync(file, { force: true });
+}
+
+function pruneStageCheckpoint(dir: string) {
+  const file = join(dir, STAGED_FILE);
+  if (!existsSync(file)) return;
+  const checkpoint = readStageCheckpoint(dir);
+  let changed = false;
+  for (const key of Object.keys(checkpoint)) {
+    if (!existsSync(join(dir, key))) { delete checkpoint[key]; changed = true; }
+  }
+  if (!Object.keys(checkpoint).length) rmSync(file, { force: true });
+  else if (changed) atomicWrite(file, JSON.stringify(checkpoint));
+}
 
 /** Like FileReader, capture the view before the tree, the tree before the log, and images last. The owner can append meanwhile. */
-function* names(root: string, staged?: Record<string, number>) {
+function* names(root: string, staged?: Record<string, number>, replicaDir?: string, checkpoint?: Record<string, StageRecord>) {
   yield* metadata;
   for (const sub of ['tree', 'main', 'images']) {
     const dir = join(root, sub);
@@ -31,15 +109,24 @@ function* names(root: string, staged?: Record<string, number>) {
     for (const file of readdirSync(dir).sort().reverse()) {
       const name = `${sub}/${file}`;
       if (log.test(name) || image.test(name)) yield name;
-      else if (staged && name.endsWith('.part')) {
+      else if (staged && replicaDir && name.endsWith('.part')) {
         const original = name.slice(0, -5);
-        if (log.test(original) || image.test(original)) staged[original] = statSync(join(dir, file)).size;
-      } else if (staged) {
+        if (log.test(original) || image.test(original)) {
+          const full = join(dir, file);
+          const verified = isVerifiedStage(replicaDir, full, checkpoint);
+          if (verified !== undefined) staged[original] = verified;
+          else if (statSync(full, { throwIfNoEntry: false })?.isFile()) rmSync(full, { force: true });
+        }
+      } else if (staged && replicaDir) {
         const match = DELTA.exec(file);
         if (match) {
-          const original = `${sub}/${match[1]}`, expectedBase = Number(match[2]);
+          const original = `${sub}/${match[1]}`, expectedBase = Number(match[2]), full = join(dir, file);
           if (log.test(original) && staged[original] === undefined && statSync(join(dir, match[1]), { throwIfNoEntry: false })?.size === expectedBase) {
-            staged[original] = expectedBase + statSync(join(dir, file)).size;
+            const verified = isVerifiedStage(replicaDir, full, checkpoint);
+            if (verified !== undefined) staged[original] = expectedBase + verified;
+            else if (statSync(full, { throwIfNoEntry: false })?.isFile()) rmSync(full, { force: true });
+          } else if (statSync(full, { throwIfNoEntry: false })?.isFile()) {
+            rmSync(full, { force: true });
           }
         }
       }
@@ -60,7 +147,8 @@ function hash(file: string) {
  * Mutable files restart at zero: a second attempt might have different contents even at the same size. */
 export function memoryManifest(dir: string, generation = memoryGeneration(dir)): MemoryManifest {
   const root = generationPath(dir, generation), files: MemoryManifest['files'] = {}, staged: Record<string, number> = {};
-  for (const name of names(root, staged)) {
+  const checkpoint = readStageCheckpoint(dir);
+  for (const name of names(root, staged, dir, checkpoint)) {
     const file = path(dir, root, name), stat = statSync(file, { throwIfNoEntry: false });
     if (stat) files[name] = metadata.includes(name) ? hash(file).digest : stat.size;
   }
@@ -144,24 +232,30 @@ export function stageMemoryChunk(dir: string, generation: string, name: string, 
   if (offset === 0) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const existing = statSync(file, { throwIfNoEntry: false })?.size;
-    if (existing !== undefined) rmSync(deltaPath(file, existing), { force: true });
+    if (existing !== undefined) {
+      const stale = deltaPath(file, existing);
+      rmSync(stale, { force: true }); clearLiveStage(stale);
+    }
     const fd = openSync(part, 'w+', 0o600);
     try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    recordLiveStage(part);
     return;
   }
-  if (statSync(part, { throwIfNoEntry: false })?.size === offset) {
+  if (isVerifiedStage(dir, part) === offset) {
     const fd = openSync(part, 'a+', 0o600);
     try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    recordLiveStage(part);
     return;
   }
   if (log.test(name)) {
     const base = statSync(file, { throwIfNoEntry: false })?.size;
     if (base !== undefined && offset >= base) {
       const tail = offset - base, delta = deltaPath(file, base);
-      if (tail === 0 || statSync(delta, { throwIfNoEntry: false })?.size === tail) {
-        if (tail === 0) rmSync(part, { force: true });
+      if (tail === 0 || isVerifiedStage(dir, delta) === tail) {
+        if (tail === 0) { rmSync(part, { force: true }); clearLiveStage(part); }
         const fd = openSync(delta, tail ? 'a+' : 'w+', 0o600);
         try { writeFileSync(fd, data); } finally { closeSync(fd); }
+        recordLiveStage(delta);
         return;
       }
     }
@@ -174,28 +268,38 @@ function fsyncFile(file: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function appendDelta(file: string, delta: string, base: number, deltaSize: number) {
-  const src = openSync(delta, 'r'), dst = openSync(file, 'r+');
-  const buffer = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(1, deltaSize)));
+export function appendDelta(file: string, delta: string, base: number, deltaSize: number) {
+  const src = openSync(delta, 'r');
+  let dst: number | undefined;
   try {
+    dst = openSync(file, 'r+');
     if (fstatSync(dst).size !== base) throw new Error(`Replica changed: ${file}; retry sync.`);
-    let copied = 0;
-    while (copied < deltaSize) {
-      const want = Math.min(buffer.length, deltaSize - copied);
-      const n = readSync(src, buffer, 0, want, copied);
-      if (n <= 0) throw new Error(`Incomplete delta for ${file}; retry sync.`);
-      let written = 0;
-      while (written < n) written += writeSync(dst, buffer, written, n - written, base + copied + written);
-      copied += n;
+    const buffer = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(1, deltaSize)));
+    let copied = 0, wrote = false;
+    try {
+      while (copied < deltaSize) {
+        const want = Math.min(buffer.length, deltaSize - copied);
+        const n = readSync(src, buffer, 0, want, copied);
+        if (n <= 0) throw new Error(`Incomplete delta for ${file}; retry sync.`);
+        let written = 0;
+        while (written < n) {
+          const step = writeSync(dst, buffer, written, n - written, base + copied + written);
+          if (step > 0) wrote = true;
+          written += step;
+        }
+        copied += n;
+      }
+      fsyncSync(dst);
+    } catch (error) {
+      if (wrote) try { ftruncateSync(dst, base); } catch {}
+      throw error;
     }
-    fsyncSync(dst);
-  } catch (error) {
-    try { truncateSync(file, base); } catch {}
-    throw error;
   } finally {
-    closeSync(src); closeSync(dst);
+    if (dst !== undefined) closeSync(dst);
+    closeSync(src);
   }
   rmSync(delta, { force: true });
+  clearLiveStage(delta);
 }
 
 type CommitOp =
@@ -205,18 +309,19 @@ type CommitOp =
 /** Check every staged file before publishing any of them. Atomic renames and verified log appends in dependency order
  * keep the current generation readable too. A disconnect or crash at any point can restart from a fresh manifest. */
 export function commitMemoryPlan(dir: string, plan: MemoryPlan) {
-  const root = generationPath(dir, plan.generation);
+  const root = generationPath(dir, plan.generation), checkpoint = readStageCheckpoint(dir);
   const ops: CommitOp[] = plan.files.map(({ name, size, digest }) => {
     const file = path(dir, root, name), part = file + '.part';
     if (size === 0) stageMemoryChunk(dir, plan.generation, name, 0, Buffer.alloc(0));
     if (existsSync(part)) {
-      const actual = digest ? hash(part) : { digest: undefined, size: statSync(part, { throwIfNoEntry: false })?.size };
-      if (actual.size !== size || actual.digest !== digest) throw new Error(`Incomplete or changed ${name}; retry sync.`);
+      const verified = isVerifiedStage(dir, part, checkpoint);
+      const actualDigest = digest && verified === size ? hash(part).digest : undefined;
+      if (verified !== size || actualDigest !== digest) throw new Error(`Incomplete or changed ${name}; retry sync.`);
       return { kind: 'replace', file, part };
     }
     if (log.test(name) && !digest && existsSync(file)) {
       const base = statSync(file).size, delta = deltaPath(file, base);
-      const deltaSize = statSync(delta, { throwIfNoEntry: false })?.size;
+      const deltaSize = isVerifiedStage(dir, delta, checkpoint);
       if (deltaSize !== undefined && base + deltaSize === size) return { kind: 'append', file, delta, base, deltaSize };
     }
     throw new Error(`Incomplete or changed ${name}; retry sync.`);
@@ -229,6 +334,7 @@ export function commitMemoryPlan(dir: string, plan: MemoryPlan) {
       const parent = dirname(op.file);
       if (pendingDir && pendingDir !== parent) syncDirectory(pendingDir);
       replaceFile(op.part, op.file);
+      clearLiveStage(op.part);
       pendingDir = parent;
     } else {
       if (pendingDir) { syncDirectory(pendingDir); pendingDir = undefined; }
@@ -236,6 +342,7 @@ export function commitMemoryPlan(dir: string, plan: MemoryPlan) {
     }
   }
   if (pendingDir) syncDirectory(pendingDir);
+  pruneStageCheckpoint(dir);
   const activeFile = join(dir, ACTIVE_MEMORY), activeValue = JSON.stringify(plan.generation);
   if (!existsSync(activeFile) || readFileSync(activeFile, 'utf8') !== activeValue) atomicWrite(activeFile, activeValue);
   atomicWrite(join(dir, 'sync.json'), JSON.stringify({ state: 'complete', committed: plan.generation }));
@@ -254,6 +361,7 @@ export function readMemorySync(dir: string): MemorySyncStatus {
 
 /** Record live sync progress or failure without discarding the last committed replica on disk. */
 export function markMemorySync(dir: string, state: 'syncing' | 'offline' | 'failed') {
+  if (state === 'offline' || state === 'failed') flushStagedCheckpoint(dir);
   let committed: string | undefined;
   try { committed = readMemorySync(dir).committed; } catch { /* replace damaged marker */ }
   atomicWrite(join(dir, 'sync.json'), JSON.stringify({ state, committed }));
