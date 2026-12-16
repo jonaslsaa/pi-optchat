@@ -66,7 +66,8 @@ export class MemoryReplica implements ChildMemory {
       const { memory, state } = await this.snapshot();
       if (memory && memory.root.length >= count(this.seed.view)) return memory;
       const left = deadline - Date.now();
-      if (state !== undefined && state !== 'syncing' || left <= 0) {
+      // 'complete' can describe the previous copy before the app has started the next delta.
+      if (state === 'offline' || state === 'failed' || left <= 0) {
         if (memory) return memory; // Offline or late: the previous sync can still answer older lookups.
         const reason = state === 'offline' ? 'is offline' : state === 'failed' ? 'failed' : state === 'complete' ? 'is out of date' : 'did not finish in time';
         throw new Error(`Memory sync ${reason}. Work from the <chat> view already in context and retry later.`);

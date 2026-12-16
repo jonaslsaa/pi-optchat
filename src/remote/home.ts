@@ -47,7 +47,7 @@ export class RemoteHome {
     atomicWrite(this.contactsFile, JSON.stringify([...next]));
     this.contacts = next;
   }
-  get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))]; }
+  get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))].sort(); }
   private needsLink(machine: string) {
     return this.draining.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
       || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);

@@ -26,7 +26,8 @@ function pruneReceipts(dir: string, warn: (message: string) => void) {
   try {
     if (existsSync(folder)) for (const name of readdirSync(folder)) {
       const file = join(folder, name);
-      if (name.endsWith('.json') && statSync(file).mtimeMs < cutoff) rmSync(file);
+      const stat = name.endsWith('.json') && statSync(file, { throwIfNoEntry: false });
+      if (stat && stat.mtimeMs < cutoff) rmSync(file, { force: true });
     }
   } catch (error) { warn(`Could not prune worker receipts: ${String(error)}`); }
 }
@@ -135,7 +136,12 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       case 'interrupt': return children.interrupt(op.id, 'started');
       case 'resume': return children.resumeByUser(op.id, op.message);
       // A synchronous refusal wins; don't serialize unrelated work behind a tool ignoring its abort.
-      case 'stop': await Promise.race([children.stop(op.id), undefined]); return 'Stopping.';
+      case 'stop': {
+        const stopping = children.stop(op.id);
+        await Promise.race([stopping, undefined]);
+        void stopping.catch(error => warn(`Could not finish stopping ${op.id}: ${String(error)}`));
+        return 'Stopping.';
+      }
       case 'delete': if (children.history.records.has(op.id)) await children.remove(op.id); return 'Deleted.';
       case 'zoom': {
         const messages = children.transcript(op.id);

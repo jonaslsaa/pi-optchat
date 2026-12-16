@@ -83,7 +83,6 @@ test('a new launch waits for the delta covering its frozen view, but keeps older
   const newer = (await readMemory(home)).render();
   const source = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {});
   assert.equal(await source.launch(), newer);
-  markMemorySync(replica, 'syncing');
   const [zoom] = memoryTools(signal => source.read(signal));
   const opened = zoom.execute('', { id: 2 });
   const older = new MemoryReplica(replica, { view: newer, generation: '.' }, () => {}, 0);
@@ -104,9 +103,10 @@ test('a rebuilt view never uses the previous generation, even from a warm cache 
   source.seed = { view, generation: next };
   assert.equal(await source.view(old.render()), view);
   await assert.rejects(source.read(), /Memory sync is out of date/);
-  markMemorySync(replica, 'syncing');
-  await assert.rejects(source.read(), /Memory sync did not finish/);
+  // The previous copy still says complete when a new request beats the app's background sync.
+  const waiting = new MemoryReplica(replica, source.seed, () => {}).read(AbortSignal.timeout(5000));
   sync(home, replica);
+  assert.equal((await waiting).text(0), 'new zero');
   assert.equal((await source.read()).text(0), 'new zero');
 });
 
