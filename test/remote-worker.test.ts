@@ -115,10 +115,11 @@ test('relinking updates the default folder for new spawns only, without restarti
   await until(() => f.busy.length);
   const project = mkdtempSync(join(homedir(), 'project-'));
   const name = basename(project);
-  for (const [cwd, expected] of [[name, project], [`~/${name}`, project], ['~', homedir()]] as const) {
-    const before = f.busy.length;
-    f.bridge(undefined, cwd);
-    await until(() => f.busy.length > before);
+  for (const [cwd, expected] of [[name, project], [`~/${name}`, project], ['~', homedir()], [project, project], [undefined, f.workspace]] as const) {
+    // Busy can also mean a fresh dispatch on the previous link. Wait for this worker's handshake.
+    let ready = false;
+    f.bridge(frame => { if (frame.kind === 'ready') ready = true; return false; }, cwd);
+    await until(() => ready);
     const id = await f.start(`inspect ${cwd}`);
     assert.equal(f.children.history.records.get(id)?.cwd, expected);
   }
