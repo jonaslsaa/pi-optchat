@@ -16,9 +16,9 @@ import { removeDir } from './support.ts';
 let sentReasoning: string | undefined;
 let sentStep = '';
 let sentRetry = '';
-/** A fake model whose first reply is `first` bytes long and whose retries fit. `firstEnd` makes the first `ends` replies no summary. */
-async function attempts(first: number, { source = 'user: ' + 'a long message '.repeat(70), merge = false, accepted, reservedBytes, first: text = 'x', firstEnd, ends = 1 }:
-  { source?: string; merge?: boolean; accepted?: number; reservedBytes?: number; first?: string; firstEnd?: 'length' | 'toolUse' | 'silent'; ends?: number } = {}) {
+/** A fake model whose first reply is `first` bytes long and whose retries default to 400 bytes. `firstEnd` makes the first `ends` replies no summary. */
+async function attempts(first: number, { source = 'user: ' + 'a long message '.repeat(70), merge = false, accepted, reservedBytes, retry = 400, first: text = 'x', firstEnd, ends = 1 }:
+  { source?: string; merge?: boolean; accepted?: number; reservedBytes?: number; retry?: number; first?: string; firstEnd?: 'length' | 'toolUse' | 'silent'; ends?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-size-'));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
   let calls = 0;
@@ -34,7 +34,7 @@ async function attempts(first: number, { source = 'user: ' + 'a long message '.r
       sentRetry = context.messages.length > 1 && last?.role === 'user' && typeof last.content === 'string' ? last.content : '';
       const stream = createAssistantMessageEventStream();
       const end = calls < ends ? firstEnd ?? 'stop' : 'stop';
-      const line = { type: 'text' as const, text: calls++ ? 'x'.repeat(400) : text.repeat(first) };
+      const line = { type: 'text' as const, text: calls++ ? 'x'.repeat(retry) : text.repeat(first) };
       // A silent reply spends all its output thinking and stops normally, with no text.
       const stop = end === 'silent' ? 'stop' : end;
       const message: AssistantMessage = { role: 'assistant', content: end === 'silent' ? [{ type: 'thinking', thinking: 'both lines say the same thing' }] : [line,
@@ -65,6 +65,15 @@ test('the import header shares the summary budget, including on retry, without c
   assert.match(sentStep, /Imported talk belongs to the named assistant/);
   assert.ok(sentStep.includes(`\n${'-'.repeat(limit)}\n`));
   assert.ok(sentRetry.includes(`over the ${limit}-byte limit`));
+});
+
+test('after five long answers the import body can use the full tolerance left by its header', async () => {
+  const reservedBytes = bytes('[IMP 2026-11-23] ');
+  assert.deepEqual(await attempts(800, { reservedBytes, retry: 700, accepted: 640 }), { calls: 5, bytes: 640 - reservedBytes });
+  assert.deepEqual(await attempts(800, { reservedBytes: NODE + 1, accepted: NODE }), { calls: 5, bytes: 1 });
+  assert.ok(sentStep.includes('\n-\n<input>'));
+  assert.deepEqual(await attempts(NODE + 1, { reservedBytes: -5, accepted: NODE }), { calls: 2, bytes: 400 });
+  assert.ok(sentStep.includes(`\n${'-'.repeat(NODE)}\n<input>`));
 });
 
 test('a reply cut off at the token limit, one that calls a tool, or one with no text at all is no summary: it is asked again', async () => {

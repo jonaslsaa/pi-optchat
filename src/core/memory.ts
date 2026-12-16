@@ -18,15 +18,20 @@ export interface Origin { source: string; conversation: string; message: string;
 export interface Entry { i: number; kind: Kind; text: string; date: string; receipt?: string; origin?: Origin }
 /** A message as memory keeps it in RAM: its text stays in the store, and `Memory.text(i)` reads it. */
 export type Message = Omit<Entry, 'text'>;
+const importDay = (date: string) => /^\d{4}-\d{2}-\d{2}/.exec(date)?.[0];
+const importTag = (days?: string) => days ? `[IMP ${days}]` : '[IMP]';
 /** A message's head as the model reads it, in its leaf, zoom and search: its kind, after `[IMP <day>]` for imported history (#201).
  * The day costs 11 bytes, and in the A/B it kept dates in the summaries and saved most date() calls. */
 export const head = ({ kind, origin, date }: Pick<Message, 'kind' | 'origin' | 'date'>) => {
   if (!origin) return kind;
   const assistant = kind === 'talk' ? ` (${origin.source})` : '';
-  return `[IMP ${date.slice(0, 10)}] ${kind}${assistant}`;
+  return `${importTag(importDay(date))} ${kind}${assistant}`;
 };
 // Models often copy the child lines' import heads, even inside a merge. Only the log dates the summary.
-export const withoutImportHeads = (line: string) => line.replace(/\[(?:IMP(?: [^\]\n]*)?|\+ live)\]\s*/g, '').trim();
+// In prose, undated tags such as “fixed [IMP] dates” can be the subject of the message.
+export const withoutImportHeads = (line: string) => line
+  .replace(/^(?:\[(?:IMP(?: [^\]\n]*)?|\+ live)\]\s*)+/gm, '')
+  .replace(/\[IMP \d[^\]\n]*\]\s*(?:\[\+ live\]\s*)?/g, '').trim();
 export interface Part { l: number; i: number }
 /** A summary node as stores save it. `size` is its line's bytes in a view. */
 export interface Summary extends Part { text: string; size: number }
@@ -374,15 +379,19 @@ export class Memory {
   private get stalled() { return this.busy.size === 0 && !this.scheduled && this.retryAt.size > 0; }
   // Conversation order need not be date order. Only imported messages contribute to the range.
   private importHeader(part: Part) {
-    let first = '', last = '', live = false;
+    let first = '', last = '', imported = false, live = false;
     for (let i = start(part), stop = end(part); i < stop; i++) {
       const entry = this.root[i];
       if (!entry.origin) { live = true; continue; }
-      const day = entry.date.slice(0, 10);
+      imported = true;
+      const day = importDay(entry.date);
+      if (!day) continue;
       if (!first || day < first) first = day;
       if (day > last) last = day;
     }
-    return first ? `[IMP ${first === last ? first : `${first}..${last}`}] ${live ? '[+ live] ' : ''}` : '';
+    if (!imported) return '';
+    const range = first === last ? first : `${first}..${last}`;
+    return `${importTag(range)} ${live ? '[+ live] ' : ''}`;
   }
   private async build(part: Part) {
     const source = part.l === 0 ? `${head(this.root[part.i])}: ${this.text(part.i)}`
@@ -400,11 +409,14 @@ export class Memory {
     const header = summarize ? this.importHeader(part) : '';
     let text = source;
     if (summarize) try {
-      text = (await this.compress({ context: this.compactionView(part), source: input, part, images,
-        historical: !!header, reservedBytes: header.length,
-        ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal)).trim();
+      text = await this.compress({ context: this.compactionView(part), source: input, part, images,
+        historical: !!header, reservedBytes: bytes(header),
+        ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal);
       // A short flattened join or a leaf with unseen images can come back verbatim, individual heads intact.
-      if (header && text !== input) text = header + withoutImportHeads(text);
+      if (text !== input) {
+        text = text.trim();
+        if (header) text = header + withoutImportHeads(text);
+      }
       if (!text || text === header) throw new Refused('Compactor returned an empty summary.');
     } catch (error) {
       if (!(error instanceof Refused) || this.stopped) throw error;

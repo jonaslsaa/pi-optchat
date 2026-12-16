@@ -137,8 +137,9 @@ const callBlock = (i: number, call?: { i: number; text: string }) => call ? `<ca
 ${call.text}
 </call>
 ` : '';
-export function compaction({ source, part, call, images, reservedBytes = 0 }: Pick<Compression, 'source' | 'part' | 'call' | 'images' | 'reservedBytes'>) {
-  const limit = NODE - reservedBytes, ruler = '-'.repeat(limit);
+export const summaryLimit = (reserved = 0) => Math.max(1, NODE - Math.max(0, reserved));
+export function compaction({ source, part, call, images, reservedBytes }: Pick<Compression, 'source' | 'part' | 'call' | 'images' | 'reservedBytes'>) {
+  const limit = summaryLimit(reservedBytes), ruler = '-'.repeat(limit);
   if (!part.l) return `Compaction: compress message ${part.i} into one line of at most ${limit} bytes
 (about 70 words), the length of this ruler:
 ${ruler}

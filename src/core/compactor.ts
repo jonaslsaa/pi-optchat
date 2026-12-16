@@ -1,5 +1,5 @@
 import type { Api, AssistantMessage, Message, Model, Models, SimpleStreamOptions } from '@earendil-works/pi-ai';
-import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
+import { COMPACT, compaction, IMPORT_GUIDANCE, summaryLimit, tooLong } from './prompts.ts';
 import { bytes, cut, NODE, Refused, withoutImportHeads, type Compressor } from './memory.ts';
 import { cachePayload, splitView } from './cache.ts';
 import { ref } from './images.ts';
@@ -90,7 +90,7 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
     let messages: Message[] = [task()];
     const view = splitView(input.context);
     const prefix = model.api === 'anthropic-messages' && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
-    const reserved = input.reservedBytes ?? 0, limit = NODE - reserved;
+    const reserved = Math.max(0, input.reservedBytes ?? 0), limit = summaryLimit(reserved);
     const tries: string[] = [];
     const ask = async () => {
       const warmed = prefix ? await gate(prefix, signal) : () => {};
@@ -138,6 +138,7 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
     }
     if (!tries.length) throw new Refused('Compactor returned no whole line in 5 tries.');
     const shortest = tries.reduce((a, b) => bytes(a) <= bytes(b) ? a : b);
-    return reserved && bytes(shortest) + reserved > accepted() ? cut(shortest, limit) : shortest;
+    const room = Math.max(limit, accepted() - reserved);
+    return reserved && bytes(shortest) > room ? cut(shortest, room) : shortest;
   };
 }
