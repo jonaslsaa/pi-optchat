@@ -286,9 +286,12 @@ export class Children {
     if (homeWindow) {
       const owner = this.history.records.get(homeWindow);
       const ended = owner?.connected && (owner.handoff || this.completingWindows.has(homeWindow));
-      if (existing?.inheritedFrom === homeWindow || ended && survivesWindow(source)) {
+      // A fresh worker projection without homeWindow acknowledges release. Provenance alone must not undo a later adoption.
+      const releasing = existing?.pendingRelease && existing.inheritedFrom === homeWindow;
+      if (releasing || ended && survivesWindow(source)) {
         delete projection.parentId;
         projection.inheritedFrom = homeWindow;
+        projection.pendingRelease = true;
         this.remote?.release(machine, run.id, homeWindow);
       }
     }
@@ -649,6 +652,7 @@ export class Children {
     delete child.returnToMain;
     delete child.parentId;
     child.inheritedFrom = id;
+    if (child.machine) child.pendingRelease = true;
     this.save(child);
     if (child.machine) this.remote?.release(child.machine, child.id, id);
     this.live(child.id)?.batch?.journal(this.options.hold);
@@ -798,7 +802,7 @@ export class Children {
         const failed = last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted');
         if (!paused && !session.isStreaming && failed) live.completeQueued = false;
         // An error ends the turn, not the run: children still at work report to it and it answers them, as the main agent does.
-        if (!paused && !session.isStreaming && failed && !live.pendingReports.length && !this.directChildren(info.id).length) break;
+        if (!paused && !session.isStreaming && failed && !live.pendingGuidance.length && !live.pendingReports.length && !this.directChildren(info.id).length) break;
         if (live.pendingGuidance.length) {
           transition(info, 'running'); this.save(info);
           const guidance = live.pendingGuidance.shift()!;
@@ -832,7 +836,10 @@ export class Children {
       transition(info, info.state === 'stopping' ? 'stopped' : 'failed');
       info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, session.getLastAssistantText()) : `${info.state}: ${String(error)}`;
     } finally {
-      if (info.connected) this.inheritChildren(info.id);
+      if (info.connected) {
+        info.handoff ??= { reason: 'failed' };
+        this.inheritChildren(info.id);
+      }
       const children = this.directChildren(info.id);
       await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
       await Promise.allSettled(children.flatMap(child => child.completion ? [child.completion] : []));
@@ -840,8 +847,7 @@ export class Children {
       for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
       // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
       try {
-        if (info.connected) {
-          info.handoff ??= { reason: 'failed' };
+        if (info.connected && info.handoff) {
           // Pi's queue must be empty before the handoff turn, or it would take a cancelled message as new input. Guidance in it is
           // already marked undelivered; the rest (a child's message) joins the reports the window never read.
           await live.requeueing;

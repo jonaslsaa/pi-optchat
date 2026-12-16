@@ -73,12 +73,12 @@ export class Adoption {
     const finished = this.finished.map(run => ({ run, owner: run.parentId }));
     const previous = this.moving.map(child => ({ child, owner: child.info.parentId }));
     // Several finished results can exceed a single worker reply. Leave space for JSON escapes and all the IDs.
-    const preview = 'depth' in parent ? Infinity : Math.floor(500_000 / this.finished.length);
+    const preview = 'depth' in parent ? Infinity : Math.floor(500_000 / Math.max(1, this.finished.length));
     const notice = [
       ...this.moving.map(({ info }) => `You now manage ${runLabel(info)} (${info.state}). ${info.state === 'paused' ? 'Waiting for guidance; tell resumes it.' : 'Its report will come to you automatically.'}`),
       ...this.finished.map(run => {
         const result = run.report ?? run.state;
-        const text = result.length > preview ? `${result.slice(0, preview)}… See zoom("${run.id}").` : result;
+        const text = result.length > preview ? `${result.slice(0, preview).toWellFormed()}… See zoom("${run.id}").` : result;
         return `${reportHead(run)} Already finished; do not wait for another report. ${text}`;
       }),
     ].join('\n');
