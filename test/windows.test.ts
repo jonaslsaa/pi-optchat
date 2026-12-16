@@ -95,6 +95,19 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
         message.content = [{ type: 'toolCall', id: 'tell-main', name: 'tell_parent', arguments: { message: 'Need a decision from the main agent.' } }];
         message.stopReason = 'toolUse';
       }
+      if (!summary && !handoff && last?.role === 'user' && task === 'stuck turn') {
+        message.content = [{ type: 'toolCall', id: 'stuck-turn', name: 'stuck', arguments: {} }];
+        message.stopReason = 'toolUse';
+      }
+      if (!summary && !handoff && last?.role === 'user' && task.startsWith('complete-window')) {
+        const [, target] = task.split(':');
+        message.content = [{ type: 'toolCall', id: task === 'complete-window-error' ? 'complete-err' : 'complete-win', name: 'complete_window', arguments: target ? { id: target } : {} }];
+        message.stopReason = 'toolUse';
+      }
+      if (!summary && !handoff && last?.role === 'toolResult' && last.toolCallId === 'complete-err') {
+        message.stopReason = 'error'; message.errorMessage = 'Synthetic failure after complete_window';
+        message.content = [{ type: 'text', text: '' }];
+      }
       void (async () => {
         stream.push({ type: 'start', partial: message });
         const hold = summary || handoff ? control.holdSummary : task.includes('hold work') || last?.role === 'toolResult' && text.includes('DESCENDANT_TESTS_PASSED_123');
@@ -356,7 +369,7 @@ test('connected window keeps one real SDK conversation, communicates both ways, 
     assert.equal(f.children.history.records.get(descendant)?.state, 'stopped');
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
     assert.equal(f.children.history.records.get(id)?.handoff?.delivered, true);
-    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+    assert.match(f.reports.at(-1) ?? '', /Connected conversation completed/);
     assert.equal(f.summaries.length, 1);
     assert.match(f.summaries[0], /Correction: keep the existing API/);
     assert.match(f.summaries[0], /Main agent: proceed/);
@@ -418,7 +431,7 @@ test("a headless run joins a busy profile: it gets the final reply after the age
     const [id] = [...f.children.history.records.values()].filter(run => run.connected).map(run => run.id);
     await until(() => f.children.history.records.get(id)?.handoff?.delivered === true);
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
-    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+    assert.match(f.reports.at(-1) ?? '', /Connected conversation completed/);
     await assert.rejects(joined.ask('again', f.dir), /one request/);
     // Window events cut long text for display; the printed reply is never cut.
     assert.equal(await (await joinHeadless(f.dir)).ask('long reply', f.dir), `${'x'.repeat(300_000)}END`);
@@ -1338,7 +1351,7 @@ test('an ended window writes its own handoff from its cached context, and the co
     await until(() => f.children.history.records.get(id)?.state === 'waiting');
     await f.children.finish(id, 'complete');
     const text = f.children.history.records.get(id)?.handoff?.text ?? '';
-    assert.match(text, /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
+    assert.match(text, /Connected conversation completed\..*\nWindow handoff: kept the existing API\.\n/);
     assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: it was handed back to the main chat/);
     assertCachedPrefix(f.contexts);
     assert.equal(f.summaries.length, 0);
@@ -1440,7 +1453,7 @@ test('closing while a window writes its handoff does not wait for it, and the ne
     try {
       await restored.recoverHandoffs();
       assert.equal(delivered.length, 1);
-      assert.match(delivered[0], /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
+      assert.match(delivered[0], /Connected conversation completed\..*\nWindow handoff: kept the existing API\.\n/);
       assert.equal(f.summaries.length, 0);
     } finally { await restored.close(); }
   } finally { await f.close(); }
@@ -1631,4 +1644,117 @@ test('a parent guides only its own children, and only a window running its own a
     assert.equal(f.children.transcript(id, other), undefined, 'a top-level subagent cannot read a connected window as a sibling');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);
   } finally { client.close(); await close(); await f.close(); }
+});
+
+test('SDK connected windows get complete_window (never subagents), reject wrong ids, and complete normally for omitted or matching id', async () => {
+  const f = await fixture();
+  try {
+    const [id] = await f.children.spawn([{ task: 'hello window' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(id)?.info.state === 'waiting');
+    const winTools = f.children.live(id)!.session.getActiveToolNames();
+    assert.ok(winTools.includes('complete_window'));
+    assert.ok(!winTools.includes('open_window'));
+    assert.ok(!winTools.includes('peers'));
+
+    const [sub] = await f.children.spawn([{ task: 'stuck turn' }], f.dir);
+    await until(() => f.children.live(sub)?.tools.has('stuck-turn') ?? false);
+    const subTools = f.children.live(sub)!.session.getActiveToolNames();
+    assert.ok(!subTools.includes('complete_window'));
+    assert.ok(!subTools.includes('open_window'));
+    assert.ok(subTools.includes('peers'));
+    assert.equal(f.children.queueWindowCompletion(sub), undefined);
+    f.control.releaseTool();
+    await until(() => !f.children.live(sub));
+    assert.equal(f.children.queueWindowCompletion(sub), undefined);
+    assert.equal(f.children.queueWindowCompletion('missing1'), undefined);
+
+    await f.children.adopt({ id: 'rpcwin01', task: 'Regular user task', cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
+    assert.equal(f.children.queueWindowCompletion('rpcwin01'), undefined);
+
+    // Wrong id is rejected and leaves the window open.
+    await f.children.tell(id, 'complete-window:deadbeef', 'user');
+    await until(() => f.children.live(id)?.info.state === 'waiting' && f.children.messages(id).some(m => m.role === 'toolResult' && m.toolName === 'complete_window'));
+    const rejected = f.children.messages(id).find(m => m.role === 'toolResult' && m.toolName === 'complete_window');
+    assert.ok(rejected?.role === 'toolResult' && rejected.isError);
+    assert.match(textContent(rejected.content), /can only complete itself/);
+    assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+
+    // Omitted id queues normal handoff after the turn succeeds.
+    await f.children.tell(id, 'complete-window', 'user');
+    await until(() => !f.children.live(id) && !!f.children.history.records.get(id)?.handoff?.delivered);
+    assert.equal(f.children.history.records.get(id)?.handoff?.reason, 'complete');
+    assert.equal(f.children.queueWindowCompletion(id), undefined);
+    assert.ok(f.reports.some(r => r.includes(`[${id}] Connected conversation completed.`) && r.includes('Window handoff: kept the existing API.')));
+
+    // Explicit matching id also completes normally.
+    const [id2] = await f.children.spawn([{ task: 'hello again' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(id2)?.info.state === 'waiting');
+    await f.children.tell(id2, `complete-window:${id2}`, 'user');
+    await until(() => !f.children.live(id2) && !!f.children.history.records.get(id2)?.handoff?.delivered);
+    assert.equal(f.children.history.records.get(id2)?.handoff?.reason, 'complete');
+  } finally { f.control.releaseTool(); await f.close(); }
+});
+
+test('queueWindowCompletion completes idle windows, waits for busy turns, clears on failed or interrupted turns, and rejects while paused', async () => {
+  const f = await fixture();
+  try {
+    // Idle SDK connected window completes immediately with normal handoff.
+    const [idleId] = await f.children.spawn([{ task: 'ready' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(idleId)?.info.state === 'waiting');
+    assert.equal(typeof f.children.queueWindowCompletion(idleId), 'string');
+    await until(() => !f.children.live(idleId) && !!f.children.history.records.get(idleId)?.handoff?.delivered);
+    assert.equal(f.children.history.records.get(idleId)?.handoff?.reason, 'complete');
+
+    // Busy SDK connected window waits for its turn to finish instead of forcing.
+    const [busyId] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(busyId)?.tools.has('stuck-turn') ?? false);
+    assert.equal(typeof f.children.queueWindowCompletion(busyId), 'string');
+    assert.match(f.children.queueWindowCompletion(busyId) ?? '', /already queued/);
+    assert.equal(f.children.live(busyId)?.info.state, 'running');
+    assert.equal(f.children.history.records.get(busyId)?.handoff, undefined);
+    f.control.releaseTool();
+    await until(() => !f.children.live(busyId) && !!f.children.history.records.get(busyId)?.handoff?.delivered);
+    assert.equal(f.children.history.records.get(busyId)?.handoff?.reason, 'complete');
+
+    // A new user message clears queued completion so the window stays open.
+    const [keepId] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(keepId)?.tools.has('stuck-turn') ?? false);
+    assert.equal(typeof f.children.queueWindowCompletion(keepId), 'string');
+    await f.children.tell(keepId, 'actually keep this open', 'user');
+    f.control.releaseTool();
+    await until(() => f.children.live(keepId)?.info.state === 'waiting');
+    assert.equal(f.children.history.records.get(keepId)?.handoff, undefined);
+
+    // A turn that calls complete_window and then errors must not complete as normal handoff.
+    const [failId] = await f.children.spawn([{ task: 'complete-window-error' }], f.dir, undefined, undefined, true);
+    await until(() => !f.children.live(failId) && !!f.children.history.records.get(failId)?.handoff?.delivered);
+    assert.equal(f.children.history.records.get(failId)?.handoff?.reason, 'failed');
+
+    // Interrupting a queued turn clears the queue, rejects while paused, and leaves the next turn open.
+    const [intId] = await f.children.spawn([{ task: 'hold work' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(intId)?.info.state === 'running' && !!f.children.live(intId)?.streaming);
+    assert.equal(typeof f.children.queueWindowCompletion(intId), 'string');
+    assert.equal(await f.children.interrupt(intId), 'paused');
+    await until(() => f.children.live(intId)?.info.state === 'paused');
+    assert.throws(() => f.children.queueWindowCompletion(intId), /paused/);
+    await f.children.tell(intId, 'keep going', 'user');
+    await until(() => f.children.live(intId)?.info.state === 'waiting');
+    assert.equal(f.children.history.records.get(intId)?.handoff, undefined);
+  } finally { f.control.releaseTool(); await f.close(); }
+});
+
+test('adopt announces agent-opened connected windows differently from user-opened ones', async () => {
+  const f = await fixture();
+  try {
+    for (const [id, task, expected] of [
+      ['agopen01', '[Opened by Main chat agent, not the user]\n\nInvestigate foo', 'An agent started a connected conversation'],
+      ['agopen02', '[Opened by connected window 1234abcd agent, not the user]\n\nInvestigate bar', 'An agent started a connected conversation'],
+      ['usopen01', 'Regular user task', 'User started a connected conversation'],
+    ] as const) {
+      f.reports.length = 0;
+      await f.children.adopt({ id, task, cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
+      assert.equal(f.reports.length, 1);
+      assert.ok(f.reports[0].includes(`[${id}] ${expected}`), `Expected "${expected}" for ${id}, got: ${f.reports[0]}`);
+    }
+  } finally { await f.close(); }
 });
