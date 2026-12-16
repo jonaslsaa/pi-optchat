@@ -214,9 +214,10 @@ export class AgentView implements Component, Focusable {
     const { children, id } = this.options, run = children.history.records.get(id);
     return run?.machine && isActiveRun(run) ? run : children.live(id)?.info;
   }
-  private get canMessage() { return ['running', 'waiting', 'paused'].includes(this.active?.state ?? ''); }
+  private get readOnly() { const run = this.active; return Boolean(run?.machine && run.connected); }
+  private get canMessage() { return !this.readOnly && ['running', 'waiting', 'paused'].includes(this.active?.state ?? ''); }
   private get canInterrupt() { return !this.active?.machine && ['running', 'waiting'].includes(this.active?.state ?? ''); }
-  private get canStop() { const run = this.active; return run && !(run.machine && run.connected); }
+  private get canStop() { return Boolean(this.active) && !this.readOnly; }
   private scroll(lines: number) { this.back = Math.max(0, Math.min(this.overflow, this.back + lines)); }
   /** Wheel scrolling, in Pi's default fullscreen mode; in "regular" mode the terminal keeps the wheel. */
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -228,7 +229,8 @@ export class AgentView implements Component, Focusable {
     const message = text.trim(), { children, id } = this.options;
     if (!message) return;
     children.tell(id, message, 'user').then(() => { this.notice = ''; }, (error: unknown) => {
-      this.editor.setText(text); this.notice = `Not sent: ${error instanceof Error ? error.message : String(error)}`;
+      if (!this.editor.getText()) this.editor.setText(text);
+      this.notice = `Not sent: ${error instanceof Error ? error.message : String(error)}`;
     }).finally(() => { if (!this.ended) this.options.redraw(); });
   }
   handleInput(data: string) {
@@ -286,6 +288,7 @@ export class AgentView implements Component, Focusable {
     const top = [this.header(run, width), color('borderMuted', '─'.repeat(width))];
     let input: string[];
     if (this.canMessage) input = this.editor.render(width);
+    else if (this.readOnly) input = [color('dim', ' Read-only here. Use the original window to send a message.')];
     else if (this.active) input = [color('dim', ' Stopping…')];
     else input = run ? [color('borderMuted', '─'.repeat(width)), color('dim', ` ${run.state === 'completed' ? 'Finished' : `Ended (${run.state})`}. ${run.parentId ? 'Its report went to its parent agent.' : 'Its report went to the main agent.'}`)] : [];
     const pending = (run?.guidance ?? []).filter(g => g.state !== 'delivered');

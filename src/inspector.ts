@@ -181,6 +181,7 @@ export class Inspector implements Component, Focusable {
     const inner = Math.max(1, width - 2);
     let title = `OptChat · ${profile} · ${pageNames[this.page]}`;
     let info: string, body: string[], hint: string;
+    const deleting = this.confirmDelete && children.history.records.get(this.confirmDelete);
     if (this.page !== 'agents') {
       const lines = this.page === 'usage' ? this.usageLines(inner) : this.activityLines(inner); this.lineCount = lines.length;
       this.scroll = Math.max(0, Math.min(this.scroll, lines.length - this.height));
@@ -212,12 +213,11 @@ export class Inspector implements Component, Focusable {
       });
       if (!body.length) body.push(color('muted', 'No agents yet. Ask the main agent to delegate a task.'));
       info = `${list.filter(isActiveRun).length} active · ${list.length} saved${list.length ? ` · ${cursor + 1}/${list.length}` : ''}`;
-      const deleting = this.confirmDelete && children.history.records.get(this.confirmDelete);
       hint = deleting ? `Press d again to ${isActiveRun(deleting) ? 'stop and delete' : 'delete'} this agent and the agents it started`
         : this.notice || '↑↓ select · Enter open · m model · d delete · Tab usage · Esc close';
     }
     title = fit(title, Math.max(1, inner - visibleWidth(info) - 2));
-    const tone = this.page !== 'agents' ? 'dim' : this.confirmDelete ? 'warning' : this.notice ? 'error' : 'dim';
+    const tone = this.page !== 'agents' ? 'dim' : deleting ? 'warning' : this.notice ? 'error' : 'dim';
     const footer = wrapTextWithAnsi(hint, inner).map(line => color(tone, line));
     this.hintLines = footer.length;
     const rule = color('border', '─'.repeat(Math.max(1, width)));

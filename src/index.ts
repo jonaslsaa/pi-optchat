@@ -48,7 +48,10 @@ import { showMenu } from './menu.ts';
 
 const binding = 'optchat.profile', workerBinding = 'optchat.worker-workspace';
 // Worker session bindings identify a workspace, not the symlink used to reach it.
-const workspacePath = (dir: string) => existsSync(dir) ? realpathSync(dir) : resolve(dir);
+function workspacePath(dir: string) {
+  const path = resolve(dir);
+  try { return realpathSync.native(path); } catch { return path; }
+}
 /** The profile a session is bound to; the latest binding wins. */
 function boundProfile(entries: readonly FileEntry[]) {
   const saved = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === binding);
