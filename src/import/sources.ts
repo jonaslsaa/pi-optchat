@@ -67,9 +67,9 @@ function claudePrompt(raw: string, origin: unknown): Prompt | undefined {
   const plain = /^(?:Background (?:task|command)|Agent) "[^\n]+" (?:completed|failed|was stopped)\b/.test(raw);
   if (sender !== 'human' && (sender || notification !== undefined || plain)) {
     if (notification === undefined) return { kind: 'work', text: raw };
-    const id = /<task-id>(.*?)<\/task-id>/.exec(notification)?.[1];
-    const summary = /<summary>([\s\S]*?)<\/summary>/.exec(notification)?.[1];
-    const result = /<result>([\s\S]*?)<\/result>/.exec(notification)?.[1];
+    const id = /<task-id>([\s\S]*?)<\/task-id>/.exec(notification)?.[1].trim();
+    const summary = /<summary>([\s\S]*?)<\/summary>/.exec(notification)?.[1].trim();
+    const result = /<result>([\s\S]*?)<\/result>/.exec(notification)?.[1].trim();
     const report = [summary, result].filter(Boolean).join('\n\n') || notification.trim();
     return { kind: 'work', text: id && report ? `[${id}] ${report}` : report };
   }
@@ -156,17 +156,25 @@ export function copyKeys(existing: readonly ImportedEntry[], incoming: readonly 
   for (const batch of [existing, incoming]) for (const { origin } of batch) {
     if (origin?.source === 'claude' && origin.forkedFrom) parents.set(origin.message, origin.forkedFrom);
   }
-  return ({ origin, kind, text }: ImportedEntry) => {
+  // Resolve paths once, retaining distance as well as the root. If only a fork and its
+  // child were picked, keeping the fork preserves the link to the missing original.
+  const depths = new Map<string, number>();
+  for (const child of parents.keys()) {
+    if (depths.has(child)) continue;
+    const path = new Set<string>();
+    let id = child;
+    while (parents.has(id) && !depths.has(id) && !path.has(id)) { path.add(id); id = parents.get(id)!; }
+    const root = parents.get(id) ?? id;
+    let depth = path.size + (depths.get(id) ?? 0);
+    for (const step of path) { parents.set(step, root); depths.set(step, depth--); }
+  }
+  const depth = ({ origin }: ImportedEntry) => origin?.source === 'claude' ? depths.get(origin.message) ?? 0 : 0;
+  const key = ({ origin, kind, text }: ImportedEntry) => {
     if (origin?.source !== 'claude' || origin.message.startsWith('line:')) return;
-    let id = origin.message;
-    if (parents.has(id)) {
-      const path = new Set<string>();
-      while (parents.has(id) && !path.has(id)) { path.add(id); id = parents.get(id)!; }
-      for (const child of path) parents.set(child, id);
-    }
     // Older imports kept the raw slash-command wrapper. Changed text still counts as a new version.
-    return JSON.stringify([id, kind, claudeCommand(text) || text]);
+    return JSON.stringify([parents.get(origin.message) ?? origin.message, kind, claudeCommand(text) || text]);
   };
+  return { key, depth };
 }
 function imported(c: Conversation, id: string, kind: Kind, content: string, date: string, identity = content): ImportedEntry | undefined {
   if (!content.trim()) return undefined;

@@ -81,7 +81,7 @@ export interface ImportEstimate { bytes: number; tokens: number; summaries: numb
  * messages over NODE bytes, and `merges`, unbuilt merges whose two lines, flattened and joined, exceed NODE bytes (shorter ones are kept
  * as they are, for free). A compactor's line is taken to be NODE bytes, about what it writes; retries add variance. */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
-  const existing = memory.entries(), plan = planImport(existing, staged, mode, copyKeys(existing, staged));
+  const existing = memory.entries(), plan = planImport(existing, staged, mode, copyKeys(existing, staged).key);
   if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
   // In append mode the existing tree stays: its nodes are free and their saved sizes feed the merges above them.
   const built = (part: Part) => mode === 'append' ? memory.node(part) : undefined;

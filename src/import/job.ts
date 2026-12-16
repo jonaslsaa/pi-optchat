@@ -37,9 +37,9 @@ export function pendingImport(dir: string): ImportJob | undefined {
 /** Prefer the original even when a local fork arrives before its remote parent. Restore
  * selection order afterwards so a fork imported on its own still starts with its history. */
 export function deduplicate(existing: readonly Entry[], incoming: readonly ImportedEntry[]) {
-  const key = copyKeys(existing, incoming);
+  const { key, depth } = copyKeys(existing, incoming);
   if (!incoming.some(e => e.origin?.forkedFrom)) return dedupe(existing, incoming, key);
-  const originalsFirst = incoming.toSorted((a, b) => Number(!!a.origin?.forkedFrom) - Number(!!b.origin?.forkedFrom));
+  const originalsFirst = incoming.toSorted((a, b) => depth(a) - depth(b));
   const { added, skipped } = dedupe(existing, originalsFirst, key);
   const keep = new Set(added);
   return { added: incoming.filter(e => keep.delete(e)), skipped };
@@ -48,7 +48,7 @@ export function deduplicate(existing: readonly Entry[], incoming: readonly Impor
 export function prepareImport(dir: string, old: Memory, incoming: readonly ImportedEntry[], mode: ImportMode, skipped = 0, model?: ModelChoice): ImportJob | undefined {
   if (pendingImport(dir)) throw new Error('Resume or discard the pending import first.');
   if (model !== undefined && !isModelChoice(model)) throw new Error('Invalid import model.');
-  const existing = old.entries(), plan = planImport(existing, incoming, mode, copyKeys(existing, incoming));
+  const existing = old.entries(), plan = planImport(existing, incoming, mode, copyKeys(existing, incoming).key);
   if (!plan) return undefined;
   const { entries, kept } = plan, id = randomUUID(), target = `memories/${id}`, path = generationPath(dir, target);
   for (const sub of ['main', 'tree']) mkdirSync(join(path, sub), { recursive: true, mode: 0o700 });

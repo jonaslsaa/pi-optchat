@@ -22,7 +22,7 @@ function citations(text: string) {
   for (const item of data) {
     if (!record(item) || typeof item.id !== 'string' || !record(item.citation)) return text;
     const { text: excerpt, comment } = item.citation;
-    if (typeof excerpt !== 'string' || comment !== undefined && typeof comment !== 'string') return text;
+    if (typeof excerpt !== 'string' || comment != null && typeof comment !== 'string') return text;
     quotes.set(item.id, quote(excerpt, comment));
   }
   const unused = new Set(quotes.keys());
@@ -57,7 +57,6 @@ function context(text: string) {
     .replace(/^<(terminal_context|element_context|preview_annotation)>([\s\S]*?)<\/\1>/gm,
       (_, tag: string, body: string) => tag === 'preview_annotation' ? annotation(body) : '')
     .replace(/<review_comment\b[^>]*>([\s\S]*?)<\/review_comment>/g, (_, body: string) => body.split('\n```')[0].trim())
-    .replace(/^<(external_mcp_app_[^\s>]+)(?: updated_at="[^"]*")?>[\s\S]*?<\/\1>/gm, '')
     .replace(/^Untrusted captured-window data follows as JSON\.[\s\S]*?^End untrusted captured-window data\./gm, '');
 }
 
@@ -75,18 +74,21 @@ export const historical = (text: string) => /^\[Historical (?:user|assistant); [
  * at the CLI. A carried agent steer can precede an explicit user message in the same turn. */
 function sender(text: string): Prompt {
   const first = text.split('\n', 1)[0];
-  if (first === tools) return { kind: 'user', text: text.slice(first.length).trimStart() };
   const agent = first.startsWith('[T3 Code: the agent in T3 thread "') && first.endsWith(' sent this message, not the user.]');
   const scheduled = first.startsWith('[T3 Code: scheduled task "') && first.endsWith(' sent this prompt, not the user typing in this chat.]');
-  if (!agent && !scheduled) return { kind: 'user', text };
-  const boundary = text.indexOf(userBoundary);
-  return boundary < 0 ? { kind: 'work', text: text.slice(first.length).trimStart() }
-    : { kind: 'user', text: text.slice(boundary + userBoundary.length) };
+  if (agent || scheduled) {
+    const boundary = text.indexOf(userBoundary);
+    if (boundary < 0) return { kind: 'work', text: text.slice(first.length).trimStart() };
+    text = text.slice(boundary + userBoundary.length);
+  }
+  return { kind: 'user', text: text.split('\n', 1)[0] === tools ? text.slice(tools.length).trimStart() : text };
 }
 
 const continuations = new Set(['Continue from where you left off.', 'Continue where you left off.', 'Background task completed.', '/compact']);
 export function t3Prompt(raw: string): Prompt | undefined {
-  let text = raw.replace(/^Ultrathink:\n/, '');
+  // Codex can prepend MCP state in the same input_text as the sender or handoff.
+  let text = raw.replace(/^<(external_mcp_app_[^\s>]+)(?: updated_at="[^"]*")?>[\s\S]*?<\/\1>\s*/gm, '')
+    .replace(/^Ultrathink:\n/, '');
   if (preambles.some(prefix => text.startsWith(prefix))) {
     // Handed-off history can itself contain earlier prompts.
     const boundary = text.lastIndexOf(userBoundary);
