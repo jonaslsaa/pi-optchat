@@ -126,6 +126,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (a) title.show(text => ctx.ui.setTitle(text), mainTitle(a.name, working, a.children.ids.length));
   };
   const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+  pi.registerFlag('optchat-worker-window', { description: 'Join a connected window in this worker workspace (RPC only)', type: 'string' });
   pi.registerFlag('optchat-worker', { description: 'Serve remote agents in this dedicated workspace (RPC only)', type: 'string' });
   pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
   pi.registerFlag('optchat-connect', { description: 'pi -p or RPC on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
@@ -363,6 +364,14 @@ export default function optchat(pi: ExtensionAPI) {
     const flag = pi.getFlag('optchat-profile');
     try {
       const workspace = pi.getFlag('optchat-worker');
+      const windowDir = pi.getFlag('optchat-worker-window');
+      if (windowDir !== undefined) {
+        if (ctx.mode !== 'rpc' || typeof windowDir !== 'string' || !windowDir.trim() || workspace !== undefined || pi.getFlag('optchat-agent') !== undefined)
+          throw new Error('--optchat-worker-window needs an RPC workspace and cannot run with --optchat-worker or --optchat-agent.');
+        if (rpcWindow?.session !== ctx.sessionManager.getSessionId())
+          await joinBusy(typeof flag === 'string' ? flag : 'remote', ctx, { workspace: windowDir, requireOwner: true });
+        return;
+      }
       if (workspace !== undefined) {
         if (ctx.mode !== 'rpc' || typeof workspace !== 'string' || !workspace.trim() || flag !== undefined) throw new Error('--optchat-worker needs an RPC workspace, not a profile.');
         worker ??= await serveWorker(workspace, ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), { builtins: () => loadedBuiltins(pi) });
@@ -464,7 +473,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (rpcWindow) {
       // A prompt after /complete starts the next connected conversation, as new_session would, without the one before in its context.
       if (rpcWindow.completed) {
-        try { await joinBusy(rpcWindow.profile, ctx); }
+        try { await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace }); }
         catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       }
       if (event.source === 'extension') return { action: 'continue' };
@@ -623,7 +632,7 @@ export default function optchat(pi: ExtensionAPI) {
   });
   registerConnectedRenderer(pi);
   registerReportRenderer(pi);
-  const memory = () => rpcWindow?.memory() ?? required().memory;
+  const memory = (signal?: AbortSignal) => rpcWindow?.memory(signal) ?? required().memory;
   const [zoom, date] = memoryTools(memory, (id, page, signal) => rpcWindow ? rpcWindow.page(id, page, signal) : required().children.page(id, page, signal));
   pi.registerTool(zoom); pi.registerTool(date);
   pi.registerTool({ ...searchTool(memory), defaultActive: false });
@@ -653,7 +662,7 @@ export default function optchat(pi: ExtensionAPI) {
     async execute(_id, args) {
       if (!rpcWindow) throw new Error('Only a connected window has a main chat to message.');
       await rpcWindow.tell(args.message, 'agent');
-      return result('Message sent to the main agent.');
+      return result(rpcWindow.workspace ? 'Message saved for delivery to the main agent.' : 'Message sent to the main agent.');
     },
   });
 
@@ -768,7 +777,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (failure) throw failure;
   };
   const command = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-    if (remote && !remote.ended || rpcWindow) { ctx.ui.notify('Manage this profile in its original window. Here use /tell-main or /complete.', 'info'); return; }
+    if (pi.getFlag('optchat-worker-window') !== undefined || worker || remote && !remote.ended || rpcWindow) { ctx.ui.notify('Manage this profile in its original window. Here use /tell-main or /complete.', 'info'); return; }
     if (importing) throw new Error('Close the import dialog before changing profile settings.');
     let action = args.trim();
     if (!action) {

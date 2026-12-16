@@ -67,7 +67,7 @@ export class RemoteHome {
         this.links.get(machine)?.socket.destroy();
         this.links.set(machine, { socket, pulls: new TranscriptPulls(socket, this.children, warn) });
         this.idle.delete(machine);
-        send(socket, { kind: 'hello', version: 1 }); return;
+        send(socket, { kind: 'hello', version: 1, context: await this.children.remoteContext() }); return;
       }
       if (!machine) throw new Error('No machine attached.');
       // During import, keep the pipe and backpressure the worker. Never ACK a report we haven't recorded.
@@ -94,7 +94,6 @@ export class RemoteHome {
         case 'idle': this.update(machine); break;
         case 'run': {
           if (!isRun(frame.run)) throw new Error('Invalid remote projection.');
-          if ((frame.run.window || frame.run.connected) && isActiveRun(frame.run)) break;
           const run = this.children.project(machine, frame.run);
           if (frame.run.sessionFile) pulls.observe(run);
           if (this.ready.has(socket)) { pulls.next(); this.update(machine); }
