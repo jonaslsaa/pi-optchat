@@ -1,4 +1,4 @@
-import { open } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { bytes, cap, flat, head, isEntry, NODE, SOURCE, type Part } from '../core/memory.ts';
 import { planImport } from '../core/import.ts';
 import { readMemory, type Memory } from '../memory.ts';
@@ -19,19 +19,37 @@ function isImportedEntry(value: unknown): value is ImportedEntry {
     && (origin.project === undefined || typeof origin.project === 'string');
 }
 
+/** Check a parsed message received from another machine and keep only fields that belong in memory. */
+export function parseImportedEntry(value: unknown): ImportedEntry | undefined {
+  if (!isImportedEntry(value)) return;
+  const { kind, text, date, receipt, origin } = value;
+  if (!origin) return { kind, text, date, receipt };
+  const { source, conversation, message, title, project } = origin;
+  return { kind, text, date, receipt, origin: { source, conversation, message, title, ...project !== undefined && { project } } };
+}
+
 /** Unlike a raw transcript, a parsed selection must be readable in full. Never stage a partial import. */
 async function readEntries(path: string, entries: ImportedEntry[], signal?: AbortSignal) {
-  const file = await open(path);
-  try {
-    let n = 0;
-    for await (const line of file.readLines({ signal })) {
-      n++;
-      let value: unknown;
-      try { value = JSON.parse(line); } catch { value = undefined; }
-      if (!isImportedEntry(value)) throw new Error(`Invalid imported entry at ${path}:${n}`);
-      entries.push(value);
-    }
-  } finally { await file.close(); }
+  signal?.throwIfAborted();
+  let n = 0, partial = '';
+  const append = (line: string) => {
+    n++;
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    if (!line.trim()) return;
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { value = undefined; }
+    const entry = parseImportedEntry(value);
+    if (!entry) throw new Error(`Invalid imported entry at ${path}:${n}`);
+    entries.push(entry);
+  };
+  // Only LF ends a JSONL record. U+2028 and U+2029 are valid inside JSON strings.
+  for await (const chunk of createReadStream(path, { encoding: 'utf8', signal })) {
+    const lines: string[] = chunk.split('\n');
+    lines[0] = partial + lines[0];
+    partial = lines.pop()!;
+    for (const line of lines) append(line);
+  }
+  if (partial) append(partial);
 }
 
 /** What the chosen conversations, read in the order given, bring that memory doesn't have yet: `staged` is it with a note ahead of each

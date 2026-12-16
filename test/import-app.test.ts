@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
-import { controlImport, historyRoots, previewImport, readConversation, readImport, readMemory, scanChatGPT, scanClaudeMemories, scanLocal, startImport, type Conversation, type ImportedEntry, type ImportStatus } from '../src/files.ts';
+import { controlImport, historyRoots, parseImportedEntry, previewImport, readConversation, readImport, readMemory, scanChatGPT, scanClaudeMemories, scanLocal, startImport, type Conversation, type ImportedEntry, type ImportStatus } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { bytes, head, NODE, SOURCE, type Compression } from '../src/core/memory.ts';
 import { discardImport, pendingImport, prepareImport, runImport } from '../src/import/job.ts';
@@ -82,6 +82,34 @@ test('preview and staging combine local conversations, ChatGPT and parsed picks,
     assert.equal(staged.skipped, 2);
     assert.deepEqual(staged.entries.filter(e => e.kind === 'note').map(e => e.origin?.project), ['/app', 'ChatGPT', project]);
     assert.deepEqual(estimate(memory, staged.entries, 'append'), preview.append);
+  } finally { removeDir(dir); }
+});
+
+test('remote-only JSONL keeps Unicode separators inside messages and strips extra fields before staging', async () => {
+  const dir = temp('oc-remote-'), entries = join(dir, 'entries.jsonl');
+  try {
+    const origin = { source: 'codex', conversation: 'c', message: 'm', title: 'Remote', project: 'lab:/app' };
+    const entry = { kind: 'user', text: `one\u2028${'🌊'.repeat(20_000)}\u2029three`, date: '2026-03-01T00:00:00.000Z', receipt: 'import:1', origin };
+    const raw = { ...entry, i: 999, extra: true, origin: { ...origin, extra: 'ignore' } };
+    assert.deepEqual(parseImportedEntry(raw), entry);
+    assert.equal(parseImportedEntry({ ...raw, receipt: 'bad' }), undefined);
+    const reply = { kind: 'talk', text: 'ok', date: entry.date, receipt: 'import:2' };
+    writeFileSync(entries, `${JSON.stringify(raw)}\r\n\n${JSON.stringify({ ...reply, extra: true })}`);
+    const staged = await stageSelection(await readMemory(dir), { conversations: [], entries, mode: 'append' });
+    assert.deepEqual(staged.entries.slice(1), [entry, reply]); // After the conversation note.
+  } finally { removeDir(dir); }
+});
+
+test('empty parsed selections add nothing and a pre-aborted import never opens the file', async () => {
+  const dir = temp('oc-empty-'), entries = join(dir, 'entries.jsonl');
+  try {
+    const memory = await readMemory(dir), selection = { conversations: [], entries, mode: 'append' as const };
+    const reason = new Error('cancelled before open');
+    await assert.rejects(stageSelection(memory, selection, AbortSignal.abort(reason)), error => error === reason);
+    for (const blank of ['', '\n', ' \t\r\n']) {
+      writeFileSync(entries, blank);
+      await assert.rejects(stageSelection(memory, selection), /Nothing new to import/);
+    }
   } finally { removeDir(dir); }
 });
 
