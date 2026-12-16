@@ -1024,3 +1024,29 @@ test('placeView puts the view at its anchored request, else at the newest one, a
   assert.ok(text(kept.messages[1]).includes('VIEW') && !text(kept.messages[2]).includes('VIEW'));
   assert.equal(placeView([user('three', 3)], 'VIEW', 2).anchor, 3, 'an anchor compacted away moves to the newest request');
 });
+
+test('import summaries date the imported messages, not the surrounding chat or the model’s guesses', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const body = 'é'.repeat(225); // each long answer forces the next merge to compact
+  const calls: Compression[] = [];
+  const memory = new Memory(dir, async input => {
+    calls.push(input);
+    return `[IMP 2025-01-01] answer [IMP 2024-02-02] ${body}`;
+  });
+  try {
+    memory.append('user', 'Q'.repeat(600), '2026-11-23T08:00:00Z', undefined, origin);
+    memory.append('talk', 'A'.repeat(600), '2026-12-01T08:00:00Z', undefined, origin);
+    memory.append('talk', 'Earlier', '2026-10-02T08:00:00Z', undefined, { ...origin, source: 'codex' });
+    memory.append('user', 'Current question', '2027-01-01T09:30:00Z');
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    const answer = calls.find(c => !c.part.l && c.part.i === 1)!;
+    assert.match(answer.source, /^\[IMP 2026-12-01\] talk \(claude\): A/);
+    assert.equal(memory.summary({ l: 0, i: 1 }), `[IMP 2026-12-01] answer ${body}`);
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP 2026-11-23..2026-12-01] answer ${body}`);
+    assert.equal(memory.summary({ l: 1, i: 1 }), '[IMP 2026-10-02] talk (codex): Earlier\nuser: Current question');
+    const header = '[IMP 2026-10-02..2026-12-01] [+ live] ';
+    assert.equal(calls.find(c => c.part.l === 2)?.reservedBytes, bytes(header));
+    assert.equal(memory.summary({ l: 2, i: 0 }), `${header}answer ${body}`);
+  } finally { await memory.close(); removeDir(dir); }
+});

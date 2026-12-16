@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { createCompressor } from '../src/compactor.ts';
-import { compaction } from '../src/core/prompts.ts';
+import { COMPACT, compaction } from '../src/core/prompts.ts';
 import { createHandoffSummarizer } from '../src/handoff.ts';
 import type { RunInfo } from '../src/runs.ts';
 import { bytes, NODE, Refused } from '../src/core/memory.ts';
@@ -17,8 +17,8 @@ let sentReasoning: string | undefined;
 let sentStep = '';
 let sentRetry = '';
 /** A fake model whose first reply is `first` bytes long and whose retries fit. `firstEnd` makes the first `ends` replies no summary. */
-async function attempts(first: number, { source = 'user: ' + 'a long message '.repeat(70), merge = false, accepted, first: text = 'x', firstEnd, ends = 1 }:
-  { source?: string; merge?: boolean; accepted?: number; first?: string; firstEnd?: 'length' | 'toolUse' | 'silent'; ends?: number } = {}) {
+async function attempts(first: number, { source = 'user: ' + 'a long message '.repeat(70), merge = false, accepted, reservedBytes, first: text = 'x', firstEnd, ends = 1 }:
+  { source?: string; merge?: boolean; accepted?: number; reservedBytes?: number; first?: string; firstEnd?: 'length' | 'toolUse' | 'silent'; ends?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-size-'));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
   let calls = 0;
@@ -47,7 +47,7 @@ async function attempts(first: number, { source = 'user: ' + 'a long message '.r
   try {
     const compress = createCompressor(new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'compactor', thinking: 'off' }),
       { accepted: accepted === undefined ? undefined : () => accepted });
-    const line = await compress({ context: '<chat>\n</chat>', source, part: merge ? { l: 1, i: 0 } : { l: 0, i: 0 }, images: [] }, new AbortController().signal);
+    const line = await compress({ context: '<chat>\n</chat>', source, historical: !!reservedBytes, reservedBytes, part: merge ? { l: 1, i: 0 } : { l: 0, i: 0 }, images: [] }, new AbortController().signal);
     return { calls, bytes: line.length };
   } finally { removeDir(dir); }
 }
@@ -55,6 +55,16 @@ async function attempts(first: number, { source = 'user: ' + 'a long message '.r
 test('a summary up to 640 bytes is kept; one over 640 is retried', async () => {
   assert.deepEqual(await attempts(640), { calls: 1, bytes: 640 });
   assert.deepEqual(await attempts(641), { calls: 2, bytes: 400 });
+});
+
+test('the import header shares the summary budget, including on retry, without charging twice for copied heads', async () => {
+  const reservedBytes = bytes('[IMP 2026-10-02..2026-11-23] '), limit = NODE - reservedBytes;
+  const options = { accepted: NODE, reservedBytes };
+  assert.deepEqual(await attempts(1, { ...options, first: '[IMP 2025-03-01] ' + 'x'.repeat(limit) }), { calls: 1, bytes: limit });
+  assert.deepEqual(await attempts(limit + 1, options), { calls: 2, bytes: 400 });
+  assert.match(sentStep, /Imported talk belongs to the named assistant/);
+  assert.ok(sentStep.includes(`\n${'-'.repeat(limit)}\n`));
+  assert.ok(sentRetry.includes(`over the ${limit}-byte limit`));
 });
 
 test('a reply cut off at the token limit, one that calls a tool, or one with no text at all is no summary: it is asked again', async () => {
@@ -84,6 +94,7 @@ test('a merge that is not smaller than the two lines it replaces is retried', as
 });
 
 test('the task is the recipe\'s, with a 512-dash ruler for the size, and a merge names its lines and messages', () => {
+  assert.match(COMPACT, /For a single message it ends just before\s+that message; for a merge it ends at the pair/);
   const ruler = '-'.repeat(NODE);
   assert.equal(compaction({ source: 'user: hi', part: { l: 0, i: 40 }, images: [] }),
     `Compaction: compress message 40 into one line of at most 512 bytes\n(about 70 words), the length of this ruler:\n${ruler}\n<input>\nuser: hi\n</input>`);
