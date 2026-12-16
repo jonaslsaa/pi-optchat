@@ -32,6 +32,8 @@ export interface RunInfo {
   handoff?: { reason: FinishReason; text?: string; delivered?: boolean; unread?: string[] };
   /** Working when Pi closed or crashed: the next start resumes it (see `Children.resumeCutOff`). */
   cutOff?: boolean;
+  /** Paused at shutdown: still belongs to an ending window's transferable work, but never auto-resume it. */
+  pausedOnClose?: boolean;
   /** `from` is missing on runs saved before senders were recorded. `sent`: what Pi queued, when it rewrote `text` (a `/skill:` line becomes the skill itself). */
   guidance: Guidance[];
 }
@@ -49,6 +51,7 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.homeWindow === undefined || typeof value.homeWindow === 'string' && /^[a-zA-Z0-9-]+$/.test(value.homeWindow))
     && (value.connected === undefined || typeof value.connected === 'boolean')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
+    && (value.pausedOnClose === undefined || typeof value.pausedOnClose === 'boolean')
     && (value.window === undefined || record(value.window) && typeof value.window.pid === 'number' && (value.window.session === undefined || typeof value.window.session === 'string')
       && (value.window.after === undefined || typeof value.window.after === 'number'))
     && (value.handoff === undefined || record(value.handoff) && isFinishReason(value.handoff.reason)

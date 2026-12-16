@@ -127,6 +127,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       if (frame.kind === 'release') {
         const run = children.history.records.get(frame.id);
         if (run && run.homeWindow === frame.window) {
+          run.inheritedFrom = run.homeWindow;
           delete run.homeWindow;
           children.history.save(run);
         }

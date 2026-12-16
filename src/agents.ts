@@ -21,7 +21,7 @@ import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
-import { alive, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { alive, markForRestart, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
@@ -161,7 +161,10 @@ export function refreshContextFiles(options: { contextFiles: Array<{ path: strin
 }
 /** How far a run nests below a chat the user talks to. A connected window is such a chat, like the main one: its record says depth 1, its children are level 1 too. */
 const level = ({ depth, connected }: Pick<RunInfo, 'depth' | 'connected'>) => connected ? depth - 1 : depth;
-const survivesWindow = (run: RunInfo) => run.cutOff || run.state === 'running' || run.state === 'waiting' || run.state === 'paused';
+const survivesWindow = (run: RunInfo) => run.cutOff || run.pausedOnClose || run.state === 'running' || run.state === 'waiting' || run.state === 'paused';
+
+const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
+  ? `\n\n(Started by connected window ${run.inheritedFrom}, which has ended. This agent now reports to you.)` : '';
 
 export class Children {
   private readonly running = new Map<string, LiveRun>();
@@ -567,6 +570,7 @@ export class Children {
   }
   /** /complete stops taking messages before the handoff turn, which can take minutes. */
   markCompleting(id: string) {
+    this.windows.delete(id);
     this.completingWindows.add(id);
     this.inheritChildren(id);
   }
@@ -597,8 +601,12 @@ export class Children {
   }
   /** A mid-run message to a child's parent: false if that parent is no longer running. */
   private async toParent(parentId: string | undefined, text: string, id?: string) {
-    if (!parentId && id && this.options.rootReport) { this.options.rootReport(id, text); return true; }
-    if (!parentId) { await this.report(text); return true; }
+    if (!parentId) {
+      if (id) text += originNote(this.history.records.get(id));
+      if (id && this.options.rootReport) this.options.rootReport(id, text);
+      else await this.report(text);
+      return true;
+    }
     if (this.history.records.get(parentId)?.window) { await this.toWindow(parentId, text); return true; }
     const parent = this.running.get(parentId);
     if (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state)) return false;
@@ -807,7 +815,7 @@ export class Children {
   private async deliver(live: LiveRun, answer: string) {
     const { id, parentId } = live.info, batch = live.batch;
     live.batch = undefined; // A pause spends the slot just like a final answer.
-    const report = { id, text: answer };
+    const report = { id, text: answer + originNote(live.info) };
     const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold) : [report];
     if (reports) await this.dispatch(parentId, reports, batch);
   }
@@ -966,7 +974,7 @@ export class Children {
         await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
       }
       // The finished record stays untouched (and resumable) unless the new one is saved.
-      const { ended: _ended, cutOff: _cutOff, ...rest } = run;
+      const { ended: _ended, cutOff: _cutOff, pausedOnClose: _pausedOnClose, ...rest } = run;
       const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff).map(r => r.id);
       const prompt = cutOffChildren(text, cut);
       const guidance: Guidance = { text: prompt, date: Date.now(), state: 'queued', from };
@@ -1140,7 +1148,13 @@ export class Children {
           summary = withUndelivered(run, `Automatic summary unavailable: ${String(error)}\nInitial request: ${run.task}\nLast recorded result: ${run.report ?? 'No final answer recorded.'}\nRead the saved transcript or run metadata for the full work and user corrections.`);
         }
       }
-      if (inherited.length) summary += `\nTransferred to Main (do not duplicate): ${inherited.map(child => `${child.id} (${child.cutOff ? 'cut off; tell resumes it' : child.state})`).join(', ')}.`;
+      if (inherited.length) {
+        const labels = inherited.map(child => {
+          const status = child.cutOff ? 'cut off; tell resumes it' : child.pausedOnClose ? 'paused; tell resumes it' : child.state;
+          return `${child.id} (${status})`;
+        });
+        summary += `\nTransferred to Main (do not duplicate): ${labels.join(', ')}.`;
+      }
       const source = evidence.map(({ run: record, transcriptError }) => {
         const location = this.options.rootReport || record.machine ? fullChat(record.id)
           : record.sessionFile && existsSync(record.sessionFile) ? `Full transcript: ${record.sessionFile}`
@@ -1282,7 +1296,7 @@ export class Children {
     this.closing = true; this.deferHandoffs();
     // Machine projections live only in history, never in the local running map.
     // Only work in progress is picked up at the next start: not paused runs waiting for the user, runs being stopped, or connected windows (they hand off).
-    for (const { info } of this.running.values()) if (!info.connected && (info.state === 'running' || info.state === 'waiting')) info.cutOff = true;
+    for (const { info } of this.running.values()) if (!info.connected) markForRestart(info);
     await Promise.allSettled([...this.running.keys()].map(id => this.stop(id, 'pi')));
     await Promise.allSettled(this.launches);
     await Promise.allSettled(this.completions);

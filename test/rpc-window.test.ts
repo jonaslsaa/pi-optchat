@@ -1045,6 +1045,7 @@ test('a report for a window that is writing its handoff goes to the main chat, n
     assert.match(delivered, /Handoff: the user asked about the colour/, 'the handoff is the window\'s answer to the handoff request');
     assert.doesNotMatch(delivered, new RegExp(`\\[${late.id}\\] Reply`));
     await until(() => owner.sent.some(s => s.last.startsWith(`[${late.id}] Reply:`)));
+    assert.match(owner.sent.find(s => s.last.startsWith(`[${late.id}] Reply:`))!.last, new RegExp(`connected window ${late.parentId}`));
     assert.match(delivered, new RegExp(`Transferred to Main.*${late.id}`));
   } finally { releaseChild(); releaseHandoff(); await window.close(); await owner.close(); }
 });

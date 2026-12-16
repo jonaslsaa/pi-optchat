@@ -577,6 +577,34 @@ test('queued and crashed RPC windows transfer cut-off work before concurrent res
   } finally { await cleanup(...owners); }
 });
 
+for (const shutdown of ['crash', 'close']) test(`Main inherits a paused window child without restarting it after owner ${shutdown}`, async () => {
+  const { dir, releases, requests, make, cleanup } = await setup('optchat-paused-window-');
+  const first = make('first'), owners = [first];
+  try {
+    const window = { id: 'window01', task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: process.pid };
+    await first.adopt(window, { announce: false });
+    first.connectWindow(window.id, () => true);
+    const [id] = await first.spawn([{ task: 'hold paused' }], dir, undefined, window.id);
+    await until(() => releases.has('hold paused'));
+    await first.interrupt(id);
+    await until(() => first.live(id)?.info.state === 'paused');
+    const paused = { ...first.history.records.get(id)! };
+    await first.close();
+    if (shutdown === 'crash') first.history.save(paused); // The last record before a hard exit.
+    queueWindow(dir, { ...window, reason: 'complete', text: 'done' });
+
+    const restored = make('next'); owners.push(restored);
+    await Promise.all([restored.recoverHandoffs(), restored.resumeCutOff()]);
+    assert.equal(requests.length, 1, 'still waiting for explicit guidance');
+    assert.equal(restored.history.records.get(id)!.parentId, undefined);
+    await restored.tell(id, 'continue now');
+    await until(() => !restored.active);
+    assert.equal(users(restored, id).at(-1), 'continue now');
+    assert.equal(restored.history.records.get(id)!.pausedOnClose, undefined);
+    assert.equal(restored.history.records.get(id)!.state, 'completed');
+  } finally { await cleanup(...owners); }
+});
+
 test('subagents cut off by Pi closing or crashing are resumed at the next start, and the main agent is told once', async () => {
   const { dir, releases, reports, warnings, make, cleanup } = await setup('optchat-resume-restart-');
   const first = make('first-session');
