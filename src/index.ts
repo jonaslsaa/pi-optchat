@@ -306,7 +306,7 @@ export default function optchat(pi: ExtensionAPI) {
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {
         configure: patch => configure(ctx, patch),
-        generateTitle: createWindowTitler(children.history, ctx.modelRegistry, () => config.compactor, account, dir),
+        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, dir),
         importer: (action, text) => { const reply = importFromApp(ctx, action, text); replying.add(reply); return reply; },
       });
       if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(dir, children, () => !stopping && !importing && !pendingImport(dir), text => ctx.ui.notify(text, 'error'));
