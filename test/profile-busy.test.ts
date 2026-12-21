@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFi
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionContext, type ExtensionUIContext, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts';
 import { Memory } from '../src/memory.ts';
@@ -15,7 +15,7 @@ const agentDir = process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'o
 after(() => removeDir(agentDir));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent, options: { mode?: 'tui' | 'print' | 'rpc'; flag?: string } = {}) {
+async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent, options: { mode?: ExtensionContext['mode']; flag?: string } = {}) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
@@ -254,6 +254,7 @@ test('a lone profile opens without the picker', () => withHome('optchat-solo-', 
 
 test('/new keeps the profile of the session it replaces', () => withHome('optchat-new-', async (dir, sessions) => {
   createProfile('work'); createProfile('personal');
+  saveDefaultProfile('personal');
   const previous = SessionManager.create(dir, join(dir, 'sessions'));
   previous.appendCustomEntry('optchat.profile', { name: 'work' });
   previous.appendMessage({ role: 'user', content: 'earlier turn', timestamp: Date.now() }); // Pi writes the file once it has a message
@@ -291,6 +292,21 @@ test('Back from a lone busy profile shows the picker instead of retrying it', ()
   } finally { await unlock(); }
 }));
 
+test('Back from a busy default lets this session pick another profile without changing the next startup', () => withHome('oc-default-', async (dir, sessions) => {
+  createProfile('work'); createProfile('personal'); saveDefaultProfile('work');
+  const unlock = await lockProfile(profilePath('work'), 'work · PID 1 · elsewhere');
+  try {
+    const asked: string[] = [], picks = ['Back', 'personal'];
+    const opened = await start(dir, { select: async title => { asked.push(title.split('\n')[0]); return picks.shift(); } });
+    sessions.push(opened.session);
+    assert.deepEqual(asked, ['work is open in another window', 'OptChat profile']);
+    assert.deepEqual(opened.errors, []);
+    assert.equal(opened.titles[0], 'π personal');
+  } finally { await unlock(); }
+  const next = await start(dir, noPicker); sessions.push(next.session);
+  assert.deepEqual(next.errors, []);
+  assert.equal(next.titles[0], 'π work');
+}));
 
 test('the picker saves and clears a default without switching the current conversation', () => withHome('oc-default-', async (dir, sessions) => {
   createProfile('work'); createProfile('personal');
@@ -315,6 +331,7 @@ test('a saved default opens fresh interactive sessions, below explicit choices a
     [undefined, 'work', 'personal', 'tui', 'work'],
     ['work', undefined, 'personal', 'tui', 'work'],
     [undefined, undefined, undefined, 'print', undefined],
+    [undefined, undefined, undefined, 'json', undefined],
     [undefined, undefined, undefined, 'rpc', undefined],
   ] as const) {
     if (env) process.env.OPTCHAT_PROFILE = env; else delete process.env.OPTCHAT_PROFILE;
