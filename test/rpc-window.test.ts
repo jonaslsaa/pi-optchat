@@ -571,6 +571,8 @@ test('an RPC window delegates computer through its owner, then hands the live ta
 test('an RPC window targets a remote computer through Home; the worker window can use that same desktop', async () => {
   const held = Promise.withResolvers<string>();
   const f = await desktopOwner();
+  f.config.computerLocal = false;
+  saveConfig(f.dir, f.config);
   const closeWindows = await serveWindows(f.dir, f.children, () => true, async () => {});
   const closeHome = await serveHome(f.dir, f.children, () => true, assert.fail);
   const workspace = mkdtempSync(join(root, 'desktop-'));

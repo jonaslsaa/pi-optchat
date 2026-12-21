@@ -321,7 +321,8 @@ export class Children {
     return this.computerReady;
   }
   get computerReady() {
-    return !!this.options.allowComputer && this.settings.computerUse && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
+    const { computerUse, computerLocal } = this.settings;
+    return !!this.options.allowComputer && computerUse && computerLocal && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
   }
   get computerPolicy() {
     const { computerUse, computer, computerPermissionMode } = this.settings;
@@ -488,7 +489,9 @@ export class Children {
     } finally { this.launching -= reserved; }
   }
   private checkComputer() {
-    requireComputer(this.options.allowComputer && this.settings.computerUse, this.options.builtins?.());
+    const { computerUse, computerLocal } = this.settings;
+    if (!computerLocal) throw new Error('Local computer use is turned off for this profile.');
+    requireComputer(this.options.allowComputer && computerUse, this.options.builtins?.());
   }
   /** New and resumed sessions have the same capabilities. Desktop tasks cannot delegate. */
   private async open(o: ChildSession & { computer?: boolean }) {

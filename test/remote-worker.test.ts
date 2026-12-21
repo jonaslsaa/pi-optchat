@@ -50,10 +50,11 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
   const choice = { provider: 'fixture', model: 'fixture', thinking: 'off' as const };
-  const config = { computerUse: false, computer: { ...choice, provider: 'desktop' }, computerPermissionMode: 'bounded' as const };
+  const config = { computerUse: false, computerLocal: true, computer: { ...choice, provider: 'desktop' }, computerPermissionMode: 'bounded' as const };
+  const probeLocal = t.mock.fn(async () => ({ installed: false, ready: false, os: 'linux', issue: 'No local driver.' }));
   const openHome = (parentSession = 'main') => new Children(memory, registry, () => choice, () => '',
     async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession,
-      allowComputer: true, builtins: () => ['mcp'], probeComputer: async () => ({ installed: false, ready: false, os: 'linux', issue: 'No local driver.' }),
+      allowComputer: true, builtins: () => ['mcp'], probeComputer: probeLocal,
       settings: () => ({ ...config, maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
   const open = (shutdown?: () => void) => serveWorker(workspace, workspace, registry, warn, { builtins: () => ['mcp'], probeComputer: probeDriver, noticeMs: maxAgents === 1 ? 60 : undefined, shutdown, idleMs: 200 });
@@ -88,7 +89,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
     };
     return { messages, spawn };
   };
-  return { dir, workspace, registry, choice, config, catalog, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
+  return { dir, workspace, registry, choice, config, catalog, probeLocal, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
     async restartHome(session?: string) {
       await close(); await home.close(); await memory.close();
       memory = new Memory(memoryDirectory(dir), async () => 'summary');
@@ -111,6 +112,11 @@ test('remote desktop needs both the catalog and a capable worker, never falling 
   const f = await desktop(t);
   for (const machine of [undefined, '@local']) await assert.rejects(f.home.computer({ task: 'local', machine }, f.dir), /No local driver.*lab/);
   await assert.rejects(f.home.computer({ task: 'remote', machine: 'headless' }, f.dir), /not ready.*headless/);
+  f.config.computerLocal = false;
+  const before = f.probeLocal.mock.callCount();
+  assert.equal(f.home.refreshComputer(), false);
+  for (const machine of [undefined, '@local']) await assert.rejects(f.home.computer({ task: 'local', machine }, f.dir), /turned off for this profile.*lab/);
+  assert.equal(f.probeLocal.mock.callCount(), before);
   const start = f.home.computer({ task: 'remote', machine: 'lab' }, f.dir);
   await until(() => f.connects.length);
   f.bridge(frame => { if (frame.kind === 'ready') delete frame.computer; return false; });
@@ -121,6 +127,7 @@ test('remote desktop needs both the catalog and a capable worker, never falling 
 
 test('desktop stops on Home disconnect; unrelated remote work survives, and only an explicit tell resumes it', async t => {
   const f = await desktop(t);
+  f.config.computerLocal = false;
   const disconnect = f.bridge();
   const ordinary = await f.start('hold ordinary');
   const id = await f.home.computer({ task: 'hold remote', machine: 'lab' }, f.dir);

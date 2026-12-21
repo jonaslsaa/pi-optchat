@@ -115,7 +115,8 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       builtins, probeComputer,
       get allowComputer() { return !!desktop; },
       get desktopSignal() { return desktop?.controller.signal; },
-      settings: () => ({ ...(context?.settings ?? defaults), computerUse: !!desktop,
+      // computerLocal is Home's preference. This machine is authorized by the live grant instead.
+      settings: () => ({ ...(context?.settings ?? defaults), computerUse: !!desktop, computerLocal: true,
         computer: desktop?.policy.computer, computerPermissionMode: desktop?.policy.computerPermissionMode }),
       hold: (key, texts, id, member) => outbox.hold(key, texts.length && member ? { id, parent: parent(member), text: texts.join('\n\n'), count: texts.length } : undefined),
       rootReport: (id, report, batch) => outbox.record({ ...report, parent: parent(id),

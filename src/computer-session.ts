@@ -107,7 +107,8 @@ export async function openComputerSession(o: ChildContext, profile: string, mode
       async ready(session) {
         await awaitDesktop(session, o.signal);
         o.signal?.throwIfAborted();
-        if (!o.settings().computerUse) throw new Error('Local computer use is disabled.');
+        const { computerUse, computerLocal } = o.settings();
+        if (!computerUse || !computerLocal) throw new Error('Local computer use is disabled.');
       },
     });
   } catch (error) { await release(); throw error; }

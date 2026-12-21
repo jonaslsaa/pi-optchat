@@ -722,7 +722,7 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     for (const role of ['compactor', 'subagent', 'computer'] as const) if (patch[role]) checkModel(ctx, role, patch[role]);
     applyConfig(a.dir, a.config, patch);
-    if ('computerUse' in patch || 'computer' in patch || 'computerPermissionMode' in patch) a.children.refreshComputer();
+    if ('computerUse' in patch || 'computerLocal' in patch || 'computer' in patch || 'computerPermissionMode' in patch) a.children.refreshComputer();
   };
   /** Another app's import, through the profile socket: what /optchat import does, with the app's choices instead of the pickers. */
   const importFromApp = async (ctx: ExtensionContext, action: ImportAction, text: string) => {
