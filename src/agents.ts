@@ -25,7 +25,7 @@ import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite, publishFile } from './store.ts';
 import { UsageLedger } from './usage.ts';
-import { fullChat, runLabel, runTranscript, textContent } from './transcript.ts';
+import { AGENT_OPENED_WINDOW, fullChat, runLabel, runTranscript, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
 import { result, runPage, type PageRequest } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
@@ -112,7 +112,6 @@ const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
   ? `\n\n(Started by connected window ${run.inheritedFrom}, which has ended. This agent now reports to you.)` : '';
 
 const finalAnswer = (run: RunInfo, deleted = false) => `${reportHead(run)} ${run.report}${deleted ? '' : `\n\n${fullChat(run.id)}`}`;
-const AGENT_OPENED_WINDOW = /^\[Opened by (?:Main chat|connected window [0-9a-f]{8}) agent, not the user\]\n\n/;
 
 export class Children {
   private readonly running = new Map<string, LiveRun>();
@@ -248,8 +247,18 @@ export class Children {
   private context(view: string) {
     return { view, generation: memoryGeneration(this.profileDirectory), settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
   }
-  /** Runs at work now: running, waiting for children, or stopping; not paused. */
-  get working() { return [...this.running.values()].map(live => live.info).concat(this.projected).filter(isRunning); }
+  /** Subagents at work now: running, waiting for children, or stopping; not paused. */
+  get working() { return [...this.running.values()].map(live => live.info).concat(this.projected).filter(run => !run.connected && isRunning(run)); }
+  /** Only live conversations: a saved window record can outlast its socket. */
+  get openWindows() {
+    const windows = [...this.running.values()].filter(live => live.info.connected).map(live => live.info);
+    for (const id of this.windows.keys()) {
+      const run = this.history.records.get(id);
+      if (run?.connected && !this.completingWindows.has(id)) windows.push(run);
+    }
+    if (this.remote) windows.push(...this.remote.openWindows);
+    return windows.filter(run => !run.handoff && isActiveRun(run) && run.state !== 'stopping');
+  }
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private changed() { for (const listener of this.listeners) listener(); }
   private save(info: RunInfo) { this.history.save(info); this.changed(); }
@@ -575,12 +584,13 @@ export class Children {
   connectWindow(id: string, send: (text: string) => boolean, { receives = true } = {}) {
     const entry = { send, receives };
     this.windows.set(id, entry);
+    this.changed();
     void this.cutOffUnder(id).catch(error => this.warn(`Could not tell window ${id} about its stopped subagents: ${String(error)}`));
-    return () => { if (this.windows.get(id) === entry) this.windows.delete(id); };
+    return () => { if (this.windows.get(id) === entry) { this.windows.delete(id); this.changed(); } };
   }
   /** /complete stops taking messages before the handoff turn, which can take minutes. */
   markCompleting(id: string) {
-    this.windows.delete(id);
+    if (this.windows.delete(id)) this.changed();
     this.completingWindows.add(id);
     this.inheritChildren(id);
   }
