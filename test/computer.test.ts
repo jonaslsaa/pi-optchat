@@ -48,6 +48,12 @@ test('Linux and Windows use doctor --json and fail closed on errors or a timeout
   }
 });
 
+test('a Linux display warning makes the desktop unavailable even when doctor succeeds', async () => {
+  const status = await probeComputer({ ...host, os: 'linux', check: async () => ({ ok: true, probes: [{ label: 'display server', status: 'warn' }] }) });
+  assert.equal(status.ready, false);
+  assert.match(status.issue ?? '', /DISPLAY/);
+});
+
 test('Main advertises computer only when ready and backs off between failed checks', async t => {
   let now = 0;
   t.mock.method(Date, 'now', () => now);

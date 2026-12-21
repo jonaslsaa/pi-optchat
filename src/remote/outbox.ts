@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { atomicWrite } from '../store.ts';
 import type { Event } from './protocol.ts';
 
-type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet' | 'user'> & { id?: string };
+type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet' | 'user' | 'finishedDesktop'> & { id?: string };
 type Journal = { ackedSeq: number; events: Event[]; held: Record<string, Message> };
 
 // A single unacknowledgeable report would block every later one on reconnect. Bound the encoded

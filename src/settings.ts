@@ -31,7 +31,7 @@ export const SETTINGS = {
     description: 'When a turn fills this share of the context window, it moves into memory and continues in a fresh window. 0%: off (Victor\'s recipe). OPTCHAT_REFRESH_AT overrides it.',
     applies: 'Applies from the next call and to new or resumed subagents.' },
   computerUse: { kind: 'toggle', label: 'Computer use', default: false,
-    description: 'Let Main, windows and delegating subagents start local desktop tasks when Cua Driver is ready.',
+    description: 'Let Main, windows and delegating subagents start desktop tasks when Cua Driver is ready.',
     applies: 'Applies from the next turn and to new or resumed computer tasks.' },
 } as const;
 
