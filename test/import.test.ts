@@ -60,6 +60,7 @@ test('Claude slash and shell commands stay as typed, with or without arguments, 
   const raw = '<command-message>oreo-mode</command-message>\n<command-name>/oreo-mode</command-name>\n<command-args>ship the parser fix</command-args>';
   lines(file, [
     user('compact', '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>'),
+    user('focus', '<command-name>/compact</command-name><command-args>keep examples</command-args>'),
     user('stdout', '<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>'),
     user('stderr', '<local-command-stderr>Unknown command</local-command-stderr>'),
     user('shell', '<bash-input>git status</bash-input>'),
@@ -71,11 +72,11 @@ test('Claude slash and shell commands stay as typed, with or without arguments, 
   ]);
   try {
     const parsed = await readConversation(conversation('claude', file));
-    assert.deepEqual(parsed.entries.map(e => e.text), ['/compact', '!git status', '/oreo-mode ship the parser fix', 'shipped', 'what is next?', 'the docs']);
+    assert.deepEqual(parsed.entries.map(e => e.text), ['/compact keep examples', '!git status', '/oreo-mode ship the parser fix', 'shipped', 'what is next?', 'the docs']);
     assert.doesNotMatch(JSON.stringify(parsed.entries), /command-|bash-|Compacted|Unknown command|On branch/);
     assert.equal(parsed.entries[2].receipt, `import:${createHash('sha256').update(JSON.stringify(['claude', 'conversation-1', 'skill', 'user', raw])).digest('hex')}`, 'the receipt still hashes the raw text');
     const scan = await scanLocal('claude', [dir]);
-    assert.equal(scan.conversations[0].title, '/compact', 'the title is the command as typed, not its markup');
+    assert.equal(scan.conversations[0].title, '/compact keep examples', 'the title is the command as typed, not its markup');
   } finally { removeDir(dir); }
 });
 
@@ -251,6 +252,9 @@ test('Pi / OMP imports what the user typed and the replies that ended a turn, an
     { type: 'custom_message', id: 'k3', customType: 'skill-prompt', attribution: 'user', display: true, content: 'SKILL BODY',
       details: { name: 'grill-me', path: '/skills/grill-me/SKILL.md', args: 'the plan', prompt: 'first read this, then /skill:grill-me the plan', lineCount: 3 } },
     piUser('k2', '<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\ncheck the PR'),
+    piUser('k5', '<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\ncompare this with /skill:reviewer'),
+    piUser('k6', '<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\ntell me when to use /skill:review instead of manual review'),
+    piUser('k4', '<skill name="design" location="/skills/design/SKILL.md">\nDESIGN BODY\n</skill>\n\n<skill name="review" location="/skills/review/SKILL.md">\nSKILL BODY\n</skill>\n\nfirst /skill:design then /skill:review'),
     piUser('u2', 'why are you adding redis? I just wanted the refactor'),
     piReply('a4', 'aborted', [{ type: 'text', text: 'ABORTED REPLY' }]),
     // The user rewound to a3 and typed again; the branch above stays in the file.
@@ -269,6 +273,9 @@ test('Pi / OMP imports what the user typed and the replies that ended a turn, an
       ['user', '[alternate branch]\n!git status'], ['user', '[alternate branch]\n$print(1)'],
       ['user', '[alternate branch]\n/skill:grill-me one question at a time'], ['user', '[alternate branch]\nfirst read this, then /skill:grill-me the plan'],
       ['user', '[alternate branch]\n/skill:review check the PR'],
+      ['user', '[alternate branch]\n/skill:review compare this with /skill:reviewer'],
+      ['user', '[alternate branch]\n/skill:review tell me when to use /skill:review instead of manual review'],
+      ['user', '[alternate branch]\nfirst /skill:design then /skill:review'],
       ['user', '[alternate branch]\nwhy are you adding redis? I just wanted the refactor'],
       ['user', 'do only the refactor'], ['talk', 'long answer, cut off']]);
     assert.doesNotMatch(JSON.stringify(parsed.entries),
@@ -512,6 +519,7 @@ test('Claude memories import each topic file once as a dated note, and an edited
   writeFileSync(join(alpha, 'session', 'session-memory', 'summary.md'), 'SESSION SUMMARY\n');
   const deploys = join(alpha, 'memory', 'feedback_deploys.md');
   writeFileSync(deploys, '---\nname: Deploys\ndescription: "Never deploy on \\"Fridays\\""\ntype: feedback\nmodified: 2026-03-04T05:06:07.000Z\n---\nWait until Monday.\n');
+  utimesSync(deploys, new Date(date), new Date(date)); // older than the frontmatter
   const pr = join(beta, 'memory', 'project_pr.md');
   writeFileSync(pr, '---\nname: PR status\ndescription: Tracking PR\nmetadata:\n  type: project\n---\nPR #7023 is open.\n');
   utimesSync(pr, new Date(date), new Date(date));
@@ -532,6 +540,11 @@ test('Claude memories import each topic file once as a dated note, and an edited
     writeFileSync(pr, readFileSync(pr, 'utf8').replace('is open', 'is merged'));
     const { added } = deduplicate(existing, await read());
     assert.equal(added.length, 1); assert.match(added[0].text, /PR #7023 is merged/); assert.ok(added[0].date > date, 'edited note is dated by the read, not the scan');
+    const later = new Date('2026-11-23T10:00:00.000Z');
+    writeFileSync(deploys, readFileSync(deploys, 'utf8') + 'Change approved on November 23.');
+    utimesSync(deploys, later, later);
+    assert.equal((await read())[0].date, later.toISOString(), 'edits after scanning take precedence over stale frontmatter');
+    assert.equal((await scanClaudeMemories(root)).conversations.find(c => c.file === deploys)?.date, later.toISOString());
   } finally { removeDir(root); }
 });
 
