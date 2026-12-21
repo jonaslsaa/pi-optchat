@@ -131,8 +131,9 @@ export function sessionMessages(file: string): AgentMessage[] {
   });
 }
 
-/** Top-level subagents share the same main agent across Pi sessions. Connected windows are parents, not peers. */
-export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.machine === b.machine && a.parentId === b.parentId && (a.parentId !== undefined || a.homeWindow === b.homeWindow);
+/** Top-level subagents share the same main agent across Pi sessions. Windows and desktop tasks are not ordinary peers. */
+export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && !a.computer && !b.computer
+  && a.machine === b.machine && a.parentId === b.parentId && (a.parentId !== undefined || a.homeWindow === b.homeWindow);
 
 export function requireLocal(run: RunInfo) {
   if (placement(run) === 'machine') throw new Error(`${run.id} runs on ${run.machine} and cannot be managed locally.`);
@@ -140,6 +141,7 @@ export function requireLocal(run: RunInfo) {
 
 /** Remember why a run ended before shutdown or crash recovery overwrites its state. */
 export function markForRestart(run: RunInfo) {
+  if (run.computer) return; // Never replay actions on the user's desktop after a restart.
   if (run.state === 'running' || run.state === 'waiting') run.cutOff = true;
   else if (run.state === 'paused') run.pausedOnClose = true;
 }

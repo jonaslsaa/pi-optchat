@@ -2,7 +2,8 @@ import { chmodSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
-import { HOME_SPAWN, INTERRUPTED, type Children } from './agents.ts';
+import { HOME_SPAWN, taskSchema } from './child-session.ts';
+import { INTERRUPTED, type Children } from './agents.ts';
 import { PAGE } from './core/memory.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { record } from './core/cache.ts';
@@ -18,6 +19,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
 const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing'];
+const COMPUTER_TASK = taskSchema('computer');
 const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
   offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
 }) });
@@ -48,7 +50,7 @@ export async function serveWindows(directory: string, children: Children, availa
     importer?: (action: ImportAction, selection: string) => Promise<void>;
     generateTitle?: ReturnType<typeof createWindowTitler>;
   } = {}) {
-  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines'];
+  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines', 'computer', 'computer-ready'];
   // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
   const capabilities = [...actions, 'zoom', 'handoff-meta'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
@@ -164,6 +166,15 @@ export async function serveWindows(directory: string, children: Children, availa
             if (!child) throw new Error('Send your first request to start a conversation');
             if (remote && !actions.includes(frame.action)) throw new Error('This window runs its own agent');
             if (!remote && frame.action !== 'tell-main' && actions.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
+            if (frame.action === 'computer-ready') {
+              send({ kind: 'reply', id: frame.id, text: String(children.computerReady) }); return;
+            }
+            if (frame.action === 'computer') {
+              ready();
+              const task: unknown = JSON.parse(frame.text ?? 'null');
+              if (!Value.Check(COMPUTER_TASK, task) || !frame.cwd) throw new Error('A task and a working directory are required');
+              send({ kind: 'reply', id: frame.id, text: await children.computer(task, frame.cwd, controller.signal, child) }); return;
+            }
             if (frame.action === 'spawn' || frame.action === 'spawn-machine') {
               ready();
               let tasks: unknown;
@@ -179,7 +190,7 @@ export async function serveWindows(directory: string, children: Children, availa
               let tell: unknown;
               try { tell = JSON.parse(frame.text ?? ''); } catch { tell = undefined; }
               if (!record(tell) || typeof tell.id !== 'string' || typeof tell.message !== 'string') throw new Error('An agent ID and a message are required');
-              send({ kind: 'reply', id: frame.id, text: await children.guide(child, tell.id, tell.message) }); return;
+              send({ kind: 'reply', id: frame.id, text: await children.guide(child, tell.id, tell.message, controller.signal) }); return;
             }
             // /complete has begun: from now on its subagents report to the main chat, and tell refuses guidance.
             if (frame.action === 'completing') { disconnect?.(); children.markCompleting(child); send({ kind: 'reply', id: frame.id }); return; }
