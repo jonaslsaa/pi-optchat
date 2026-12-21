@@ -172,6 +172,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         if (!opened || connection !== opened) return;
         connection = undefined; registered = false; publish();
       }, 2000);
+      if (closed) { opened.close(); return; }
       connection = opened;
     } catch (error) {
       if (required && workspace) throw new Error(`Cannot reach the worker in ${dir}. Start it before opening a window.`, { cause: error });
@@ -192,7 +193,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const register = ({ quiet = false } = {}) => syncing ??= (async () => {
     try {
       await connect();
-      if (task === undefined || completed || permanentError) return;
+      if (closed || task === undefined || completed || permanentError) return;
       if (connection && !registered) {
         try {
           const withCompleting = !!late;

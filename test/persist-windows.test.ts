@@ -321,6 +321,24 @@ test('explicit endWindow also works while a persistent window is currently live 
   } finally { childHeld.resolve('done'); await win.close(); await owner.close(); }
 });
 
+test('explicit end during a live /complete preserves the handoff being written', async () => {
+  const name = profile(), dir = profilePath(name);
+  const handoff = Promise.withResolvers<string>();
+  const owner = await rpc(name);
+  const win = await rpc(name, { connect: 'join', persist: true, hold: request => request.startsWith(HANDOFF_REQUEST) ? handoff.promise : undefined });
+  try {
+    await win.ask('Write a handoff.');
+    const id = (win.role() as Extract<Role, { role: 'window' }>).id;
+    const completing = win.ask('/complete');
+    await until(() => win.sent.some(s => s.last.startsWith(HANDOFF_REQUEST)));
+    await endWindow(dir, id);
+    handoff.resolve('Written before removal');
+    await completing;
+    await until(() => owner.sent.some(s => s.last.includes(`[${id}] Connected conversation completed.`) && s.last.includes('Written before removal')));
+    assert.equal(readRun(dir, id).state, 'completed');
+  } finally { handoff.resolve('done'); await win.close(); await owner.close(); }
+});
+
 test('quitting a persistent window during /complete with a child running ends it instead of suspending and never resurrects its ID', async () => {
   const name = profile(), dir = profilePath(name);
   const childHeld = Promise.withResolvers<string>();

@@ -1296,6 +1296,8 @@ export class Children {
     }
     if (!run.window) throw new Error(`${id} is not a connected window.`);
     if (run.handoff || !isActiveRun(run)) return undefined;
+    // A live /complete owns the ending. Its socket close still interrupts it if the writer dies.
+    if (this.completingWindows.has(id) && !queued?.reason) return undefined;
     this.completingWindows.delete(id);
     const open = this.windows.get(id);
     this.windows.delete(id);
