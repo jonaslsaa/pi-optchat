@@ -33,6 +33,7 @@ export const defaults: ProfileConfig = {
   compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
   subagent: { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high' },
   ...DEFAULT_SETTINGS,
+  get computerUse() { return DEFAULT_SETTINGS.computerUse; },
 };
 const PROFILE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 /** `home` is OptChat's data directory, `dataHome()` unless a host passes its own. */

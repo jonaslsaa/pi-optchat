@@ -40,8 +40,6 @@ export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
   tools: Map<string, { name: string; args: unknown; output?: unknown; started: number }>;
   pendingReports: string[]; pendingGuidance: Guidance[]; wake?: () => void; completion?: Promise<void>; primed?: Promise<unknown>;
-  /** A worker projects the final state before its outbox delivers the report. Wait for the latter. */
-  remoteDesktops?: Set<string>;
   /** Set by the user's interrupt: the queued guidance the run continues with once its current step is aborted; with none, it pauses. */
   interruption?: Guidance[];
   /** Guidance just handed to session.prompt(): the next user message is it, as Pi may rewrite the text (a /skill: line becomes the skill). */
@@ -229,15 +227,6 @@ export class Children {
       }
     }
     if (!isDeepStrictEqual(projection, existing)) this.save(projection);
-    if (homeWindow && run.computer) {
-      const parent = this.live(homeWindow);
-      if (parent && !parent.info.connected) {
-        if (isActiveRun(run)) (parent.remoteDesktops ??= new Set()).add(run.id);
-        else if (run.state === 'interrupted' && parent.remoteDesktops?.delete(run.id)) {
-          this.queueReports(homeWindow, [{ id: run.id, text: desktopInterrupted(run.id) }]);
-        }
-      }
-    }
     return projection;
   }
   remoteTranscriptFile(id: string) { return join(this.profileDirectory, 'runs', 'remote', `${id}.jsonl`); }
@@ -248,21 +237,10 @@ export class Children {
     this.options.usage?.backfillFile(sessionFile, run.parentSession, run.id);
     this.save({ ...run, sessionFile });
   }
-  forget(machine: string, id: string) {
-    const run = this.history.records.get(id);
-    this.history.forget(machine, id);
-    if (run?.machine === machine && run.parentId) {
-      const parent = this.live(run.parentId);
-      if (parent?.remoteDesktops?.delete(id)) parent.wake?.();
-    }
-    this.changed();
-  }
-  async remoteReport({ id, parent, text, count, quiet, user, finishedDesktop }: RemoteEvent) {
+  forget(machine: string, id: string) { this.history.forget(machine, id); this.changed(); }
+  async remoteReport({ id, parent, text, count, quiet, user }: RemoteEvent) {
     if (user) return this.memory.log('user', text, `remote:${id}`);
-    if (parent && finishedDesktop && this.live(parent)?.remoteDesktops?.delete(finishedDesktop)) {
-      return this.queueReports(parent, [{ id: finishedDesktop, text }]);
-    }
-    if (parent && this.live(parent) && await this.toParent(parent, text)) return;
+    if (parent && this.live(parent)?.info.connected && await this.toParent(parent, text)) return;
     if (parent) return this.toWindow(parent, text, count, id);
     await this.report(text, { id, count, quiet });
   }
@@ -355,9 +333,8 @@ export class Children {
       const id = randomUUID().slice(0, 8);
       if (this.history.records.has(id)) throw new Error('Run ID collision. Retry computer.');
       const context = this.context(await this.launchView(signal));
-      const parent = this.delegatingParent(parentId);
-      const depth = parent ? level(parent) + 1 : 1;
-      return remote.call(machine, { action: 'computer', task, id, parent: parentId, depth, context }, signal);
+      if (parentId && !this.delegatingParent(parentId)?.connected) throw new Error('Only Main and connected windows can target a machine.');
+      return remote.call(machine, { action: 'computer', task, id, parent: parentId, context }, signal);
     }
     try {
       const startup = this.desktopStartup(signal);
@@ -365,7 +342,7 @@ export class Children {
       if (paused) throw new Error(`Desktop in use by paused run ${paused.info.id}; tell ${paused.info.id} or stop it.`);
       return (await this.launch([task], cwd, startup, parentId, { computer: true, root })).ids[0];
     } catch (error) {
-      const targets = this.computerMachines;
+      const targets = !parentId || this.parentRun(parentId)?.connected ? this.computerMachines : [];
       if (!targets.length || signal?.aborted) throw error;
       throw new Error(`Local desktop: ${error instanceof Error ? error.message : String(error)} Ready remote desktops (machine): ${targets.join(', ')}.`);
     }
@@ -417,7 +394,7 @@ export class Children {
     if (this.closing) throw new Error('Profile is closing.');
     const view = root ? root.context.view : await this.launchView(signal);
     const parent = this.delegatingParent(parentId);
-    const depth = parent ? level(parent) + 1 : root?.depth ?? 1;
+    const depth = parent ? level(parent) + 1 : 1;
     const cancelled = () => this.closing || !!parent && (this.parentRun(parent.id)?.state !== 'running' || level(parent) + 1 !== depth);
     const { subagentLevels, maxAgents, groupReports } = this.settings;
     adoption?.plan(depth, subagentLevels);
@@ -513,7 +490,7 @@ export class Children {
       computer: pi => {
         const sync = computerTool(pi, (task, cwd, signal) => this.computer(task, cwd, signal, id));
         return () => level(this.parentRun(id) ?? o) < this.settings.subagentLevels
-          ? sync(this.computerReady, this.computerMachines) : sync(false);
+          ? sync(this.computerReady, connected ? this.computerMachines : undefined) : sync(false);
       },
       waitForSibling: async signal => {
         const live = this.running.get(id), primed = live?.primed;
@@ -638,7 +615,7 @@ export class Children {
   private async toWindow(id: string, text: string, count?: number, eventId?: string) {
     const window = this.history.records.get(id);
     if (window && placement(window) === 'window' && this.windows.get(id)?.send(text)) return;
-    await this.report(`${text}\n\n(For ${window?.connected ? 'connected window' : 'agent'} ${id}, which has ended, so it reaches you instead.)`, { count, ...(eventId && { id: eventId }) });
+    await this.report(`${text}\n\n(For connected window ${id}, which has ended, so it reaches you instead.)`, { count, ...(eventId && { id: eventId }) });
   }
   /** A mid-run message to a child's parent: false if that parent is no longer running. */
   private async toParent(parentId: string | undefined, text: string, id?: string) {
@@ -772,7 +749,7 @@ export class Children {
         const failed = last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted');
         if (!paused && !session.isStreaming && failed) live.completeQueued = false;
         // An error ends the turn, not the run: children still at work report to it and it answers them, as the main agent does.
-        if (!paused && !session.isStreaming && failed && !live.pendingGuidance.length && !live.pendingReports.length && !this.directChildren(info.id).length && !live.remoteDesktops?.size) break;
+        if (!paused && !session.isStreaming && failed && !live.pendingGuidance.length && !live.pendingReports.length && !this.directChildren(info.id).length) break;
         if (live.pendingGuidance.length) {
           transition(info, 'running'); this.save(info);
           const guidance = live.pendingGuidance.shift()!;
@@ -791,7 +768,7 @@ export class Children {
           break;
         }
         const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-        if (!children.length && !info.connected && !live.remoteDesktops?.size) break;
+        if (!children.length && !info.connected) break;
         const wake = new Promise<void>(resolve => { live.wake = resolve; });
         transition(info, 'waiting'); this.save(info);
         await Promise.race([...children, wake]); live.wake = undefined;
@@ -811,10 +788,6 @@ export class Children {
         this.inheritChildren(info.id);
       }
       const children = this.directChildren(info.id);
-      for (const id of live.remoteDesktops ?? []) {
-        const child = this.history.records.get(id);
-        if (child && isActiveRun(child) && this.remote) void this.stop(id, 'parent').catch(error => this.warn(String(error)));
-      }
       await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
       await Promise.allSettled(children.flatMap(child => child.completion ? [child.completion] : []));
       info.ended = Date.now();
@@ -1093,7 +1066,7 @@ export class Children {
     if (!text) throw new Error('Message is empty.');
     if (run.machine && this.remote && from === 'user') {
       if (run.parentId) throw new Error(`Only ${id}'s parent ${run.parentId} can resume it.`);
-      return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() });
+      return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() }, signal);
     }
     requireLocal(run);
     if (run.computer) signal = this.desktopStartup(signal);

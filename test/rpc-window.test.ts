@@ -572,7 +572,8 @@ test('an RPC window targets a remote computer through Home; the worker window ca
   const held = Promise.withResolvers<string>();
   const f = await desktopOwner();
   f.config.computerLocal = false;
-  saveConfig(f.dir, f.config);
+  // A standalone Pi joining an app-owned profile may read a different host default.
+  saveConfig(f.dir, { ...f.config, computerUse: undefined });
   const closeWindows = await serveWindows(f.dir, f.children, () => true, async () => {});
   const closeHome = await serveHome(f.dir, f.children, () => true, assert.fail);
   const workspace = mkdtempSync(join(root, 'desktop-'));
@@ -598,6 +599,7 @@ test('an RPC window targets a remote computer through Home; the worker window ca
     await until(() => window.sent.some(s => s.last.startsWith(`[${child.id}] verified remote`)));
     const remote = await rpc('display', undefined, 'rpc', true, undefined, { workerWindow: workspace });
     try {
+      assert.match(await remote.ask('CALL computer {"task":"wrong desktop","machine":"other"}') ?? '', /only use their own desktop/);
       const task = { task: 'worker window desktop', cwd: workspace };
       assert.match(await remote.ask(`CALL computer ${JSON.stringify(task)}`) ?? '', /Started:/);
       await until(() => remote.sent.some(s => s.last.includes('] Reply:') && s.last.includes(task.task)));

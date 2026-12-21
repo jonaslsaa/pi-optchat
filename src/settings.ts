@@ -32,7 +32,7 @@ export const SETTINGS = {
     applies: 'Applies from the next call and to new or resumed subagents.' },
   computerUse: { kind: 'toggle', label: 'Computer use',
     get default() { const value = process.env.OPTCHAT_COMPUTER_USE_DEFAULT; return value === '1' || value === 'true'; },
-    description: 'Let Main, windows and delegating subagents start desktop tasks when Cua Driver is ready. OPTCHAT_COMPUTER_USE_DEFAULT=1 turns it on unless set here.',
+    description: 'Let Main, windows and delegating subagents start desktop tasks when Cua Driver is ready.',
     applies: 'Applies from the next turn and to new or resumed computer tasks.' },
   computerLocal: { kind: 'toggle', label: 'Allow on this computer', default: true,
     description: 'When Computer use is on, allow access to this desktop. Turn this off to use only enabled remote desktops.',
@@ -70,4 +70,7 @@ export function readSettings(value: Record<string, unknown>): Settings {
     return [key, raw];
   })) as Settings;
 }
-export const DEFAULT_SETTINGS = readSettings({});
+export const DEFAULT_SETTINGS = {
+  ...readSettings({}),
+  get computerUse() { return SETTINGS.computerUse.default; },
+};

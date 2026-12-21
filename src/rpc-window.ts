@@ -187,6 +187,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     await register({ quiet: true });
     if (!connection || !registered) throw new Error(workspace ? 'Cannot reach the worker. Retry once it is running.'
       : 'No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
+    if (workspace && action === 'computer-machine') throw new Error('Remote windows can only use their own desktop. Omit machine.');
     if (!owns.includes(action)) throw new Error(`The ${owner} runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
     return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000, signal: owns.includes('cancel') ? signal : undefined }) ?? '';
   };
@@ -235,7 +236,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
       const hint = syncSpawn(isStringList(machines) ? machines : undefined, config);
       let ready = false, desktops: string[] = [];
-      if (!handingOff && (workspace || config.computerUse) && registered && connection && owns.includes('computer-ready')) {
+      if (!handingOff && registered && connection && owns.includes('computer-ready')) {
         try {
           const targets: unknown = JSON.parse(await connection.request('computer-ready', 'targets') ?? 'false');
           ready = targets === true || record(targets) && targets.local === true; // Older owners return a boolean.

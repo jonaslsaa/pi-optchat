@@ -38,7 +38,6 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const calls: Sent[] = [], release = new Map<string, () => void>();
   const provider = fixtureProvider(calls, request => {
     const task = request.startsWith('Ending:') && request.includes('hold summary') ? 'hold summary' : request.split('Your task:\n').at(-1)!;
-    if (task === 'coordinate desktop') return 'CALL computer {"task":"hold delegated","machine":"lab"}';
     if (task === 'drive here') return 'CALL computer {"task":"hold nested"}';
     if (task === 'fail after turn starts') return Promise.reject(new Error('fixture provider failed'));
     if (task.startsWith('hold')) return new Promise<string>(resolve => release.set(task, () => resolve(`finished ${task}`)));
@@ -155,17 +154,26 @@ test('desktop stops on Home disconnect; unrelated remote work survives, and only
   await assert.rejects(f.home.tell(id, 'try again'), /not ready/);
 });
 
-test('a delegating Home agent waits for its remote desktop and gets its report', async t => {
+test('a Home subagent cannot send a desktop task to another machine', async t => {
   const f = await desktop(t);
-  f.bridge();
-  const [parent] = await f.home.spawn([{ task: 'coordinate desktop' }], f.dir);
-  await until(() => f.release.has('hold delegated') && f.home.live(parent)?.info.state === 'waiting');
-  const [child] = f.home.history.descendants(parent);
-  assert.equal(child.depth, 2);
-  assert.equal(child.machine, 'lab');
-  f.release.get('hold delegated')!();
-  await until(() => !f.home.active);
-  assert.match(f.home.history.records.get(parent)?.report ?? '', /finished hold delegated/);
+  const [id] = await f.home.spawn([{ task: 'hold parent' }], f.dir);
+  await until(() => f.release.has('hold parent'));
+  assert.ok(!f.home.live(id)?.session.getActiveToolNames().includes('computer'));
+  await assert.rejects(f.home.computer({ task: 'wrong desktop', machine: 'lab' }, f.dir, undefined, id), /Only Main and connected windows/);
+  assert.equal(f.connects.length, 0);
+});
+
+test('withdrawing computer use cancels a desktop request still waiting for the first link', { timeout: 5000 }, async t => {
+  const f = await desktop(t);
+  for (const disable of ['profile', 'machine']) {
+    f.config.computerUse = true;
+    const before = f.connects.length;
+    const pending = assert.rejects(f.home.computer({ task: 'not started', machine: 'lab' }, f.dir), /not ready/);
+    await until(() => f.connects.length > before);
+    if (disable === 'profile') { f.config.computerUse = false; f.home.refreshComputer(); }
+    else send(f.catalog, { kind: 'machines', machines: ['lab'] });
+    await pending;
+  }
 });
 
 test('worker subagents can use their own desktop only while Home grants it', async t => {
@@ -187,10 +195,13 @@ test('cancelling a desktop launch releases the worker queue without dropping Hom
   const f = await desktop(t);
   fakeDriver(f.workspace, { stall: true });
   f.bridge();
+  await until(() => f.idle.length);
+  const initialIdle = f.idle.length;
   const abort = new AbortController();
   const start = assert.rejects(f.home.computer({ machine: 'lab', task: 'never run' }, f.dir, abort.signal), /aborted/i);
   await until(() => existsSync(join(f.workspace, 'pid')));
   abort.abort(); await start;
+  await until(() => f.idle.length > initialIdle);
   await f.start('ordinary task');
   assert.equal(f.children.history.records.size, 1);
   assert.ok(f.children.computerReady);

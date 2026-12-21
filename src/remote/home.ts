@@ -71,7 +71,11 @@ export class RemoteHome {
   }
   /** A live grant is separate from persisted Context: even a worker with a warm replica needs Home. */
   refreshComputers() {
-    const computers = this.computers;
+    const computers = this.children.computerMachines;
+    // A withdrawn target may never finish connecting. Recheck queued launches now.
+    for (const pending of this.pending.values()) {
+      if (!computers.includes(pending.machine) && usesDesktop(pending.request.operation, this.children.history.records)) pending.route();
+    }
     for (const [machine, link] of this.links) if (link.computer) {
       const policy = computers.includes(machine) ? this.children.computerPolicy : undefined;
       const grant = JSON.stringify(policy);
@@ -235,9 +239,9 @@ export class RemoteHome {
     let timeout: NodeJS.Timeout | undefined, waitingForLink = false, sent = false, replied = false, sentOn: Socket | undefined;
     const route = (socket?: Socket) => {
       if (desktop) {
-        if (sent) return reject(new Error(`Desktop connection to ${machine} was lost. Check its agents before retrying.`));
         if (this.links.get(machine)?.computer === false) return reject(new Error(`${machine} runs an older worker. Update pi-optchat and restart the worker for computer use.`));
         if (!this.children.computerMachines.includes(machine)) return reject(new Error(`Computer use is not ready on ${machine}.`));
+        if (sent) return reject(new Error(`Desktop connection to ${machine} was lost. Check its agents before retrying.`));
       }
       if (!socket && waitingForLink) return; // A failed handshake doesn't buy another offline budget.
       waitingForLink = !socket;

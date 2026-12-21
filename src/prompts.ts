@@ -181,7 +181,7 @@ Examples of the distinction:
 }
 
 export function computerHint(local: boolean, machines: string[]) {
-  const targets = machines.length ? ` Remote desktops (machine): ${JSON.stringify(machines.toSorted())}. ${local ? 'Omitting machine selects this desktop.' : 'Only remote desktops are available; select one with machine.'} Remote desktop work stops if the Home link disconnects.` : '';
+  const targets = machines.length ? ` Remote desktops (machine): ${JSON.stringify(machines.toSorted())}. ${local ? 'Omit machine or use @local for this desktop.' : 'Only remote desktops are available; select one with machine.'} Remote desktop work stops if the Home link disconnects.` : '';
   return `computer takes one task with the same fields as a spawn task, including cwd. The agent has its usual project and shell tools plus desktop and browser access. Only one task can hold each desktop across profiles. Its actions affect the user’s real apps.${targets}`;
 }
 export const COMPUTER = `You have exclusive use of the user's local desktop. Combine your usual file, shell and project tools with apps to select an app, computer to inspect and operate it, or browser for an isolated Chrome session over CDP.

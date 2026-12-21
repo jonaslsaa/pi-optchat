@@ -47,6 +47,7 @@ export function computerTool(pi: Pick<sdk.ExtensionAPI, 'registerTool' | 'getAct
         execute: async (_id, args, signal, _update, ctx) => result(`Started: ${await launch(args, ctx.cwd, signal)}. Its report will arrive automatically.`),
       });
       registered = parameters;
+      // Pi's registry refresh can reactivate allowlisted tools that were disabled for this turn.
       pi.setActiveTools(tools);
     }
     if (!registered) return '';

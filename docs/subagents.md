@@ -131,7 +131,7 @@ Subagent transcripts aren't in the summary tree, so subagents use Pi's own compa
 
 When a [machine bridge](remote-agents.md) attaches machines to the profile, Main and connected windows on Home see their names and a `machine` parameter on `spawn`. Both appear or disappear on the next turn, without restarting Pi. The choice applies to the entire batch. An unknown machine or unsupported window owner errors rather than starting the work locally. Set `cwd` for the **remote** filesystem; the worker's launch directory is the default.
 
-With Computer use enabled, `computer` on Home also takes `machine` when the bridge advertises ready desktops. This works even without a local driver. On a worker, agents and connected windows can use only that machine’s desktop. Losing the link stops its desktop tasks, including paused ones; reconnecting does not replay the request.
+With Computer use enabled, Main and connected windows on Home can also pass `machine` to `computer` when the bridge advertises ready desktops. Subagents use only their own machine’s desktop. This works even without a local driver. On a worker, agents and connected windows can use only that machine’s desktop. Losing the link stops its desktop tasks, including paused ones; reconnecting does not replay the request.
 
 Other remote subagents keep working when Home goes offline and report back on reconnect. With nesting enabled, a remote subagent can receive reports and start follow-up work on the same machine without waiting for Home.
 

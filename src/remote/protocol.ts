@@ -15,9 +15,9 @@ export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent };
 export type DesktopPolicy = Pick<ProfileConfig, 'computer' | 'computerPermissionMode'>;
 export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & DesktopPolicy & { compactor?: ModelChoice }; session: string };
 export type Root = { ids: string[]; parent?: string; context?: Context };
-export type ResolvedRoot = { ids: string[]; depth?: number; parent?: string; context: Context };
+export type ResolvedRoot = { ids: string[]; parent?: string; context: Context };
 export type Operation =
-  | { action: 'computer'; task: Task; id: string; parent?: string; depth: number; context?: Context }
+  | { action: 'computer'; task: Task; id: string; parent?: string; context?: Context }
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
   | ({ action: 'adopt'; ids: string[]; context?: Context } & ({ homeWindow: string } | { window: string; message: string }))
   | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context?: Context }
@@ -31,7 +31,7 @@ export type Request = { kind: 'request'; opId: string; operation: Operation };
 /** An adoption notice may contain results the worker detached before Main could notify its window. */
 export type Result = { text: string; held?: ChildReport[] };
 export type Reply = { kind: 'reply'; opId: string; contextHash?: string } & (Result | { error: string });
-export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean; finishedDesktop?: string };
+export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
 export type ToWorker = Request | { kind: 'pull'; id: string }
   | { kind: 'desktop'; policy?: DesktopPolicy } | { kind: 'cancel-computer'; opId: string }

@@ -119,8 +119,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       settings: () => ({ ...(context?.settings ?? defaults), computerUse: !!desktop, computerLocal: true,
         computer: desktop?.policy.computer, computerPermissionMode: desktop?.policy.computerPermissionMode }),
       hold: (key, texts, id, member) => outbox.hold(key, texts.length && member ? { id, parent: parent(member), text: texts.join('\n\n'), count: texts.length } : undefined),
-      rootReport: (id, report, batch) => outbox.record({ ...report, parent: parent(id),
-        finishedDesktop: report.id && children.history.records.get(id)?.computer ? id : undefined }, batch),
+      rootReport: (id, report, batch) => outbox.record({ ...report, parent: parent(id) }, batch),
     });
   // Never inherit desktop access from context.json. A new Home, even on the same workspace,
   // needs its own grant. Abort in-flight MCP startup as well as running and paused sessions.
@@ -159,7 +158,10 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     holds++; checkExit();
     return () => { holds--; checkExit(); };
   }
-  const idle = () => !children.active && outbox.empty;
+  // A cancelled launch can finish without ever saving a run. Home still needs the idle edge
+  // after the command to know there's no outstanding work on this link.
+  let commands = 0;
+  const idle = () => !commands && !children.active && outbox.empty;
   let lastIdle = idle();
   function activity() {
     checkExit();
@@ -181,7 +183,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       case 'computer': {
         if (!context) throw new Error('Missing worker context.');
         if (!/^[a-f0-9]{8}$/.test(op.id) || children.history.records.has(op.id)) throw new Error('Invalid or duplicate remote run ID.');
-        return children.computer(op.task, directory, signal, undefined, { context, ids: [op.id], parent: op.parent, depth: op.depth });
+        return children.computer(op.task, directory, signal, undefined, { context, ids: [op.id], parent: op.parent });
       }
       case 'spawn': {
         const effective = op.context ?? context;
@@ -287,11 +289,15 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       const run = async () => {
         const reply = await execute(dir, frame, operation => perform(operation, directory, signal));
         cancellable.delete(frame.opId);
-        send(socket, { ...reply, contextHash: currentContextHash }); activity(); disconnected();
+        send(socket, { ...reply, contextHash: currentContextHash }); disconnected();
       };
       const fail = (error: unknown) => { warn(String(error)); socket.destroy(); };
       if (frame.operation.action === 'zoom') void run().catch(fail);
-      else queue = queue.then(run).catch(fail).finally(keepAlive());
+      else {
+        const release = keepAlive();
+        commands++; activity();
+        queue = queue.then(run).catch(fail).finally(() => { commands--; release(); activity(); });
+      }
     }, warn);
   }
   const prune = setInterval(() => pruneReceipts(dir, warn), DAY).unref();
