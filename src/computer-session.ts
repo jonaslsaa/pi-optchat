@@ -6,7 +6,7 @@ import { record } from './core/cache.ts';
 import { result } from './core/tools.ts';
 import { startChild, taskSchema, type ChildContext, type Task } from './child-session.ts';
 import { shrinkToolImages } from './images.ts';
-import { lockDesktop, probeComputer } from './computer.ts';
+import { DRIVER_ENV, lockDesktop, probeComputer } from './computer.ts';
 import type { ProfileConfig } from './profiles.ts';
 import { COMPUTER, COMPUTER_HINT } from './prompts.ts';
 
@@ -90,7 +90,7 @@ export async function openComputerSession(o: ChildContext, profile: string, mode
         pi.on('session_shutdown', release);
         pi.registerMcpServer(SERVER, { command, args: ['mcp'], exposure: 'hidden', toolExposure: exposure,
           // macOS uses the shared app daemon; its policy is fixed at daemon startup.
-          env: mode && process.platform !== 'darwin' ? { CUA_DRIVER_PERMISSION_MODE: mode } : undefined,
+          env: { ...DRIVER_ENV, ...mode && process.platform !== 'darwin' && { CUA_DRIVER_PERMISSION_MODE: mode } },
         });
         // Only Cua screenshots need native click coordinates; keep the normal limits on other tools.
         pi.on('tool_result', (event, ctx) => event.toolName.startsWith(PREFIX) ? undefined : shrinkToolImages(event, ctx));

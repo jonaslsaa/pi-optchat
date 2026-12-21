@@ -641,6 +641,7 @@ test('a normal cua server is independent; a reserved namespace blocks startup ev
     configure('cua');
     fakeDriver(f.dir, { browser: false });
     const id = await f.children.computer({ task: 'bounded desktop' }, f.dir);
+    assert.equal(readFileSync(join(f.dir, 'telemetry'), 'utf8'), 'false');
     await until(() => !f.children.active);
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
     const tools = getCurrentTools(JSON.parse(f.sent[0].system)).map(tool => tool.name);

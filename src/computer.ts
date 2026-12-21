@@ -6,9 +6,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { record } from './core/cache.ts';
 import { lockProfile, ProfileBusyError } from './profiles.ts';
 
+// Opt out per process, without changing the user's standalone Cua Driver preferences.
+export const DRIVER_ENV = { CUA_DRIVER_RS_TELEMETRY_ENABLED: 'false' };
+
 function check(binary: string, args: string[], signal?: AbortSignal) {
   return new Promise<unknown>((resolve, reject) => {
-    execFile(binary, args, { signal, timeout: args[0] === 'doctor' ? 15_000 : 3_000, killSignal: 'SIGKILL', windowsHide: true }, (error, stdout, stderr) => {
+    execFile(binary, args, { env: { ...process.env, ...DRIVER_ENV }, signal, timeout: args[0] === 'doctor' ? 15_000 : 3_000, killSignal: 'SIGKILL', windowsHide: true }, (error, stdout, stderr) => {
       if (error?.killed) return reject(new Error('Cua Driver check timed out.'));
       // A missing permission can itself cause a nonzero exit. Prefer the structured response.
       if (stdout.includes('permissions_pending') || stderr.includes('permissions_pending')) return reject(new Error('permissions_pending'));
