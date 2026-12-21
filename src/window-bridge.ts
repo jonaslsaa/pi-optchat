@@ -52,7 +52,7 @@ export async function serveWindows(directory: string, children: Children, availa
   } = {}) {
   const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines', 'computer', 'computer-ready'];
   // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
-  const capabilities = [...actions, 'zoom', 'handoff-meta'].join(' ');
+  const capabilities = [...actions, 'zoom', 'handoff-meta', 'cancel'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
   removeStaleSocket(path); // A previous owner can no longer hold the profile lock.
   const ready = () => { if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready'); };
@@ -83,10 +83,17 @@ export async function serveWindows(directory: string, children: Children, availa
     // Esc, Alt+Up and stop reply once the abort has started, not when it ends, so a tool that ignores it can't hold up this window.
     // A refusal is thrown before the abort starts, so it is already settled and wins the race.
     const started = <T>(action: Promise<T>) => { track(action.then(() => {})); return Promise.race([action, undefined]); };
+    // Cancel outside the serial queue: a slow launch or resume may itself be holding the queue.
+    const cancellable = new Map<number, AbortController>();
     const send = wire(socket, frame => {
+      if (frame.kind === 'cancel') { cancellable.get(frame.id)?.abort(); return; }
       if (frame.kind !== 'request') { socket.destroy(); return; }
+      const request = frame.action === 'computer' || frame.action === 'tell' ? new AbortController() : undefined;
+      if (request) cancellable.set(frame.id, request);
+      const signal = request ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
       queue = queue.then(async () => {
         try {
+          signal.throwIfAborted();
           if (socket.destroyed || phase === 'closing' || phase === 'finished' && frame.action !== 'resume') throw new Error('Conversation is closing');
           if (frame.action === 'list-agents') {
             const agents: AttachableAgent[] = available() ? children.history.list()
@@ -171,9 +178,10 @@ export async function serveWindows(directory: string, children: Children, availa
             }
             if (frame.action === 'computer') {
               ready();
-              const task: unknown = JSON.parse(frame.text ?? 'null');
+              let task: unknown;
+              try { task = JSON.parse(frame.text ?? ''); } catch { task = undefined; }
               if (!Value.Check(COMPUTER_TASK, task) || !frame.cwd) throw new Error('A task and a working directory are required');
-              send({ kind: 'reply', id: frame.id, text: await children.computer(task, frame.cwd, controller.signal, child) }); return;
+              send({ kind: 'reply', id: frame.id, text: await children.computer(task, frame.cwd, signal, child) }); return;
             }
             if (frame.action === 'spawn' || frame.action === 'spawn-machine') {
               ready();
@@ -190,7 +198,7 @@ export async function serveWindows(directory: string, children: Children, availa
               let tell: unknown;
               try { tell = JSON.parse(frame.text ?? ''); } catch { tell = undefined; }
               if (!record(tell) || typeof tell.id !== 'string' || typeof tell.message !== 'string') throw new Error('An agent ID and a message are required');
-              send({ kind: 'reply', id: frame.id, text: await children.guide(child, tell.id, tell.message, controller.signal) }); return;
+              send({ kind: 'reply', id: frame.id, text: await children.guide(child, tell.id, tell.message, signal) }); return;
             }
             // /complete has begun: from now on its subagents report to the main chat, and tell refuses guidance.
             if (frame.action === 'completing') { disconnect?.(); children.markCompleting(child); send({ kind: 'reply', id: frame.id }); return; }
@@ -246,6 +254,7 @@ export async function serveWindows(directory: string, children: Children, availa
           }
           send({ kind: 'reply', id: frame.id });
         } catch (error) { send({ kind: 'reply', id: frame.id, error: errorText(error) }); }
+        finally { if (request) cancellable.delete(frame.id); }
       });
       track(queue);
     });

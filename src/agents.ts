@@ -9,7 +9,7 @@ import type { Api, Model } from '@earendil-works/pi-ai';
 import { batchPeers, windowHandoff, cutOffChildren, RESTARTED } from './prompts.ts';
 import type { probeComputer } from './computer.ts';
 import { computerAvailability, computerTool, requireComputer, openComputerSession } from './computer-session.ts';
-import { abortable, HOME_SPAWN, loadedBuiltins, modelsTool, openSubagentSession, SPAWN, type ChildSession, type Task } from './child-session.ts';
+import { abortable, HOME_SPAWN, modelsTool, openSubagentSession, SPAWN, type ChildSession, type Task } from './child-session.ts';
 import { memoryTools } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
 import { parseSkillBlocks } from './skills.ts';
@@ -103,6 +103,7 @@ const interruptedWith = (texts: string[]) => `${INTERRUPTED}${texts.join('\n\n')
 
 /** How far a run nests below a chat the user talks to. A connected window is such a chat, like the main one: its record says depth 1, its children are level 1 too. */
 const level = ({ depth, connected }: Pick<RunInfo, 'depth' | 'connected'>) => connected ? depth - 1 : depth;
+const desktopInterrupted = (id: string) => `Desktop task ${id} was cut off. Use tell to resume it explicitly.`;
 const survivesWindow = (run: RunInfo) => run.cutOff || run.pausedOnClose || run.state === 'running' || run.state === 'waiting' || run.state === 'paused';
 
 const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
@@ -130,13 +131,13 @@ export class Children {
   /** Aborted when Pi starts closing: see deferHandoffs(). */
   private readonly deferring = new AbortController();
   private readonly memory: ChildMemory;
-  private readonly desktopReady: () => boolean;
+  private desktopReady: () => boolean;
   constructor(memory: Memory | ChildMemory, private readonly registry: ModelRegistry,
     private readonly choice: () => ModelChoice, private readonly instructions: () => string,
     private readonly report: (text: string, options?: ReportOptions) => Promise<void>, private readonly warn: (text: string) => void,
     private readonly profileDirectory: string, private readonly options: Options = {}) {
     this.memory = childMemory(memory, profileDirectory);
-    this.desktopReady = computerAvailability(options.probeComputer);
+    this.desktopReady = computerAvailability(options.probeComputer, this.deferring.signal);
     this.history = new RunHistory(profileDirectory);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
@@ -290,6 +291,10 @@ export class Children {
   async spawn(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, connected = false) {
     return (await this.launch(tasks, cwd, signal, parentId, { connected })).ids;
   }
+  refreshComputer() {
+    this.desktopReady = computerAvailability(this.options.probeComputer, this.deferring.signal);
+    return this.computerReady;
+  }
   get computerReady() {
     return !!this.options.allowComputer && this.settings.computerUse && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
   }
@@ -297,7 +302,8 @@ export class Children {
     this.checkComputer();
     const paused = [...this.running.values()].find(({ info }) => info.computer && info.state === 'paused');
     if (paused) throw new Error(`Desktop in use by paused run ${paused.info.id}; tell ${paused.info.id} or stop it.`);
-    return (await this.launch([task], cwd, signal, parentId, { computer: true })).ids[0];
+    const startup = signal ? AbortSignal.any([this.deferring.signal, signal]) : this.deferring.signal;
+    return (await this.launch([task], cwd, startup, parentId, { computer: true })).ids[0];
   }
   private adoption(ids: string[], caller?: string, homeOwner?: string) {
     return new Adoption(this.history, ids, caller, id => {
@@ -446,7 +452,7 @@ export class Children {
       peerOrWindow: connected ? completeWindowTool(async target => this.completeSelfWindow(id, target), true) : this.peersTool(id),
       computer: pi => {
         const sync = computerTool(pi, (task, cwd, signal) => this.computer(task, cwd, signal, id));
-        return () => sync(this.computerReady && level(this.parentRun(id) ?? o) < this.settings.subagentLevels && loadedBuiltins(pi).has('mcp'));
+        return () => sync(this.computerReady && level(this.parentRun(id) ?? o) < this.settings.subagentLevels);
       },
       waitForSibling: async signal => {
         const live = this.running.get(id), primed = live?.primed;
@@ -563,8 +569,9 @@ export class Children {
   private async cutOffUnder(id: string) {
     const cut = [...this.history.records.values()].filter(run => run.parentId === id && run.cutOff);
     if (!cut.length) return;
-    const ids = cut.map(run => run.id).join(', ');
-    await this.toWindow(id, `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`);
+    const ids = cut.filter(run => !run.computer).map(run => run.id).join(', ');
+    const notice = ids && `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`;
+    await this.toWindow(id, [notice, ...cut.filter(run => run.computer).map(run => desktopInterrupted(run.id))].filter(Boolean).join('\n'));
   }
   /** A report or message for a window in its own Pi: to it while it is open, else to the main chat, saying whose it was. */
   private async toWindow(id: string, text: string, count?: number, eventId?: string) {
@@ -767,8 +774,8 @@ export class Children {
         this.dispose(session); this.running.delete(info.id);
       }
     }
-    if (info.cutOff || info.computer && live.stoppedBy === 'pi') {
-      // A stopped desktop run keeps its cut-off report, but is never restarted automatically.
+    if (info.cutOff) {
+      // Save the interruption. Startup notifies the owner instead of auto-resuming desktop work.
       if (info.state === 'stopped' && transition(info, 'interrupted')) { info.report = CUT_OFF; this.save(info); return; }
       delete info.cutOff; // It finished on its own while Pi was closing.
     }
@@ -1024,7 +1031,10 @@ export class Children {
       return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() });
     }
     requireLocal(run);
-    if (run.computer) this.checkComputer();
+    if (run.computer) {
+      this.checkComputer();
+      signal = signal ? AbortSignal.any([this.deferring.signal, signal]) : this.deferring.signal;
+    }
     if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);
     if (!['completed', 'failed', 'stopped', 'interrupted'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
     if (run.parentId !== caller) {
@@ -1048,13 +1058,16 @@ export class Children {
       const session = await this.open({ id, directory: run.cwd, depth: run.depth, connected: false, computer: run.computer, signal, model, sessionManager: manager });
       // stop() cannot see this child until it is registered, so a parent stopped meanwhile must cancel it here.
       const parent = run.parentId ? this.parentRun(run.parentId) : undefined;
-      if (this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.state))) {
-        await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
+      if (signal?.aborted || this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.state))) {
+        await this.shutdown(session); this.dispose(session);
+        signal?.throwIfAborted();
+        throw new Error('Parent or profile is stopping.');
       }
       // The finished record stays untouched (and resumable) unless the new one is saved.
       const { ended: _ended, cutOff: _cutOff, pausedOnClose: _pausedOnClose, ...rest } = run;
-      const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff).map(r => r.id);
-      const prompt = cutOffChildren(text, cut);
+      const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff);
+      const prompt = [cutOffChildren(text, cut.filter(r => !r.computer).map(r => r.id)),
+        ...cut.filter(r => r.computer).map(r => desktopInterrupted(r.id))].join('\n\n');
       const guidance: Guidance = { text: prompt, date: Date.now(), state: 'queued', from };
       const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession, guidance: [...run.guidance, guidance] };
       try {
@@ -1087,15 +1100,19 @@ export class Children {
     for (const id of cut) {
       const run = current(id);
       if (!run) continue;
-      if (run.computer) { lines.push(`Desktop task ${id} was cut off. Use tell to resume it explicitly.`); drop(run); continue; }
       // A window in its own Pi still open hears of it when it registers again.
       const window = run.parentId ? this.history.records.get(run.parentId) : undefined;
       if (window && placement(window) === 'window') continue;
       if (run.parentId) {
         // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
-        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
+        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) {
+          if (run.computer) lines.push(`Desktop task ${id} was cut off. Only its parent ${run.parentId} can resume it explicitly with tell.`);
+          else orphans.push(`${run.id} (under ${run.parentId})`);
+          drop(run);
+        }
         continue;
       }
+      if (run.computer) { lines.push(desktopInterrupted(id)); drop(run); continue; }
       try { await this.track(this.resume(id, RESTARTED)); resumed.push(id); }
       catch (error) {
         const still = current(id);

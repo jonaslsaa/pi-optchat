@@ -100,18 +100,21 @@ function parseConfig(dir: string, value: unknown): ProfileConfig {
   } catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
 }
 /** What another app may change: any setting, and the compactor, subagent or computer model. The main model follows Pi's own pick. */
-export type ConfigPatch = Partial<Omit<ProfileConfig, 'main' | 'computer'>> & { computer?: ModelChoice | null };
-/** null is the JSON patch spelling of 'inherit the subagent model'. */
+export type ConfigPatch = Partial<Omit<ProfileConfig, 'main' | 'computer' | 'computerPermissionMode'>> & {
+  computer?: ModelChoice | null; computerPermissionMode?: ComputerPermissionMode | null;
+};
+/** JSON null clears a model or permission override. Don't touch absent keys. */
 function changes(patch: ConfigPatch | Partial<ProfileConfig>): Partial<ProfileConfig> {
-  const { computer, ...rest } = patch;
-  return 'computer' in patch ? { ...rest, computer: computer ?? undefined } : rest;
+  const { computer, computerPermissionMode, ...rest } = patch;
+  return { ...rest, ...'computer' in patch && { computer: computer ?? undefined },
+    ...'computerPermissionMode' in patch && { computerPermissionMode: computerPermissionMode ?? undefined } };
 }
 /** Checks a change as the settings page would; throws the first reason it can't be used. */
 export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
   if (!record(patch)) throw new Error('A config change must be an object.');
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'main') throw new Error('The main model follows Pi: pick it there (RPC set_model), and Pi saves it to the profile.');
-    if (key === 'computer' && value === null) continue;
+    if ((key === 'computer' || key === 'computerPermissionMode') && value === null) continue;
     if (key === 'computerPermissionMode') { permissionMode(value); continue; }
     if (key === 'compactor' || key === 'subagent' || key === 'computer') {
       if (!isModelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);

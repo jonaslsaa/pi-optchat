@@ -141,7 +141,6 @@ export function requireLocal(run: RunInfo) {
 
 /** Remember why a run ended before shutdown or crash recovery overwrites its state. */
 export function markForRestart(run: RunInfo) {
-  if (run.computer) return; // Never replay actions on the user's desktop after a restart.
   if (run.state === 'running' || run.state === 'waiting') run.cutOff = true;
   else if (run.state === 'paused') run.pausedOnClose = true;
 }

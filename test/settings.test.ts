@@ -69,7 +69,9 @@ test('a config.json from before settings existed loads with the defaults, and se
     const changed = { ...loadConfig(dir), computerUse: true, computer: model, computerPermissionMode: 'bounded' as const, subagentLevels: 1, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512 };
     saveConfig(dir, changed);
     assert.deepEqual(loadConfig(dir), changed);
-    const cleared = await updateConfig(dir, { computer: null });
+    const cleared = await updateConfig(dir, { computer: null, computerPermissionMode: null });
+    assert.equal(cleared.computerPermissionMode, undefined);
+    assert.equal(loadConfig(dir).computerPermissionMode, undefined);
     assert.equal(cleared.computer, undefined);
     assert.equal(loadConfig(dir).computer, undefined);
     for (const [key, value] of [['subagentLevels', 0], ['maxAgents', -1], ['previousExchangeKB', 1.5], ['subagentLevels', '3'], ['previousExchange', 'yes'], ['summaryAcceptBytes', 511], ['maxAgents', null], ['jobs', 0], ['jobs', 65], ['computerUse', 1], ['computer', 'model'], ['computerPermissionMode', 'other']] as const) {
@@ -483,10 +485,10 @@ test('a desktop task gets Cua and the project tools, but no delegation, includin
     assert.equal(calls.length, 2);
     for (const { messages } of calls) {
       const tools = getCurrentTools(messages).map(tool => tool.name);
-      for (const name of ['date', 'zoom', 'search', 'tell_parent', 'bash', 'read', 'edit', 'write', 'extra', 'mcp__cua__apps', 'mcp__cua__browser', 'mcp__cua__computer']) {
+      for (const name of ['date', 'zoom', 'search', 'tell_parent', 'bash', 'read', 'edit', 'write', 'extra', 'mcp__optchat_cua__apps', 'mcp__optchat_cua__browser', 'mcp__optchat_cua__computer']) {
         assert.ok(tools.includes(name), `missing ${name}: ${tools}`);
       }
-      for (const name of ['spawn', 'computer', 'tell', 'models', 'peers', 'mcp__cua__recording']) assert.ok(!tools.includes(name), `unexpected ${name}`);
+      for (const name of ['spawn', 'computer', 'tell', 'models', 'peers', 'mcp__optchat_cua__recording']) assert.ok(!tools.includes(name), `unexpected ${name}`);
       const prompt = getCurrentSystemPrompt(messages);
       assert.match(prompt, /PROJECT_INSTRUCTIONS/);
       assert.match(prompt, /desktop-demo/);
@@ -511,14 +513,15 @@ test('a desktop task gets Cua and the project tools, but no delegation, includin
     children = open();
     assert.equal(children.history.records.get(cut)?.report, CUT_OFF);
     await children.resumeCutOff();
+    assert.match(reports.at(-1)!, new RegExp(`Desktop task ${cut} was cut off. Use tell to resume it explicitly.`));
     assert.equal(children.live(cut), undefined);
     assert.equal(children.history.records.get(cut)?.state, 'interrupted');
   } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
-for (const abort of [true, false]) test(`${abort ? 'aborting' : 'timing out'} MCP startup closes the process and releases the desktop`, async () => {
+for (const reason of ['abort', 'timeout', 'shutdown']) test(`MCP startup ${reason} closes the process and releases the desktop`, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-mcp-'));
-  fakeDriver(dir, undefined, true);
+  fakeDriver(dir, { stall: true });
   const { runtime } = await fixture(dir);
   const memory = new Memory(join(dir, 'memory'), async input => input.source.slice(0, 100), () => {});
   const children = new Children(memory, new ModelRegistry(runtime), () => model, () => '', async () => {}, assert.fail, dir, {
@@ -527,10 +530,11 @@ for (const abort of [true, false]) test(`${abort ? 'aborting' : 'timing out'} MC
   });
   const controller = new AbortController();
   try {
-    const rejected = assert.rejects(children.computer({ task: 'never starts' }, dir, controller.signal), abort ? /aborted/i : /did not register/);
+    const rejected = assert.rejects(children.computer({ task: 'never starts' }, dir, controller.signal), reason === 'timeout' ? /did not register/ : /aborted/i);
     await until(() => existsSync(join(dir, 'pid')));
     const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'));
-    if (abort) controller.abort();
+    if (reason === 'abort') controller.abort();
+    if (reason === 'shutdown') await children.close();
     await rejected;
     await until(() => !alive(pid));
     await (await lockDesktop('other', 'another'))();

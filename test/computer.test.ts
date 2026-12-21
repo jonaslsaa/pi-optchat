@@ -48,7 +48,9 @@ test('Linux and Windows use doctor --json and fail closed on errors or a timeout
   }
 });
 
-test('Main only advertises computer alongside its tool when enabled and ready', async () => {
+test('Main advertises computer only when ready and backs off between failed checks', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
   const names: string[] = [];
   let tools = ['zoom', 'spawn'], checks = 0;
   const pi = { registerTool(tool: { name: string }) { names.push(tool.name); }, getActiveTools: () => tools,
@@ -62,7 +64,10 @@ test('Main only advertises computer alongside its tool when enabled and ready', 
   assert.equal(sync(true), '', 'a pending check never blocks Main or duplicates the probe');
   await setImmediate();
   assert.equal(checks, 1);
-  assert.equal(sync(true), '', 'a failed check is retried on the next turn');
+  assert.equal(sync(true), '');
+  assert.equal(checks, 1, 'do not run doctor on every turn');
+  now += 30_000;
+  assert.equal(sync(true), '');
   assert.deepEqual(names, []);
   await setImmediate();
   assert.match(sync(true), /desktop/);

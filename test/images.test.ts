@@ -111,9 +111,9 @@ test(`a child resizes tool images once, keeping original coordinates and metadat
 
 test('a desktop agent receives and stores the original MCP screenshot at native click coordinates', () => withMemory(async (memory, dir) => {
   const wide = image(png(4096, 32, () => [255, 0, 0]));
-  fakeDriver(dir, wide);
+  fakeDriver(dir, { image: wide });
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
-  const calls: Sent[] = [], provider = fixtureProvider(calls, (_, role) => role === 'user' ? 'CALL mcp__cua__computer {}' : undefined);
+  const calls: Sent[] = [], provider = fixtureProvider(calls, (_, role) => role === 'user' ? 'CALL mcp__optchat_cua__computer {}' : undefined);
   runtime.registerProvider('fixture', { ...provider, models: provider.models?.map(model => ({ ...model, input: ['text', 'image'] })) });
   const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
     async () => {}, assert.fail, dir, { allowComputer: true, settings: () => ({ computerUse: true }), builtins: () => ['mcp'],

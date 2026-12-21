@@ -8,7 +8,6 @@ import { getCurrentSystemPrompt, getCurrentTools, type SystemMessage } from '@ea
 import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
-import { builtinExtensions } from '../src/child-session.ts';
 import { Memory } from '../src/memory.ts';
 import { serveWindows } from '../src/window-bridge.ts';
 import { fakeDriver, probeDriver } from './fixtures/cua.ts';
@@ -48,7 +47,7 @@ const logged = (name: string) => readdirSync(join(profilePath(name), 'main')).fl
   .map(line => { const entry: unknown = JSON.parse(line); return entry && typeof entry === 'object' && 'text' in entry ? String(entry.text) : ''; });
 
 /** An RPC session on `profile`, as a host like T3 Code starts one per thread. */
-async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { mcp?: boolean; windowTools?: ExtensionUIContext['input']; worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
+async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { windowTools?: ExtensionUIContext['input']; worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: Sent[] = [], notes: string[] = [], errors: string[] = [], roles: Role[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -56,7 +55,7 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 }, cacheWarming: 'off', retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
     appendSystemPrompt: flags.windowTools ? ['OptChat desktop: window tools v1.'] : [],
-    noExtensions: !flags.mcp, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [...builtinExtensions(flags.mcp ? ['mcp'] : []), optchat] });
+    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
   const manager = flags.sessionFile ? SessionManager.open(flags.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
   const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager,
@@ -483,8 +482,8 @@ test('a window\'s spawn starts its subagents on the owner, as their parent: thei
   } finally { release(); await window.close(); await owner.close(); }
 });
 
-async function desktopOwner(hold: Parameters<typeof fixtureProvider>[1]) {
-  const name = profile(), dir = profilePath(name);
+async function desktopOwner(hold?: Parameters<typeof fixtureProvider>[1], name = profile()) {
+  const dir = profilePath(name);
   const config = { ...loadConfig(dir), computerUse: true, subagentLevels: 2 };
   saveConfig(dir, config);
   fakeDriver(dir);
@@ -547,7 +546,7 @@ test('an RPC window delegates computer through its owner, then hands the live ta
   const held = Promise.withResolvers<string>();
   const f = await desktopOwner(request => request.endsWith('desktop work') ? held.promise : undefined);
   const close = await serveWindows(f.dir, f.children, () => true, async () => {});
-  const window = await rpc(f.name, 'join', 'rpc', true, undefined, { mcp: true });
+  const window = await rpc(f.name, 'join');
   try {
     const task = { task: 'desktop work', cwd: f.dir };
     const result = await window.ask(`CALL computer ${JSON.stringify(task)}`);
@@ -566,6 +565,98 @@ test('an RPC window delegates computer through its owner, then hands the live ta
     held.resolve('done');
     await until(() => f.reports.some(text => text.includes(child.id) && text.includes('now reports to you')));
   } finally { held.resolve('done'); await window.close(); await close(); await f.close(); }
+});
+
+test('a restarted parent gets a desktop interruption notice, never an automatic desktop resume', async () => {
+  const held = Promise.withResolvers<string>();
+  const f = await desktopOwner(request => request.endsWith('coordinate') ? 'CALL computer {"task":"desktop work"}'
+    : request.endsWith('desktop work') ? held.promise : undefined);
+  let parent: string, child: string;
+  try {
+    [parent] = await f.children.spawn([{ task: 'coordinate' }], f.dir);
+    await until(() => f.sent.some(s => s.last.endsWith('desktop work')));
+    child = f.children.history.descendants(parent)[0].id;
+    await until(() => f.children.live(parent)?.info.state === 'waiting');
+  } finally { await f.close(); held.resolve('done'); }
+  const next = await desktopOwner(undefined, f.name);
+  try {
+    await next.children.resumeCutOff();
+    await until(() => !next.children.active);
+    assert.ok(next.sent.some(s => s.last.includes(`Desktop task ${child} was cut off. Use tell to resume it explicitly.`)));
+    assert.equal(next.children.history.records.get(child)?.state, 'interrupted');
+    assert.ok(!next.reports.some(text => text.startsWith('Pi restarted') && text.includes(`Desktop task ${child}`)));
+  } finally { await next.close(); }
+});
+
+test('a reconnected RPC window hands an interrupted desktop task to Main for explicit resume', async () => {
+  const held = Promise.withResolvers<string>();
+  let owner = await desktopOwner(request => request.endsWith('desktop work') ? held.promise : undefined);
+  const serve = () => serveWindows(owner.dir, owner.children, () => true, async () => {});
+  let close = await serve();
+  const window = await rpc(owner.name, 'join');
+  try {
+    await window.ask(`CALL computer ${JSON.stringify({ task: 'desktop work', cwd: owner.dir })}`);
+    await until(() => owner.sent.some(s => s.last.endsWith('desktop work')));
+    const [task] = owner.children.history.list().filter(run => run.computer);
+    await close(); await owner.close(); held.resolve('done');
+    owner = await desktopOwner(undefined, owner.name);
+    close = await serve();
+    await owner.children.resumeCutOff();
+    assert.equal(owner.children.history.records.get(task.id)?.state, 'interrupted');
+    await window.ask('Back online');
+    await until(() => window.sent.some(s => s.messages.some(m => m.includes(`Desktop task ${task.id} was cut off`))));
+    await window.ask('/complete');
+    await until(() => !owner.children.history.records.get(task.id)?.parentId);
+    assert.match(await owner.children.tell(task.id, 'continue for Main'), /resumed/);
+    await until(() => owner.sent.some(s => s.last.includes('continue for Main')));
+  } finally { held.resolve('done'); await window.close(); await close(); await owner.close(); }
+});
+
+test('aborting an RPC computer launch cancels MCP startup without dropping the window', async () => {
+  const f = await desktopOwner();
+  fakeDriver(f.dir, { stall: true });
+  const close = await serveWindows(f.dir, f.children, () => true, async () => {});
+  const window = await rpc(f.name, 'join');
+  try {
+    const launch = window.ask(`CALL computer ${JSON.stringify({ task: 'never run', cwd: f.dir })}`);
+    await until(() => existsSync(join(f.dir, 'pid')));
+    await window.session.abort(); await launch;
+    await until(() => !f.children.active);
+    assert.deepEqual(f.sent, []);
+    assert.ok(!f.children.history.list().some(run => run.computer));
+    assert.match(await window.ask('CALL models {}') ?? '', /fixture\/fixture/);
+    assert.ok(window.roles.every(role => role.role === 'window' && role.connected));
+  } finally { await window.close(); await close(); await f.close(); }
+});
+
+test('a normal cua server is independent; a reserved namespace blocks startup even under a normalized name', async () => {
+  const f = await desktopOwner();
+  const mcp = join(f.dir, '.pi', 'mcp.json');
+  mkdirSync(join(f.dir, '.pi'), { recursive: true });
+  const configure = (name: string) => writeFileSync(mcp, JSON.stringify({ mcpServers: { [name]: { command: process.execPath, args: ['mcp'], enabled: false } } }));
+  try {
+    configure('optchat-cua');
+    await assert.rejects(f.children.computer({ task: 'reserved' }, f.dir), /optchat-cua.*mcp.json.*overrides/);
+    assert.equal(existsSync(join(f.dir, 'pid')), false);
+    configure('cua');
+    fakeDriver(f.dir, { browser: false });
+    const id = await f.children.computer({ task: 'bounded desktop' }, f.dir);
+    await until(() => !f.children.active);
+    assert.equal(f.children.history.records.get(id)?.state, 'completed');
+    const tools = getCurrentTools(JSON.parse(f.sent[0].system)).map(tool => tool.name);
+    assert.ok(tools.includes('mcp__optchat_cua__computer') && !tools.includes('mcp__optchat_cua__browser'));
+  } finally { await f.close(); }
+});
+
+test('turning computer use off during MCP startup prevents the pending task from running', async () => {
+  const f = await desktopOwner();
+  try {
+    const rejected = assert.rejects(f.children.computer({ task: 'never run' }, f.dir), /disabled/);
+    await until(() => existsSync(join(f.dir, 'pid')));
+    f.config.computerUse = false;
+    await rejected;
+    assert.deepEqual(f.sent, []);
+  } finally { await f.close(); }
 });
 
 test('Main and both kinds of connected windows advertise remote spawn only while machines are attached', async t => {

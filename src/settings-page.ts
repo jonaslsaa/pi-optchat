@@ -20,7 +20,7 @@ const show = (key: SettingKey, value: number | boolean) => {
 };
 
 interface Options {
-  profile: string; config: ProfileConfig;
+  profile: string; config: ProfileConfig; refreshComputer?: () => void;
   /** Each model with the thinking levels Pi can send it (Sonnet 5.5 has no "off"). */
   models: { name: string; thinking: readonly ThinkingLevel[] }[];
   /** The profile's directory, where a change is saved. */
@@ -114,7 +114,7 @@ class ModelStep extends Container {
 
 /** Saves a change to the profile config and applies it in memory; returns the reason if it couldn't be written. */
 function update(o: Options, patch: Partial<ProfileConfig>) {
-  try { applyConfig(o.dir, o.config, patch); }
+  try { applyConfig(o.dir, o.config, patch); if ('computerUse' in patch) o.refreshComputer?.(); }
   catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
   return undefined;
 }
