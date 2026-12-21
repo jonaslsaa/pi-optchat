@@ -503,7 +503,6 @@ async function desktopOwner(hold?: Parameters<typeof fixtureProvider>[1], name =
     allowComputer: true, settings: () => config, builtins: () => ['mcp'], probeComputer: probeDriver,
     createSession: options => createAgentSession({ ...options, modelRuntime: runtime }),
   });
-  await until(() => children.computerReady);
   return { name, dir, children, reports, sent, config, close: async () => { await children.close(); await memory.close(); } };
 }
 

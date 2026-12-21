@@ -531,7 +531,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('before_agent_start', async (event, ctx) => {
     if (active || rpcWindow) windowTools(ctx, event.systemPromptOptions.appendSystemPrompt, !!rpcWindow);
     if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn, syncComputer); return; }
-    const desktop = syncComputer(!!active?.children.computerReady, active?.children.computerMachines);
+    const desktop = syncComputer(active ? await active.children.computerForTurn() : false, active?.children.computerMachines);
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';

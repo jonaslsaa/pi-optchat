@@ -132,13 +132,13 @@ export class Children {
   /** Aborted when Pi starts closing: see deferHandoffs(). */
   private readonly deferring = new AbortController();
   private readonly memory: ChildMemory;
-  private desktopReady: () => boolean;
+  private desktop: ReturnType<typeof computerAvailability>;
   constructor(memory: Memory | ChildMemory, private readonly registry: ModelRegistry,
     private readonly choice: () => ModelChoice, private readonly instructions: () => string,
     private readonly report: (text: string, options?: ReportOptions) => Promise<void>, private readonly warn: (text: string) => void,
     private readonly profileDirectory: string, private readonly options: Options = {}) {
     this.memory = childMemory(memory, profileDirectory);
-    this.desktopReady = computerAvailability(options.probeComputer, this.deferring.signal);
+    this.desktop = computerAvailability(options.probeComputer, this.deferring.signal);
     this.history = new RunHistory(profileDirectory);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
@@ -304,12 +304,18 @@ export class Children {
   }
   refreshComputer() {
     this.remote?.refreshComputers();
-    this.desktopReady = computerAvailability(this.options.probeComputer, this.deferring.signal);
+    this.desktop = computerAvailability(this.options.probeComputer, this.deferring.signal);
     return this.computerReady;
   }
   get computerReady() {
     const { computerUse, computerLocal } = this.settings;
-    return !!this.options.allowComputer && computerUse && computerLocal && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
+    return !!this.options.allowComputer && computerUse && computerLocal && new Set(this.options.builtins?.()).has('mcp') && this.desktop.check();
+  }
+  async computerForTurn() {
+    if (this.computerReady) return true;
+    if (!this.desktop.initial) return false;
+    await this.desktop.initial;
+    return this.computerReady; // The profile or worker grant may have changed while we waited.
   }
   get computerPolicy() {
     const { computerUse, computer, computerPermissionMode } = this.settings;
@@ -498,8 +504,8 @@ export class Children {
       peerOrWindow: connected ? completeWindowTool(async target => this.completeSelfWindow(id, target), true) : this.peersTool(id),
       computer: pi => {
         const sync = computerTool(pi, (task, cwd, signal) => this.computer(task, cwd, signal, id));
-        return () => level(this.parentRun(id) ?? o) < this.settings.subagentLevels
-          ? sync(this.computerReady, connected ? this.computerMachines : undefined) : sync(false);
+        return async () => level(this.parentRun(id) ?? o) < this.settings.subagentLevels
+          ? sync(await this.computerForTurn(), connected ? this.computerMachines : undefined) : sync(false);
       },
       waitForSibling: async signal => {
         const live = this.running.get(id), primed = live?.primed;
