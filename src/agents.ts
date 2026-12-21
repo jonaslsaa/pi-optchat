@@ -922,7 +922,7 @@ export class Children {
     if (run?.machine && this.remote) {
       if (caller && caller !== run.parentId) throw new Error('You can only guide your own children.');
       if (!isActiveRun(run) && caller !== run.parentId) throw new Error(`Only its parent can resume ${id}.`);
-      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: await this.remoteContext() });
+      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: await this.remoteContext() }, signal);
     }
     if (run) requireLocal(run);
     if (!live && run && placement(run) === 'window') {
