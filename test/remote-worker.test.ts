@@ -637,10 +637,13 @@ test('finished runs zoom offline across Home restarts; resume refreshes the copy
   const f = await setup(t); f.bridge();
   const id = await f.start('first task'), copy = join(f.dir, 'runs', 'remote', `${id}.jsonl`);
   await until(() => f.home.history.records.get(id)?.sessionFile === copy);
+  const orphan = `${copy}.${randomUUID()}.part`;
+  writeFileSync(orphan, 'interrupted download');
   const first = new UsageLedger(f.dir).entries;
   assert.equal(first.length, 1);
   assert.equal(first[0].role, 'subagent'); assert.equal(first[0].session, 'main'); assert.equal(first[0].runId, id);
   await f.restartHome('next session');
+  assert.equal(existsSync(orphan), false);
   const [zoom] = memoryTools(() => f.memory, (id, page, signal) => f.home.page(id, page, signal));
   const chat = async () => textContent((await zoom.execute('', { id }, AbortSignal.timeout(1000))).content);
   assert.match(await chat(), /talk\|Reply: .*first task/s);

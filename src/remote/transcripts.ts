@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, createReadStream, fsyncSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, fsyncSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
+import { dirname } from 'node:path';
 import type { Children } from '../agents.ts';
 import { record } from '../core/cache.ts';
 import { isActiveRun, type RunInfo } from '../run-record.ts';
@@ -41,7 +42,7 @@ export class TranscriptPulls {
     pull.discarded = true;
     try {
       try { if (pull.fd !== undefined) closeSync(pull.fd); }
-      finally { rmSync(pull.part, { force: true }); }
+      finally { rmSync(pull.part, { force: true, maxRetries: 3 }); }
     } catch (error) { this.warn(`Could not discard remote transcript ${pull.run.id}: ${String(error)}`); }
   }
   drop(id: string) {
@@ -69,8 +70,13 @@ export class TranscriptPulls {
       if (pull.discarded) return;
       if (data !== undefined) {
         const bytes = Buffer.from(data, 'base64');
+        if (!bytes.length) return;
+        if (pull.fd === undefined) {
+          mkdirSync(dirname(part), { recursive: true, mode: 0o700 });
+          pull.fd = openSync(part, 'wx', 0o600);
+        }
         // One bounded write per frame: the socket cannot queue more work while the disk is behind.
-        if (bytes.length) writeFileSync(pull.fd ??= openSync(part, 'wx', 0o600), bytes);
+        writeFileSync(pull.fd, bytes);
         return;
       }
       // A delete or resume may have overtaken the transfer. Never publish an earlier finish as the new one.

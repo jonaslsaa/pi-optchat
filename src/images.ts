@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ImageContent } from '@earendil-works/pi-ai';
-import { resizeImage, type ToolResultEvent } from '@earendil-works/pi-coding-agent';
+import { formatDimensionNote, resizeImage, type ExtensionContext, type ToolResultEvent } from '@earendil-works/pi-coding-agent';
 import { isImage, ref } from './core/images.ts';
 import { isMime, type Store } from './core/store.ts';
 
@@ -12,21 +12,35 @@ const hash = (image: ImageContent) => createHash('sha256').update(image.data).di
 export const imageRef = (image: ImageContent) => ref(hash(image));
 
 /** Pi's resizer leaves small images alone and returns null if it can't decode. */
-async function shrink(image: ImageContent) {
-  const resized = await resizeImage(Buffer.from(image.data, 'base64'), image.mimeType, IMAGE_LIMITS);
-  return resized?.wasResized ? { ...image, data: resized.data, mimeType: resized.mimeType } : image;
+function shrink(image: ImageContent, limits = IMAGE_LIMITS) {
+  return resizeImage(Buffer.from(image.data, 'base64'), image.mimeType, limits);
 }
 
-/** Apply the same limits before Pi saves a child's tool result in context and on disk. */
-export async function shrinkToolImages(event: ToolResultEvent) {
-  let content: ToolResultEvent['content'] | undefined;
-  for (const [index, block] of event.content.entries()) {
-    if (!isImage(block)) continue;
-    const kept = await shrink(block);
-    if (kept !== block) (content ??= event.content.slice())[index] = kept;
+/** Pi normalizes tool results again after this hook. Fit both limits in one pass so the
+ * coordinate note describes the original screenshot, not an intermediate resize. */
+export async function shrinkToolImages(event: ToolResultEvent, ctx: ExtensionContext) {
+  if (!Array.isArray(event.content) || !event.content.some(isImage)) return;
+  const model = ctx.model?.inputLimits?.images?.resize;
+  const limits = {
+    ...IMAGE_LIMITS,
+    maxWidth: Math.min(IMAGE_LIMITS.maxWidth, model?.maxWidth ?? 2000),
+    maxHeight: Math.min(IMAGE_LIMITS.maxHeight, model?.maxHeight ?? 2000),
+    maxBytes: Math.min(IMAGE_LIMITS.maxBytes, model?.maxBytes ?? Infinity),
+  };
+  const content: ToolResultEvent['content'] = [];
+  let changed = false;
+  for (const block of event.content) {
+    const resized = isImage(block) && await shrink(block, limits);
+    if (!resized || !resized.wasResized) { content.push(block); continue; }
+    changed = true;
+    content.push({ ...block, data: resized.data, mimeType: resized.mimeType });
+    if (resized.width !== resized.originalWidth || resized.height !== resized.originalHeight) {
+      const note = formatDimensionNote(resized);
+      if (note) content.push({ type: 'text', text: note });
+    }
   }
   // Pi drops structured content when an extension replaces content alone.
-  if (content) return { content, structuredContent: event.structuredContent };
+  if (changed) return { content, structuredContent: event.structuredContent };
 }
 
 /** Keeps each image of a message's content in the store, once per distinct image, shrunk to IMAGE_LIMITS. */
@@ -35,7 +49,7 @@ export async function saveImages(store: Store, content: unknown) {
   for (const image of content.filter(isImage)) {
     const name = hash(image);
     if (await store.image(name)) continue;
-    const kept = await shrink(image);
+    const kept = await shrink(image) ?? image;
     if (isMime(kept.mimeType)) await store.putImage(name, kept.mimeType, Buffer.from(kept.data, 'base64'));
   }
 }
