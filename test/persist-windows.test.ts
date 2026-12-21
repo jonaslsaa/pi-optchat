@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -221,12 +221,13 @@ test('subagent reports arriving while a persistent window is suspended are held 
     owner = await rpc(name);
     assert.equal(readRun(dir, id).queuedReports?.length, 2);
 
-    // Reopen window: registers immediately and receives both held reports in FIFO order.
+    // Reopen window: registers immediately and receives both held reports coalesced in FIFO order in a single turn.
     win = await rpc(name, { connect: 'join', persist: true, sessionFile });
     await until(() => win.sent.some(s => s.last.includes('alpha result') && s.last.includes('beta result')));
     const combined = win.sent.find(s => s.last.includes('alpha result'))!.last;
     assert.ok(combined.indexOf(`[${child1}]`) < combined.indexOf(`[${child2}]`), 'FIFO order preserved');
-    await until(() => readRun(dir, id).queuedReports === undefined);
+    await until(() => readRun(dir, id).queuedReports === undefined && !win.session.isStreaming);
+    assert.equal(win.sent.length, 1, 'held reports coalesce into a single turn');
 
     // Restarting again once idle wakes nothing.
     await win.close();
@@ -271,10 +272,29 @@ test('explicit endWindow ends a suspended window with held reports and live chil
     stillRunning.resolve('late child output');
     await until(() => owner.sent.some(s => s.last.includes(`[${runningId}]`) && s.last.includes('late child output')));
 
-    // Reopening the old session file never resurrects the ended ID.
+    // Reopening the old session file never resurrects the ended ID, even if an entry has a far-future timestamp.
+    const lines = readFileSync(sessionFile, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+    const future = Date.now() + 86_400_000;
+    const lastEntry = lines.at(-1)!;
+    lastEntry.timestamp = new Date(future).toISOString();
+    if (lastEntry.message && typeof lastEntry.message === 'object') (lastEntry.message as Record<string, unknown>).timestamp = future;
+    writeFileSync(sessionFile, lines.map(line => JSON.stringify(line)).join('\n') + '\n');
+    const began = Date.now();
     win = await rpc(name, { connect: 'join', persist: true, sessionFile });
+    assert.ok(Date.now() - began < 5000, 'reopen must not spin on future timestamps');
     const fresh = win.role();
     assert.ok(fresh?.role === 'window' && fresh.id !== id && fresh.after !== undefined);
+    // Starting a new conversation in the same session persists `after` across its own suspend/reopen without leaking old messages.
+    const secondId = fresh.id, secondAfter = fresh.after;
+    assert.equal(await win.ask('Fresh chapter'), 'Reply: Fresh chapter');
+    await win.close();
+    win = await rpc(name, { connect: 'join', persist: true, sessionFile });
+    const reclaimed = win.role();
+    assert.ok(reclaimed?.role === 'window' && reclaimed.id === secondId && reclaimed.after === secondAfter, 'after survives reopen');
+    assert.equal(await win.ask('Chapter follow-up'), 'Reply: Chapter follow-up');
+    const ownMessages = win.sent[0].messages.filter(m => !m.includes('<chat>'));
+    assert.ok(!ownMessages.some(m => m.includes('finishes offline') || m.includes('keeps running')), 'prior ended conversation stays excluded');
+    assert.equal(readRun(dir, secondId).window?.after, secondAfter, 'owner kept restored after boundary');
   } finally { finishedWhileSuspended.resolve('done'); stillRunning.resolve('done'); await win.close(); await owner.close(); }
 });
 
@@ -291,11 +311,13 @@ test('explicit endWindow also works while a persistent window is currently live 
     await endWindow(dir, id);
     await until(() => win.role()?.role === 'window' && (win.role() as Extract<Role, { role: 'window' }>).completed === true);
     assert.equal(readRun(dir, childId).parentId, undefined, 'child transferred to Main');
+    const sessionFile = win.sessionFile;
     await win.close();
     await until(() => owner.sent.some(s => s.last.includes(`[${id}] Connected conversation interrupted`)));
     await new Promise(resolve => setTimeout(resolve, 200));
     const handoffs = logged(name).filter(text => text.startsWith(`[${id}] Connected conversation`));
     assert.equal(handoffs.length, 1, 'ended once, never double-handed off');
+    assert.ok(readFileSync(sessionFile, 'utf8').includes('"customType":"optchat-window-completed"'), 'finished event appends COMPLETED_TYPE');
   } finally { childHeld.resolve('done'); await win.close(); await owner.close(); }
 });
 
@@ -358,7 +380,7 @@ test('a persistent window is notified about a cut-off child once across multiple
     // Restart owner + window: window hears about cut-off child once.
     owner = await rpc(name);
     win = await rpc(name, { connect: 'join', persist: true, sessionFile });
-    await until(() => win.sent.some(s => s.last.includes(`subagents ${childId} were working`)));
+    await until(() => win.sent.some(s => s.last.includes(`subagents ${childId} were working`)) && !win.session.isStreaming);
     assert.equal(readRun(dir, childId).cutOff, true, 'cutOff stays true for transfer on end');
     assert.equal(readRun(dir, childId).cutOffNotified, true);
 
@@ -419,7 +441,12 @@ test('remote worker persistent window survives Pi and worker restarts, receives 
     remoteWin = await rpc(name, { workerWindow: workspace, persist: true, sessionFile });
     assert.equal((remoteWin.role() as Extract<Role, { role: 'window' }>).id, id);
     await until(() => remoteWin!.sent.some(s => s.last.includes(`[${childId}]`) && s.last.includes('remote result 99')));
-    await until(() => readRun(workspace, id).queuedReports === undefined);
+    await until(() => readRun(workspace, id).queuedReports === undefined && !remoteWin!.session.isStreaming);
+
+    // Calling endWindow on Home with a remote machine's projected window ID is refused (requireLocal).
+    await until(() => existsSync(join(dir, 'runs', 'remote', `${id}.optchat.json`)));
+    await assert.rejects(() => endWindow(dir, id), /runs on lab and cannot be managed locally/);
+    assert.equal(readRun(workspace, id).state, 'running', 'worker window untouched by rejected Home endWindow');
 
     // Suspend then explicitly end on the worker: handoff reaches Home/Main.
     await remoteWin.close();
@@ -531,4 +558,56 @@ test('abrupt socket drop (SIGKILL) suspends a persistent window without suspend 
     await until(() => owner2.sent.some(s => s.last.includes(`[${id2}] Connected conversation interrupted`)));
     assert.equal(readRun(dir2, id2).state, 'interrupted');
   } finally { await owner2.close(); }
+});
+
+test('recoverHandoffs skips a live window still writing its offline /complete handoff, and endWindow preserves a queued offline /complete', async () => {
+  // 1. Live window mid-/complete while owner starts up: recoverHandoffs must NOT prematurely kill it as disconnected.
+  const name = profile(), dir = profilePath(name);
+  const seed = await rpc(name);
+  await seed.ask('Seed.');
+  await seed.close();
+
+  const unlock = await lockProfile(dir, `${name} · PID 1 · elsewhere`);
+  const handoffHeld = Promise.withResolvers<string>();
+  const win = await rpc(name, { persist: true, hold: request => request.startsWith(HANDOFF_REQUEST) ? handoffHeld.promise : undefined });
+  let owner: Awaited<ReturnType<typeof rpc>> | undefined;
+  try {
+    await win.ask('Live offline complete.');
+    const id = (win.role() as Extract<Role, { role: 'window' }>).id;
+    const completing = win.ask('/complete');
+    await until(() => win.sent.some(s => s.last.startsWith(HANDOFF_REQUEST)));
+    await unlock();
+
+    // Owner starts while `win` (process.pid, alive!) is still mid-/complete with completing:true in remote-windows/.
+    owner = await rpc(name);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.ok(!owner.sent.some(s => s.last.includes('Connected conversation interrupted')), 'live mid-/complete window was not killed on owner startup');
+
+    // Window finishes writing its own /complete handoff and delivers it cleanly.
+    handoffHeld.resolve('Offline handoff written cleanly');
+    await completing;
+    await until(() => owner!.sent.some(s => s.last.includes(`[${id}] Connected conversation completed.`) && s.last.includes('Offline handoff written cleanly')));
+    assert.equal(readRun(dir, id).state, 'completed');
+  } finally { handoffHeld.resolve('done'); await win.close(); await owner?.close(); }
+
+  // 2. Existing registered window queues an offline /complete handoff; calling endWindow preserves that handoff instead of discarding it.
+  const name2 = profile(), dir2 = profilePath(name2);
+  let owner2 = await rpc(name2);
+  const w2 = await rpc(name2, { connect: 'join', persist: true });
+  try {
+    await w2.ask('Registered then offline complete.');
+    const id2 = (w2.role() as Extract<Role, { role: 'window' }>).id;
+    const savedRun = readRun(dir2, id2);
+    await w2.close();
+    // Simulate offline /complete queued on disk before endWindow runs on the already-known run.
+    const queueDir = join(dir2, 'remote-windows');
+    mkdirSync(queueDir, { recursive: true });
+    writeFileSync(join(queueDir, `${id2}.json`), JSON.stringify({
+      id: id2, task: savedRun.task, cwd: savedRun.cwd, model: savedRun.model, thinking: savedRun.thinking,
+      pid: process.pid, session: savedRun.window?.session, persistent: true, reason: 'complete', text: 'Preserved offline summary',
+    }));
+    await endWindow(dir2, id2);
+    await until(() => owner2.sent.some(s => s.last.includes(`[${id2}] Connected conversation completed.`) && s.last.includes('Preserved offline summary')));
+    assert.equal(readRun(dir2, id2).state, 'completed');
+  } finally { await w2.close(); await owner2.close(); }
 });

@@ -51,7 +51,7 @@ export interface RunInfo {
   /** `from` is missing on runs saved before senders were recorded. `sent`: what Pi queued, when it rewrote `text` (a `/skill:` line becomes the skill itself). */
   guidance: Guidance[];
 }
-export type QueuedWindowReport = { text: string; id?: string; count?: number };
+export type QueuedWindowReport = { text: string; id?: string };
 export type Guidance = { text: string; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
 export function isRun(value: unknown): value is RunInfo {
   return record(value) && ['id', 'task', 'cwd', 'model', 'thinking', 'parentSession'].every(k => typeof value[k] === 'string')
@@ -77,7 +77,7 @@ export function isRun(value: unknown): value is RunInfo {
       && (value.window.persistent === undefined || typeof value.window.persistent === 'boolean')
       && (value.window.completing === undefined || typeof value.window.completing === 'boolean'))
     && (value.queuedReports === undefined || Array.isArray(value.queuedReports) && value.queuedReports.every(r => record(r) && typeof r.text === 'string'
-      && (r.id === undefined || typeof r.id === 'string') && (r.count === undefined || typeof r.count === 'number')))
+      && (r.id === undefined || typeof r.id === 'string')))
     && (value.handoff === undefined || record(value.handoff) && isFinishReason(value.handoff.reason)
       && (value.handoff.text === undefined || typeof value.handoff.text === 'string')
       && (value.handoff.delivered === undefined || typeof value.handoff.delivered === 'boolean')

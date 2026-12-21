@@ -637,12 +637,23 @@ export class Children {
     this.live(child.id)?.batch?.journal(this.options.hold);
   }
   private drainQueuedReports(run: RunInfo, send: (text: string) => boolean) {
-    if (!run.queuedReports?.length) return true;
+    const queue = run.queuedReports;
+    if (!queue?.length) return true;
+    // Batch held reports into one frame per bounded chunk so reconnect delivers them FIFO in a single turn across OSes.
+    const limit = 256_000;
     let sent = 0;
-    while (sent < run.queuedReports.length && send(run.queuedReports[sent].text)) sent++;
+    while (sent < queue.length) {
+      let end = sent + 1, size = queue[sent].text.length;
+      while (end < queue.length && size + 2 + queue[end].text.length <= limit) {
+        size += 2 + queue[end].text.length;
+        end++;
+      }
+      if (!send(queue.slice(sent, end).map(r => r.text).join('\n\n'))) break;
+      sent = end;
+    }
     if (sent > 0) {
-      run.queuedReports.splice(0, sent);
-      if (!run.queuedReports.length) delete run.queuedReports;
+      queue.splice(0, sent);
+      if (!queue.length) delete run.queuedReports;
       this.save(run);
     }
     return !run.queuedReports?.length;
@@ -673,7 +684,7 @@ export class Children {
       if (target && this.drainQueuedReports(window, target.send) && target.send(text)) return;
       if (this.isSuspendedPersistent(window)) {
         if (eventId && window.queuedReports?.some(r => r.id === eventId)) return;
-        (window.queuedReports ??= []).push({ text, ...(eventId ? { id: eventId } : {}), ...(count !== undefined ? { count } : {}) });
+        (window.queuedReports ??= []).push({ text, ...(eventId ? { id: eventId } : {}) });
         this.save(window);
         return;
       }
@@ -1275,9 +1286,9 @@ export class Children {
    * immediately and returning the background handoff delivery promise (undefined when already ended or never registered). */
   endWindow(id: string): Promise<void> | undefined {
     let run = this.history.records.get(id);
-    let queued: ReturnType<typeof queuedWindows>[number] | undefined;
+    if (run) requireLocal(run);
+    const queued = queuedWindows(this.profileDirectory).find(w => w.id === id);
     if (!run) {
-      queued = queuedWindows(this.profileDirectory).find(w => w.id === id);
       if (!queued) return undefined;
       this.registerWindow(queued);
       run = this.history.records.get(id);
@@ -1323,7 +1334,7 @@ export class Children {
     const pending: { id: string; run: RunInfo; written: RemoteHandoff }[] = [];
     const suspendedNew: RemoteWindow[] = [];
     for (const window of queuedWindows(this.profileDirectory)) {
-      if (!window.reason && !window.completing && alive(window.pid)) continue;
+      if (!window.reason && alive(window.pid)) continue;
       const known = this.history.records.get(window.id);
       if (known && placement(known) === 'machine') continue;
       // A persistent window that closed or crashed without `/complete` or an explicit end is suspended, not ended.

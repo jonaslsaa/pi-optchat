@@ -94,14 +94,22 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         && (i > savedIndex || record(entry.details) && entry.details.window === savedId));
       if (handoffStarted || windowEnded(dir, savedId)) {
         // Never resurrect a conversation whose /complete or explicit end already ran, even if Pi died before writing COMPLETED_TYPE.
-        const lastTs = activeBranch.reduce((max, entry) => Math.max(max, entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)), 0);
+        const lastTs = activeBranch.reduce((max, entry) => {
+          const ts = entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
+          return Number.isFinite(ts) ? Math.max(max, ts) : max;
+        }, 0);
         if (lastTs > 0) {
-          while (Date.now() <= lastTs) await new Promise(resolve => setTimeout(resolve, 1));
+          const now = Date.now();
+          // Bounded step past a same-millisecond entry; never spin on clock-skewed future timestamps.
+          if (lastTs >= now && lastTs - now < 50) await new Promise(resolve => setTimeout(resolve, lastTs - now + 2));
           after = Date.now();
         }
       } else {
         id = savedId;
-        const firstUser = activeBranch.find(entry => entry.type === 'message' && entry.message.role === 'user');
+        if (typeof savedData?.after === 'number' && Number.isFinite(savedData.after)) {
+          after = after !== undefined ? Math.max(after, savedData.after) : savedData.after;
+        }
+        const firstUser = activeBranch.slice(savedIndex + 1).find(entry => entry.type === 'message' && entry.message.role === 'user');
         task = typeof savedData?.task === 'string' && savedData.task ? savedData.task
           : firstUser?.type === 'message' && firstUser.message.role === 'user' ? textContent(firstUser.message.content)
           : typeof savedData?.task === 'string' ? savedData.task : undefined;
@@ -151,7 +159,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       // Its subagents' reports and messages, which its agent takes as the main agent takes reports.
       opened = await connectWindow(dir, event => {
         if (event.name === 'finished') {
-          if (!closed) { completed = true; clearInterval(reconnect); connection?.close(); publish(); }
+          if (!closed) {
+            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
+            clearInterval(reconnect); connection?.close(); publish();
+          }
           return;
         }
         if (event.name !== 'message' || closed) return;
@@ -191,7 +202,12 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           if (queued) { unqueueWindow(dir, id); queued = false; }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          if (/is already (?:ending or ended|a run)/.test(message)) { permanentError = true; clearInterval(reconnect); }
+          if (/is already ending or ended/.test(message)) {
+            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
+            permanentError = true; clearInterval(reconnect); connection?.close();
+          } else if (/is already a run/.test(message)) {
+            permanentError = true; clearInterval(reconnect);
+          }
           if (!quiet) ctx.ui.notify(`OptChat could not register this window with the ${owner}: ${message}`, 'warning');
         }
       }
@@ -284,7 +300,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     },
     async beforeRun(event: BeforeAgentStartEvent, syncSpawn: ReturnType<typeof registerSpawn>, syncComputer: (local: boolean, machines?: string[]) => string) {
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
-      if (persistent && !recorded) { pi.appendEntry(WINDOW_TYPE, { id, task }); recorded = true; }
+      if (persistent && !recorded) { pi.appendEntry(WINDOW_TYPE, { id, task, ...(after !== undefined ? { after } : {}) }); recorded = true; }
       if (!handingOff) {
         config = memory.settings();
         const fresh = await memory.view();
