@@ -9,7 +9,7 @@ If you open the same profile in a second terminal, Pi offers to connect it to th
 - Your first message starts a subagent in the second window's working directory. Later messages continue the same conversation.
 - The window looks like a normal Pi chat: replies, tool calls with their output and running time, the working spinner, and reports from the subagent's own agents in the dark box. Ctrl+O expands tool output.
 - Messages you send while the agent works show under the spinner until it reads them, as in Pi. At the editor, Esc interrupts the agent (it goes on with any queued messages, or waits for your next one) and Alt+Up (Alt+Q on Windows) takes the newest queued message back to edit. Both follow your Pi keybindings.
-- The subagent runs inside the original process, which stays the only writer of memory. It appears in the original window's inspector and takes one of the profile's active agent slots (Max active agents, 8 by default). While it is open, the original window can't switch profile or import.
+- The subagent runs inside the original process, which stays the only writer of memory. It appears in the original window's inspector and takes one of the profile's active agent slots (Max active agents, 8 by default). It can start subagents of its own, which count as the main chat's do (see Subagent levels). When the conversation ends, its subagents still at work are stopped, and the handoff names them. While it is open, the original window can't switch profile or import.
 - The main agent is told when the conversation starts, on its next turn: the start costs it no turn of its own. The handoff does wake it. Use `/tell-main <message>` to message it yourself; the subagent can use `tell_parent`, and the main agent replies with `tell`. Routine turns don't wake the main agent.
 - Text only. For images, give the agent a file path.
 - The connection is a local socket restricted to your OS user. No daemon or server. On Windows it is a machine-wide named pipe without file permissions, so it has no such restriction (see [storage.md](storage.md#windows-differences)).
@@ -54,11 +54,16 @@ In RPC and SDK hosts that create sessions themselves (Pi Web), send `/optchat pr
 
 ### RPC hosts: the OptChat app and T3 Code
 
+For an RPC window on another machine, see [the worker launch and lifetime contract](remote-agents.md#connected-windows).
+
 Hosts that drive Pi over RPC start one `pi --mode rpc` process per thread or window. The first one to open a profile owns it. Every later one on the same profile becomes a **connected window**, with its agent in its own process:
 
 - Pi's own agent loop answers there, so the host shows everything as usual, and its tools, approvals and MCP stay its own.
 - Each request comes with the profile's memory view, read from disk at the start of the run, plus `zoom`, `search` and `date` on it. The view stays where it was while it doesn't change, so the rest of the conversation is read from the prompt cache. The window never writes the profile's memory and never takes its lock; its conversation reaches memory only as the handoff. Pi's own compaction keeps a long window in bounds.
-- It can't delegate: `spawn`, `tell` and `models` are off there. `/tell-main <message>` reaches the main agent.
+- It delegates as the main chat does: `spawn`, `tell` and `models` run on the owner, which starts the subagents with the window as their parent, so they show on its Agents page and count against the profile's limits. Their reports and `tell_parent` messages reach the window's agent. With no owner reachable, or an owner on an older pi-optchat, `spawn` fails and says why.
+- When `/complete` begins or the window closes, the main chat takes over its unfinished subagents, including paused ones and work on other machines. They keep their own children and report groups. The handoff names them, and the main agent can guide, resume or adopt them. Already finished work stays under the original window.
+- If the owner restarts while subagents work, the window is told which ones stopped when it registers again. Its `tell` resumes them. If the window has ended, they follow the main chat's usual restart recovery instead.
+- `/tell-main <message>` reaches the main agent, and so does the window's agent with `tell_main` (when you ask it to, or for a question or finding the main agent needs now); the main agent reads that as a "Connected agent message", not as yours (an owner on pi-optchat 0.12.3 or older labels it as yours), and can reply with `tell` while the window is connected (a window on pi-optchat 0.12.6 or older won't advertise support and `tell` refuses it until it updates and restarts). The main chat has no `tell_main`.
 - `/complete` ends it: the window writes its handoff as one more turn of its own (as above), and the owner logs it. A prompt after that starts a new connected conversation in the same session, with a new ID and without the completed one in its context or handoff, also when the host resumes that session later. A window that closes without `/complete` (a new session, the host stopping it, a crash or a hard kill) is handed off by the owner's compactor from the window's Pi transcript, marked **interrupted**. The owner keeps a copy of that transcript in the profile, so `zoom("<id>")` works after the host deletes the thread.
 - If no owner is reachable (none is open, or a `pi -p` run holds the profile), the window still works from the memory on disk, and its handoff waits in the profile's `remote-windows/` for the next Pi that opens it. A window checks for an owner every 5 seconds and registers with one that opens or restarts, which then hands it off when it ends, so a window killed later is not lost.
 - Opening a window sends the main agent nothing. Its first message tells the main agent on its next turn, as in a terminal window. A window in its own process can't be deleted from the owner's Agents page while it runs.
@@ -91,3 +96,12 @@ If the profile is open in another Pi, `pi -p` joins it like a connected window: 
 
 - A failed join exits non-zero.
 - A profile held by another `pi -p` (or JSON-mode) run can't be joined, since that run exits after its own prompt. Once it exits, `auto` opens the profile itself; `join` still fails, as no Pi has it open.
+
+
+## Asking for a window
+
+In the OptChat app, `open_window` opens a separate conversation for the user, unlike `spawn`, which delegates work to a background agent. Main and connected windows can open one. It always belongs to Main. Without a `prompt` it stays empty; otherwise the opening message names the agent that sent it. The `title`, `cwd`, `model` (`provider/id`), `thinking` and `machine` are optional. On the same machine, model, thinking and folder carry over. On another machine, its own Pi defaults apply unless a model or thinking level is specified. Use `@local` to return from a remote machine.
+
+`complete_window` hands a conversation to Main when the user wants to wrap up. Main names the window by `id`; a connected window completes only itself. In the terminal this works for connected conversations run by the profile owner, not attached background agents. If Main is running in a terminal and a desktop window joins it, that terminal cannot request Complete from the app. Ask the app window itself or use its Complete button. A busy window finishes its turn before the handoff; a queue acknowledgement is not a completed handoff.
+
+The app advertises support with `OptChat desktop: window tools v1.` in its RPC addendum. It intercepts `input` requests named `optchat.window` (JSON placeholder with `action: open` or `complete` and the tool arguments) and answers with a status or `Error: …`. Other RPC hosts need not implement this and receive no such requests. The terminal doesn't open new tabs.
