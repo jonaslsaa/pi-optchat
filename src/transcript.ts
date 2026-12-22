@@ -1,20 +1,27 @@
-import { createHash } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { getCurrentSystemMessage, type SystemMessage } from '@earendil-works/pi-ai';
 import { cap, flat, isView, type Memory } from './core/memory.ts';
-import { completedExchange, logMessage as log, TASK_HEADER, textContent as text, withView } from './core/messages.ts';
+import { completedExchange, logMessage as log, splitChildTask, textContent as text, withView } from './core/messages.ts';
+import { parseSkillBlocks } from './skill-tokens.ts';
 import { AT_WORK } from './core/prompts.ts';
 import { record } from './core/cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
+import { REPORT_RECEIPT } from './pending-reports.ts';
+import { isActiveRun, type RunInfo } from './run-record.ts';
 import { imageRef } from './images.ts';
 
 export const RUN_BOUNDARY = 'optchat.run';
+/** Sent on the wire and in Pi sessions for main-agent guidance delivered to connected windows. */
+export const MAIN_GUIDANCE = '[Main agent guidance]\n';
 /** Subagent traffic to the main agent: a custom message on screen, a plain user message to the model, `work` in memory. */
 export const REPORT_TYPE = 'optchat-report';
-export const REPORT_RECEIPT = 'report:';
-/** A report's receipt in memory: it marks the entry as `work` and keeps a restart from delivering the report twice. */
-export const reportReceipt = (text: string) => REPORT_RECEIPT + createHash('sha256').update(text).digest('hex');
+/** The closing message that asks a remote window for its handoff (`windowHandoff`). */
+export const HANDOFF_TYPE = 'optchat-handoff-request';
+/** Records a persistent RPC window's durable run ID and opening task in its Pi session, so reopens keep the same conversation identity. */
+export const WINDOW_TYPE = 'optchat-window';
+/** Marks where a remote window's conversation completed in its Pi session (see `RunInfo.window.after`). */
+export const COMPLETED_TYPE = 'optchat-window-completed';
 
 /** A message's text, its images named by `imageRef` unless `images` is false. */
 export const textContent = (content: unknown, images = true) => text(content, images ? imageRef : undefined);
@@ -96,7 +103,6 @@ function latestExchange(branch: readonly SessionEntry[]) {
 /** Ends every subagent report, so the parent knows it can check the report against what the child did. */
 export const fullChat = (id: string) => `Full chat: zoom("${id}")`;
 export const withoutFullChat = (text: string) => text.replace(/\n\nFull chat: zoom\("[\w-]+"\)$/gm, '');
-const TASK = `\n</chat>${TASK_HEADER}`;
 /** Tool calls and results keep their head and tail in the overview. */
 export const RUN_ITEM_PAGE = 1_000;
 interface TranscriptLine { kind: 'user' | 'talk' | 'tool' | 'echo'; text: string; item?: number }
@@ -106,9 +112,9 @@ function* transcriptLines(messages: readonly AgentMessage[]): Generator<Transcri
   let item = 0;
   for (const message of messages) {
     if (message.role === 'user') {
-      // Only the task prompt holds the memory view: core's childInput({ view, task }) (src/agents.ts), the view, TASK_HEADER and the task.
-      const text = textContent(message.content, false), at = text.indexOf(TASK);
-      yield { kind: 'user', text: message === task && isView(text) && at >= 0 ? text.slice(at + '\n</chat>\n\n'.length) : text };
+      const text = textContent(message.content, false);
+      const input = message === task && isView(text) ? splitChildTask(text) : undefined;
+      yield { kind: 'user', text: input?.withHeader ?? text };
     } else if (message.role === 'toolResult') {
       yield { kind: 'echo', text: `${message.toolName}: ${textContent(message.content, false)}`, item: ++item };
     } else if (message.role === 'assistant') {
@@ -122,7 +128,11 @@ function* transcriptLines(messages: readonly AgentMessage[]): Generator<Transcri
   }
 }
 /** The usual clipped overview, with an explicit read call where a tool item's middle was omitted. */
-export function runTranscript(messages: readonly AgentMessage[], id?: string) {
+export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo | string) {
+  if (!messages.length && run && typeof run !== 'string' && !isActiveRun(run)) {
+    return `No conversation was recorded. Run status: ${run.state}.${run.report ? `\nReport: ${run.report}` : ''}`;
+  }
+  const id = typeof run === 'string' ? run : run?.id;
   const lines: string[] = [];
   for (const { kind, text, item } of transcriptLines(messages)) {
     const more = item && text.length > RUN_ITEM_PAGE ? id === undefined ? `\n[full text: item ${item}]`
@@ -133,20 +143,28 @@ export function runTranscript(messages: readonly AgentMessage[], id?: string) {
 }
 /** One original tool call or result; the caller pages it before returning it to the model. */
 export function runTranscriptItem(messages: readonly AgentMessage[], item: number) {
-  if (!Number.isSafeInteger(item) || item < 1) throw new Error('item must be a positive integer from the run transcript.');
   for (const line of transcriptLines(messages)) if (line.item === item) return `${line.kind}|${line.text}`;
   throw new Error(`No tool item ${item} in this run. Read its transcript for available items.`);
 }
 
-/** The status line naming running agents by id and the first words of their title or task; none while nothing runs. */
-export function atWork(runs: readonly { id: string; task: string; title?: string }[]) {
-  if (!runs.length) return undefined;
-  return AT_WORK + runs.map(({ id, task, title }) => {
-    const words = flat(title ?? task).replaceAll('"', "'").split(/\s+/).filter(Boolean), start = words.slice(0, 6).join(' ');
-    // Six words, but never more than 60 characters: a task can be one long word.
-    const preview = [...start].slice(0, 60).join('');
-    return `${id} "${preview}${words.length > 6 || preview.length < start.length ? '…' : ''}"`;
-  }).join(', ') + '.';
+type RunLabel = { id: string; task: string; title?: string };
+/** A short, quoted label for the main status line and sibling lists. */
+export function runLabel({ id, task, title }: RunLabel) {
+  const words = flat(title ?? task).replaceAll('"', "'").split(/\s+/).filter(Boolean), start = words.slice(0, 6).join(' ');
+  // Six words, but never more than 60 characters: a task can be one long word.
+  const preview = [...start].slice(0, 60).join('');
+  return `${id} "${preview}${words.length > 6 || preview.length < start.length ? '…' : ''}"`;
+}
+export const AGENT_OPENED_WINDOW = /^\[Opened by (?:Main chat|connected window [0-9a-f]{8}) agent, not the user\]\n\n/;
+function windowLabel({ id, task, title }: RunLabel) {
+  return runLabel({ id, task: title ?? (parseSkillBlocks(task)?.body ?? task).replace(AGENT_OPENED_WINDOW, '') });
+}
+/** Open windows may be idle. Keep them distinct from the agents whose reports are due. */
+export function atWork(runs: readonly RunLabel[], windows: readonly RunLabel[] = []) {
+  const parts = [];
+  if (runs.length) parts.push(`Agents at work now: ${runs.map(runLabel).join(', ')}.`);
+  if (windows.length) parts.push(`Open connected windows: ${windows.map(windowLabel).join(', ')}.`);
+  return parts.length ? AT_WORK + parts.join(' ') : undefined;
 }
 
 /** Keep one completed exchange plus the current run; all other history comes from the view.
@@ -154,11 +172,25 @@ export function atWork(runs: readonly { id: string; task: string; title?: string
  * (the user, a report, a restart note): a call that follows a tool result is the same turn, which already had it. */
 export function buildContext(canonical: AgentMessage[], run: AgentMessage[], view: string, prompt: string,
   previous: readonly AgentMessage[] = [], status?: string): AgentMessage[] {
-  const system = getCurrentSystemMessage(canonical);
-  const head: SystemMessage = { role: 'system', content: prompt, toolsAdded: system?.toolsAdded, timestamp: 0 };
+  // Keep request-time prompt/tool edits and named sections, so later extensions can still update or remove a section.
+  // Keep profile `instructions` after `project_context` and `skills` if Pi's patch replay re-inserted them later.
+  const current = getCurrentSystemMessage(canonical);
+  const head: SystemMessage = current ? orderedInstructions(current) : { role: 'system', content: prompt, timestamp: 0 };
   if (!run.some(m => m.role === 'user')) throw new Error('OptChat has no current user message; refusing to send historical context.');
   const messages = withView([...previous, ...run].filter(m => m.role !== 'system'), view);
   return [head, ...messages, ...status && messages.at(-1)?.role !== 'toolResult' ? [{ role: 'user' as const, content: [{ type: 'text' as const, text: status }], timestamp: 0 }] : []];
+}
+
+/** Pi replays removed-then-restored sections at the end, which can put `project_context` or `skills` after profile `instructions`. */
+function orderedInstructions(head: SystemMessage): SystemMessage {
+  const sections = head.sections;
+  if (!sections || !Object.hasOwn(sections, 'instructions')) return head;
+  const keys = Object.keys(sections), at = keys.indexOf('instructions');
+  const after = Math.max(keys.indexOf('project_context'), keys.indexOf('skills'));
+  if (after <= at) return head;
+  const reordered = keys.filter(name => name !== 'instructions');
+  reordered.splice(reordered.lastIndexOf(keys[after]) + 1, 0, 'instructions');
+  return { ...head, sections: Object.fromEntries(reordered.map(name => [name, sections[name]])) };
 }
 
 /** The share of the model's window the current turn's verbatim messages may fill before they move into memory (#146): the
