@@ -4,7 +4,7 @@ import fs, { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createProfile, fingerprint, listProfiles, loadConfig, memoryDirectory, profileOwner, profilePath, readImage, readMemory, readRuns, cacheShare, readUsage, selectUsage, summarizeUsage, updateConfig } from '../src/files.ts';
+import { createProfile, fingerprint, hasPendingReports, listProfiles, loadConfig, memoryDirectory, profileOwner, profilePath, readImage, readMemory, readRuns, cacheShare, readUsage, selectUsage, summarizeUsage, updateConfig } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { localDay } from '../src/store.ts';
 import { checkPatch, describeOwner, lockProfile, ProfileBusyError } from '../src/profiles.ts';
@@ -16,6 +16,19 @@ const temp = () => mkdtempSync(join(tmpdir(), 'optchat-files-'));
 const snapshot = (dir: string) => readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort().map(path => {
   const file = join(dir, path), { ino, mtimeMs } = statSync(file);
   return [path, ino, mtimeMs, statSync(file).isDirectory() ? 'dir' : readFileSync(file).toString('base64')];
+});
+
+test('the pending report probe sees even a partial batch without rewriting the journal', t => {
+  const dir = temp(), journal = join(dir, 'pending-reports.json');
+  t.after(() => removeDir(dir));
+  assert.equal(hasPendingReports(dir), false);
+  assert.deepEqual(readdirSync(dir), []);
+  writeFileSync(journal, '[]');
+  assert.equal(hasPendingReports(dir), false);
+  writeFileSync(journal, JSON.stringify([{ text: 'ready after restart', batch: 'group' }]));
+  const before = snapshot(dir);
+  assert.equal(hasPendingReports(dir), true);
+  assert.deepEqual(snapshot(dir), before);
 });
 
 test('reading a memory writes nothing, while its owner is halfway through writing a line', async () => {
@@ -171,7 +184,9 @@ test('updateConfig with no Pi on the profile writes config.json under its lock, 
     await assert.rejects(updateConfig(dir, { maxAgents: 0 }), /Max active agents must be a whole number of 1 or more/);
     assert.equal(readFileSync(file, 'utf8'), before, 'a refused change writes nothing');
     for (const [patch, reason] of [[{ groupReports: 'yes' }, /true or false/], [{ nope: 1 }, /Unknown setting: nope/], [{ main: subagent }, /main model follows Pi/],
-      [{ compactor: { provider: 'p', model: 'm', thinking: 'huge' } }, /compactor must be/], [[], /must be an object/]] as const)
+      [{ compactor: { provider: 'p', model: 'm', thinking: 'huge' } }, /compactor must be/],
+      [{ compactor: { provider: '', model: 'm', thinking: 'off' } }, /compactor must be/],
+      [{ subagent: { provider: 'p', model: '', thinking: 'off' } }, /subagent must be/], [[], /must be an object/]] as const)
       assert.throws(() => checkPatch(patch), reason);
     // Held by a Pi that takes no changes (pi -p serves no socket).
     const unlock = await lockProfile(dir, describeOwner({ profile: 'work', pid: 1, host: 'h', cwd: '/' }));
