@@ -30,18 +30,18 @@ Nothing is classified as work or personal for you.
 
 ## Cost
 
-The preview shows a rough token estimate. This is not a price quote: a big import costs about 3x that estimate in compactor input, because every message is summarized and then re-read in merges, each with the memory view as (mostly cached) context.
+The preview shows rough source tokens (each message counted up to the 100,000 characters a summarizer is sent) along with the counts of new summary nodes (`summaries`), unbuilt leaves over 512 bytes (`longLeaves`), and the unbuilt internal merges that call the compactor (`merges`): a pair whose two lines joined stay within 512 bytes is kept as it is, for free, so short messages share calls. The preview takes a compactor's line to be 512 bytes, about what it writes, and the existing tree's lines at their saved sizes. Each compactor call also sends the memory view as (mostly cached) context, so actual spend depends on caching and model pricing; retries add variance.
 
 ## What gets imported
 
-User messages and final assistant replies, word for word, with their original dates, as in Victor's recipe. Each newly imported conversation gets one note ahead of its new messages, naming its source, title, project and days; a conversation with nothing new gets none, and a memory file is already a note. The model sees an imported message as `[IMP 2026-04-08] user: …`, rendered from its origin and date rather than stored in its text, so old requests are not treated as new instructions and the text keeps its whole 512-byte line.
+User messages and final assistant replies, word for word, with their original dates, as in Victor's recipe. Each newly imported conversation gets one note ahead of its new messages, naming its source, title, project and days; a conversation with nothing new gets none, and a memory file is already a note. The model sees an imported message as `[IMP 2026-04-08] user: …` or `[IMP 2026-04-08] talk (claude): …`, rendered from its origin and date rather than stored in its text. Short messages keep their own labels. When a summary is written, OptChat adds the day or range (e.g. `[IMP 2026-04-08..2026-04-11]`) from the imported messages it covers, within the summary budget. `[+ live]` means that summary also includes messages from this chat; those dates don't enter the range.
 
 Older imports stored a `[Historical …]` header line in each message's text. Loading a profile drops it, so zoom, search and new summaries see the `[IMP <day>]` form; summaries already built keep their wording. The next import of any kind writes those messages into the new memory without their header, a quiet one-off migration. A paused import started before upgrading won't resume (its staged messages still have the header): discard it and start it again.
 
 Left out:
 
 - Tool calls and results, intermediate commentary, reasoning, subagent transcripts, replayed context, and image/audio/file bytes. Imported conversations keep a text placeholder for images.
-- The output Claude Code logs for slash and shell commands. The command itself stays as typed (`/name args` or `!command`).
+- The output Claude Code logs for slash and shell commands. The command itself stays as typed (`/name args` or `!command`), except for a bare `/compact`.
 - Claude Code's `[Request interrupted by user]` markers and the replies they cut off. A message typed to Claude Code while it was working counts as a user message.
 - The context messages Codex injects, such as the AGENTS.md instructions and the environment context.
 - The messages OMP injects (reminders, background job notices).
@@ -50,17 +50,19 @@ Left out:
 
 Also:
 
+- Claude Code task reports and messages from other agents are marked as `work`, not your words.
+- For T3 Code conversations recorded by Claude Code or Codex, imports keep your questions, quotes and comments without replaying handoffs, automatic continuations or context dumps. Explicit agent messages, delegated results and scheduled prompts count as `work`. Prompts from the CLI stay as user messages. Repetition alone never marks a prompt as scheduled.
 - Dropped text never becomes a conversation's title.
 - ChatGPT alternate branches are labelled as alternatives, and so are Pi / OMP branches left by a rewind (`[alternate branch]`).
 - A forked session adds only its new messages.
 
 ## Claude Code memories
 
-The auto-memory topic files in `~/.claude/projects/*/memory/` (not `MEMORY.md`, which only indexes them), picked by project. Each file becomes one dated note in the memory tree, not part of the prompt. An edited file comes in again as a newer note.
+The auto-memory topic files in `~/.claude/projects/*/memory/` (not `MEMORY.md`, which only indexes them), picked by project. Each file becomes one dated note in the memory tree, not part of the prompt. An edited file comes in again as a newer note. Its date is the later of `modified` in the frontmatter and the file’s modification time.
 
 ## Duplicates
 
-Re-importing skips messages already present, even if titles or paths changed. A resumed Claude Code session copies earlier messages into its own file; those copies are matched by message id and text, so they come in once, also against messages an earlier import stored. Changed source messages can appear as a separate historical version.
+Re-importing skips messages already present, even if titles or paths changed. Claude Code resumes and forks (including T3 side chats) copy earlier messages. Imports match the original message ID, block index and text, even if a fork assigns new IDs. Importing a fork alone keeps its history. Re-importing does not relabel or remove messages already in memory. Changed source messages can appear as a separate historical version.
 
 ## Pausing
 
@@ -68,7 +70,7 @@ Re-importing skips messages already present, even if titles or paths changed. A 
 
 ## From another app
 
-An app such as optchat-app imports through `pi-optchat/files` ([storage.md](storage.md#reading-profiles-from-another-app)). It scans and previews in its own process, with no Pi and no model calls, and may take conversations from several sources in one run: they land in date order, one conversation after another, as a single source's do. The Pi that owns the profile does the import itself, since it has the compactor: it reads the chosen conversations again, skips duplicates again and refuses when nothing is new, with the same rules as `/optchat import` (main agent and subagents idle, no pending reports). The app pauses, resumes and discards it there too, and reads its state from `imports/status.json` through `readImport`, also after either of them restarts. As in the terminal, the owner starts a new session when an import ends, pauses or fails, so its profile opens again on the memory it now has.
+An app such as optchat-app imports through `pi-optchat/files` ([storage.md](storage.md#reading-profiles-from-another-app)). It scans and previews in its own process, with no Pi and no model calls, and may take conversations from several sources in one run: they land in date order, one conversation after another, as a single source's do. The Pi that owns the profile does the import itself, since it has the compactor: it reads local conversations again and takes pre-parsed entries for sources on other machines, skips duplicates across the whole selection and refuses when nothing is new, with the same rules as `/optchat import` (main agent and subagents idle, no pending reports). The app pauses, resumes and discards it there too, and reads its state from `imports/status.json` through `readImport`, also after either of them restarts. As in the terminal, the owner starts a new session when an import ends, pauses or fails, so its profile opens again on the memory it now has.
 
 ## Safety
 

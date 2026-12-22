@@ -7,14 +7,14 @@ The README has the summary table. This page has the detail: what changed in each
 `src/core/prompts.ts` holds memory's prompts (the compactor's and the view doc from the recipe, the compaction task and its retry, the import note) and `src/prompts.ts` Pi's (the main agent's, the subagent instruction paragraphs, the handoff prompts), each with a comment on where it goes. Tool descriptions stay with their tools. The recipe's prompts are lightly adapted:
 
 - **Main agent.** The turn rules are the revised recipe's (2026-10-08) word for word, with three changes:
-  - its paragraph on computers is left out;
+  - its paragraph on computers is replaced by a tool hint only when enabled and ready;
   - reports start `[id] ` instead of `[Name]`;
   - two sentences are added: don't poll anything slow (CI, a deploy) yourself, hand the watching to a subagent; and a message starting `[OptChat status]` is OptChat's own note, not the user.
 - **View doc.** Keeps the original's description of the view. It drops the "No message appears in full" line (untrue with Previous exchange on) and the list of when to zoom, adds one sentence on zooming out from a message to the summaries above it, and ends with the revised recipe's rule that memory comes first and zoom is the only way through it. Where the recipe says the view's "latest word on a thing is the truth", OptChat says it replaces anything older, and adds that what was said is not always true now: a fact can start later, and a tool can show a newer state. Apps keep their own state, and a tool can show something newer than the view (#279). An A/B (~1,000 runs, Opus 5.5 and Sonnet 5.5) found no regression, memory-first lookups included.
 - **Compactor.** The revised recipe's intro, view and Compactions sections, without its turn-only sections, and with:
   - OptChat's kinds: `talk` for replies, subagent reports as `work`;
   - its value list reworded so the size limit is a ceiling rather than a target: bare approvals are recorded as the decision they made, lines don't narrate what wasn't seen yet, and a tool result is described by what its output shows rather than by a cause guessed from an exit code or an empty match. An A/B found less filler and no recall loss (#129).
-- **Compaction task and "Too long" retry.** The recipe's, verbatim, with a 512-dash ruler for the size.
+- **Compaction task and "Too long" retry.** The recipe's, with a 512-dash ruler for the size; single-message leaves also ask for a past-tense record of only that message so leaves don't tag closing questions "unanswered" before a reply exists (#413).
 - **Compactor instructions.** Unlike the recipe, the compactor doesn't get your instructions: an A/B found they added nothing (#112).
 - **Tool results.** A tool result's leaf summary also gets the raw tool call it answers, as a `<call>` block of context (#153 A/B: recall 3.88 → 4.22).
 - **Images.** A message's leaf summary gets the images it names after the task, each after its `[image <name>]`, with one sentence asking it to say what matters in each and keep each `[image <name>]`; such a message is summarized even when short, and its line may be longer than its source. A zoom's page doesn't send its images again. A model without image input gets none, and a provider that rejects them is asked once more by name only. Merges stay text. An A/B (Sonnet 5.5, 18 chats) kept image facts in 100% of leaves and 97% of roots, against 0% and 1% without, for about 1¢ an image.
@@ -50,4 +50,5 @@ Each run's context is the memory view, the previous exchange, and your new messa
 4. **Large messages.** `zoom(id, 1)` returns a message over 25,000 characters in pages, `[showing characters 0-25000 of 92000; next page: offset 25000]`, and `offset`/`limit` read any part of one (used on a shorter message, the page adds a note that it fits in one zoom). The recipe returns it whole, where the 30,000-character tool output cap cut out its middle.
 5. **Turn refresh** (#146). Once the current turn's verbatim messages pass the Turn refresh threshold (30% by default), they move into memory and the turn goes on with a fresh window. 0% is off, as in the recipe. See "Long turns" in the README.
 6. **Profiles**, the **inspector**, the **usage ledger**, **import**, and **connected windows** are additions. Import adds historical-record guidance to the prompts.
-7. **Not done**: computer use and hosting on an always-on machine.
+7. **Computer use** is opt-in, via a dedicated local Cua Driver agent.
+8. **Not done**: hosting on an always-on machine.
