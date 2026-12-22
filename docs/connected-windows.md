@@ -78,7 +78,7 @@ Hosts that drive Pi over RPC start one `pi --mode rpc` process per thread or win
 | `{"role":"owner","profile":"work"}` | This process owns the profile: the main chat. |
 | `{"role":"window","profile":"work","id":"3f2a9c11","connected":true,"completed":false}` | A connected window. `connected`: whether it reaches the owner now. `id` is its agent ID in the owner's Agents page and reports. |
 | the same with `"completed":true` | The conversation has ended. After `/complete`, the handoff is with the owner or queued. Unless `markerPending` is set, the next prompt starts a new window with a new `id`. |
-| the same with `"markerPending":true` | Pi couldn’t save the completion marker. Retry `/complete` in the same process until this field clears. A prompt also retries the write. If it fails again, the prompt is discarded and the window keeps its old `id`. |
+| the same with `"markerPending":true` | Pi couldn’t save the completion marker. Retry `/complete` in the same process at the end of the original branch until this field clears. A prompt also retries the write. If it fails again, the prompt is discarded and the window keeps its old `id`. |
 | the same with `"after":1762956000000` | The window continues a session that was completed before (the next prompt after `/complete`, or a resumed session). `after` is when that happened, in milliseconds since the epoch. Show messages with `timestamp >= after`. Absent when nothing came before. |
 | the same with `"skipAtBoundary":1` | Some messages from the previous conversation passed the time filter. Skip the first `skipAtBoundary` non-system messages in that result before hiding any custom messages. This preserves a new prompt written in the same millisecond as the handoff. |
 

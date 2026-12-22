@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Static } from 'typebox';
 import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import { record } from './core/cache.ts';
 import type { PageRequest } from './core/tools.ts';
-import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { prepareBranchEntries, type BeforeAgentStartEvent, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
 import { MemoryReader } from './memory.ts';
@@ -118,19 +119,17 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     }
   }
-  // The host and the agent see messages without the marker. Count only those before it that
-  // pass the time filter and still appear in Pi's context after edits and compaction.
+  // The host and agent see messages without the marker. Only these earlier messages still
+  // pass the time filter in Pi's context after edits and compaction.
   const afterEntry = after === completedAt ? ended?.id : undefined;
-  const overlap = after !== undefined && afterEntry && branch.some((entry, i) => i < endedAt
-    && (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after);
-  const previousAtBoundary = () => {
-    if (!overlap || after === undefined) return 0;
-    let count = 0;
+  const previousAtBoundary = (): AgentMessage[] => {
+    if (!afterEntry || after === undefined) return [];
+    const previous = [];
     for (const { sourceEntry, messages } of ctx.sessionManager.buildSessionProjection().entries) {
-      if (sourceEntry.id === afterEntry) return count;
-      for (const message of messages) if (message.role !== 'system' && message.timestamp >= after) count++;
+      if (sourceEntry.id === afterEntry) return previous;
+      for (const message of messages) if (message.role !== 'system' && message.timestamp >= after) previous.push(message);
     }
-    return 0;
+    return [];
   };
   const memory = await windowMemory(dir, !!workspace);
   let config = memory.settings();
@@ -157,7 +156,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true, details: { window: id } }, { triggerTurn: true, deliverAs: 'steer' });
     }
   };
-  let markerPending = false;
+  // Pi uses null for an empty branch. Undefined means there is no pending write.
+  let pendingLeaf: string | null | undefined;
   /** Sent only when it changes: the reconnect timer asks every few seconds. */
   const publish = () => {
     if (closed) return; // Pi's context is gone with the session.
@@ -165,22 +165,27 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed,
-      markerPending: markerPending || undefined, after, skipAtBoundary: previousAtBoundary() || undefined } satisfies Role));
+      markerPending: pendingLeaf === undefined ? undefined : true, after, skipAtBoundary: previousAtBoundary().length || undefined } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
   // The window has ended even if the session can't be reused yet. Retry only the marker.
   const ensureMarker = () => {
-    if (completed && !markerPending) return true;
+    if (completed && pendingLeaf === undefined) return true;
+    const leaf = ctx.sessionManager.getLeafId();
+    if (pendingLeaf !== undefined && pendingLeaf !== leaf) {
+      ctx.ui.notify('Return to the end of the completed branch and retry /complete before sending another prompt.', 'error');
+      return false;
+    }
     completed = true; clearInterval(reconnect);
     try {
       pi.appendEntry(COMPLETED_TYPE, { window: id });
-      markerPending = false;
+      pendingLeaf = undefined;
     } catch (error) {
-      markerPending = true;
+      pendingLeaf = leaf;
       ctx.ui.notify(`The conversation ended but Pi could not save the completion marker. Retry /complete before sending another prompt. ${error instanceof Error ? error.message : String(error)}`, 'error');
     }
     publish();
-    return !markerPending;
+    return pendingLeaf === undefined;
   };
   /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
@@ -353,12 +358,37 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
       event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint, syncComputer(ready, desktops)].filter(Boolean).join('\n\n');
     },
+    /** Pi compacts the session before context hooks run. Keep its cut and split turn, but summarize only this window. */
+    beforeCompact({ preparation }: SessionBeforeCompactEvent) {
+      if (!afterEntry) return;
+      const { entries } = ctx.sessionManager.buildSessionProjection();
+      const marker = entries.findIndex(e => e.sourceEntry.id === afterEntry);
+      if (marker < 0) return; // A previous compaction already passed the marker.
+      const cut = entries.findIndex(e => e.sourceEntry.id === preparation.firstKeptEntryId);
+      if (cut < 0) return;
+      const current = entries.slice(marker + 1, cut);
+      const messages = current.flatMap(e => e.messages).filter(m => m.role !== 'system');
+      // When only old history would be summarized, discard it without a model call.
+      if (!messages.length) return { compaction: { summary: '', firstKeptEntryId: afterEntry, tokensBefore: preparation.tokensBefore } };
+      const split = Math.max(0, messages.length - preparation.turnPrefixMessages.length);
+      preparation.messagesToSummarize = messages.slice(0, split);
+      preparation.turnPrefixMessages = messages.slice(split);
+      preparation.previousSummary = undefined;
+      preparation.fileOps = prepareBranchEntries(current.map(e => e.sourceEntry)).fileOps;
+    },
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {
-      // System messages carry the prompt and tool state (the first, then any changes), not the conversation: they all stay.
-      const skip = previousAtBoundary();
-      let seen = 0;
-      let own = after === undefined ? messages : messages.filter(message => message.role === 'system' || message.timestamp >= after && seen++ >= skip);
+      // Pi clones the messages and other extensions can remove or insert some before this hook.
+      // Match each old message once. System messages carry the prompt and tool state and always stay.
+      const previous = previousAtBoundary();
+      let own = after === undefined ? messages : messages.filter(message => {
+        if (message.role === 'system') return true;
+        if (message.timestamp < after) return false;
+        const i = previous.findIndex(old => old.timestamp === message.timestamp && isDeepStrictEqual(old, message));
+        if (i < 0) return true;
+        previous.splice(i, 1);
+        return false;
+      });
       if (handingOff) {
         // An aborted turn can leave a steered `optchat-report` message in Pi's steering queue, which `runLoop` drains after
         // our hidden `HANDOFF_TYPE` prompt. Drop anything appended after the handoff request so the model answers the handoff.
@@ -389,7 +419,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     delegate,
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
-      if (markerPending) {
+      if (pendingLeaf !== undefined) {
         if (ensureMarker()) command.ui.notify('Completion marker saved. The next prompt starts a new conversation.', 'info');
         return;
       }
