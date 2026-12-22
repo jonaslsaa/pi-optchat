@@ -86,8 +86,11 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
 
 /** The window's `after` is where its conversation starts: a host that shows messages from it shows what the agent read, then its reply. */
 function assertBoundary(window: Awaited<ReturnType<typeof rpc>>) {
-  const role = window.role(), marker = window.session.sessionManager.getBranch().findLast(e => e.type === 'custom' && e.customType === 'optchat-window-completed');
-  assert.ok(role?.role === 'window' && marker && role.after === Date.parse(marker.timestamp), 'the boundary is the completion marker');
+  const role = window.role(), branch = window.session.sessionManager.getBranch();
+  const marker = branch.findLastIndex(e => e.type === 'custom' && e.customType === 'optchat-window-completed');
+  const reply = branch[marker - 1];
+  assert.ok(role?.role === 'window' && reply?.type === 'message');
+  assert.equal(role.after, Math.max(Date.parse(branch[marker].timestamp), reply.message.timestamp + 1));
   const shown = window.session.messages.filter(m => m.timestamp >= role.after!);
   assert.deepEqual(shown.map(m => m.role), ['user', 'assistant'], 'from it on: the request the agent read, and its reply');
 }

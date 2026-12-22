@@ -501,8 +501,10 @@ export default function optchat(pi: ExtensionAPI) {
     if (rpcWindow) {
       // A prompt after /complete starts the next connected conversation, as new_session would, without the one before in its context.
       if (rpcWindow.completed) {
-        try { await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace }); }
-        catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
+        try {
+          rpcWindow.retryMarker();
+          await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace });
+        } catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       }
       if (event.source === 'extension') return { action: 'continue' };
       const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });

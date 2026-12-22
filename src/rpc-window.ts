@@ -67,8 +67,7 @@ function windowEnded(dir: string, id: string) {
 
 const entryTime = (entry: SessionEntry) => entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
 
-// Hosts and the agent keep messages at or after the boundary. Give it a later millisecond
-// than the last message. Bound the wait in case a saved timestamp is far in the future.
+// Let Pi timestamp the next prompt after the last entry. Bound the wait in case the clock moved back.
 async function waitPast(timestamp: number) {
   const ahead = timestamp - Date.now();
   if (ahead >= 0 && ahead < 50) await new Promise(resolve => setTimeout(resolve, ahead + 2));
@@ -90,6 +89,12 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const endedAt = branch.findLastIndex(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
   const ended = endedAt >= 0 ? branch[endedAt] : undefined;
   let after = ended ? Date.parse(ended.timestamp) : undefined;
+  // Hosts and the agent keep messages at or after the boundary. If the last reply shares the marker's
+  // millisecond, skip it and let the clock advance before Pi timestamps the next prompt.
+  if (after !== undefined && endedAt > 0 && entryTime(branch[endedAt - 1]) === after) {
+    await waitPast(after);
+    after++;
+  }
   const activeBranch = endedAt >= 0 ? branch.slice(endedAt + 1) : branch;
   let id = randomUUID().slice(0, 8), task: string | undefined, recorded = false;
   if (persistent) {
@@ -129,7 +134,6 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const owner = workspace ? 'worker' : 'main window';
   type Connection = Awaited<ReturnType<typeof connectWindow>>;
   let connection: Connection | undefined, registered = false, queued = false, completed = false, closed = false, permanentError = false;
-  let completionMarker: Promise<void> | undefined;
   /** What the owner takes from a registered window (see REMOTE_ACTIONS): an older one starts no agents for it. */
   let owns: string[] = [];
   /** Set by /complete: reports and guidance still on their way go into the handoff, not into its handoff turn; the owner sends later reports to the main chat. */
@@ -158,6 +162,13 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
+  };
+  // Once the owner or queue has the handoff, retry only the marker if writing it fails.
+  let markerPending = false;
+  const writeMarker = () => {
+    pi.appendEntry(COMPLETED_TYPE, { window: id });
+    markerPending = false;
+    publish();
   };
   /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
@@ -282,6 +293,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   return {
     id, profile, workspace, session: ctx.sessionManager.getSessionId(),
     get completed() { return completed; },
+    retryMarker() { if (markerPending) writeMarker(); },
     memory: memory.read,
     /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
     async page(run: string, page: PageRequest, signal?: AbortSignal) {
@@ -367,6 +379,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     delegate,
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
+      if (markerPending) return writeMarker();
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }
       let text: string | undefined;
       late = [];
@@ -408,12 +421,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
-      // The handoff is already delivered or queued. Shutdown must not replace it with a disconnect while the marker waits.
       completed = true; clearInterval(reconnect);
-      completionMarker = markCompleted(command);
-      await completionMarker;
-      if (closed) return;
-      publish();
+      markerPending = true; writeMarker();
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
@@ -428,16 +437,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           await connection.request('suspend', undefined, undefined, { timeout: 500 }).catch(() => {});
         }
         connection?.close();
-        await completionMarker;
       }
     },
   };
-
-  async function markCompleted(command: ExtensionCommandContext) {
-    const last = command.sessionManager.getLeafEntry();
-    if (last) await waitPast(entryTime(last));
-    pi.appendEntry(COMPLETED_TYPE, { window: id });
-  }
 
   async function writeHandoff(command: ExtensionCommandContext, undelivered: string[], unread: string[]) {
     handingOff = true;
