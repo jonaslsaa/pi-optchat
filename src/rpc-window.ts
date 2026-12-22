@@ -6,7 +6,7 @@ import type { Static } from 'typebox';
 import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import { record } from './core/cache.ts';
 import type { PageRequest } from './core/tools.ts';
-import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
 import { MemoryReader } from './memory.ts';
@@ -65,6 +65,15 @@ function windowEnded(dir: string, id: string) {
   return queuedWindows(dir).some(w => w.id === id && (w.reason !== undefined || !!w.completing));
 }
 
+const entryTime = (entry: SessionEntry) => entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
+
+// Hosts and the agent keep messages at or after the boundary. Give it a later millisecond
+// than the last message. Bound the wait in case a saved timestamp is far in the future.
+async function waitPast(timestamp: number) {
+  const ahead = timestamp - Date.now();
+  if (ahead >= 0 && ahead < 50) await new Promise(resolve => setTimeout(resolve, ahead + 2));
+}
+
 /**
  * A connected window whose agent runs here, in its own Pi process: an RPC host's second session on a profile another Pi owns.
  * Pi's own agent loop answers, so the host shows everything and its tools, approvals and MCP stay its own. Memory is read from disk
@@ -95,13 +104,11 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (handoffStarted || windowEnded(dir, savedId)) {
         // Never resurrect a conversation whose /complete or explicit end already ran, even if Pi died before writing COMPLETED_TYPE.
         const lastTs = activeBranch.reduce((max, entry) => {
-          const ts = entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
+          const ts = entryTime(entry);
           return Number.isFinite(ts) ? Math.max(max, ts) : max;
         }, 0);
         if (lastTs > 0) {
-          const now = Date.now();
-          // Bounded step past a same-millisecond entry; never spin on clock-skewed future timestamps.
-          if (lastTs >= now && lastTs - now < 50) await new Promise(resolve => setTimeout(resolve, lastTs - now + 2));
+          await waitPast(lastTs);
           after = Date.now();
         }
       } else {
@@ -400,6 +407,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
+      const last = command.sessionManager.getLeafEntry();
+      if (last) await waitPast(entryTime(last));
       pi.appendEntry(COMPLETED_TYPE, { window: id });
       completed = true; clearInterval(reconnect); publish();
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
