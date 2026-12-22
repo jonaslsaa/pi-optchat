@@ -119,17 +119,22 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     }
   }
-  // The host and agent see messages without the marker. Only these earlier messages still
-  // pass the time filter in Pi's context after edits and compaction.
+  // Tree navigation can leave the marker behind while retaining some of its ancestors.
   const afterEntry = after === completedAt ? ended?.id : undefined;
-  const previousAtBoundary = (): AgentMessage[] => {
-    if (!afterEntry || after === undefined) return [];
-    const previous = [];
-    for (const { sourceEntry, messages } of ctx.sessionManager.buildSessionProjection().entries) {
-      if (sourceEntry.id === afterEntry) return previous;
-      for (const message of messages) if (message.role !== 'system' && message.timestamp >= after) previous.push(message);
+  const previousIds = new Set(afterEntry ? branch.slice(0, endedAt + 1).map(entry => entry.id) : []);
+  const boundary = () => {
+    const previous: AgentMessage[] = [];
+    if (!afterEntry || after === undefined) return { previous };
+    const { entries } = ctx.sessionManager.buildSessionProjection();
+    const last = entries.findLastIndex(e => previousIds.has(e.sourceEntry.id));
+    for (const [i, entry] of entries.entries()) {
+      for (const message of entry.messages) {
+        if (message.role === 'system' || message.timestamp < after) continue;
+        if (i > last) return { previous, first: message };
+        previous.push(message);
+      }
     }
-    return [];
+    return { previous };
   };
   const memory = await windowMemory(dir, !!workspace);
   let config = memory.settings();
@@ -165,7 +170,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed,
-      markerPending: pendingLeaf === undefined ? undefined : true, after, skipAtBoundary: previousAtBoundary().length || undefined } satisfies Role));
+      markerPending: pendingLeaf === undefined ? undefined : true, after, skipAtBoundary: boundary().previous.length || undefined } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
   // The window has ended even if the session can't be reused yet. Retry only the marker.
@@ -362,30 +367,37 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     beforeCompact({ preparation }: SessionBeforeCompactEvent) {
       if (!afterEntry) return;
       const { entries } = ctx.sessionManager.buildSessionProjection();
-      const marker = entries.findIndex(e => e.sourceEntry.id === afterEntry);
-      if (marker < 0) return; // A previous compaction already passed the marker.
+      const last = entries.findLastIndex(e => previousIds.has(e.sourceEntry.id));
+      if (last < 0) return;
       const cut = entries.findIndex(e => e.sourceEntry.id === preparation.firstKeptEntryId);
       if (cut < 0) return;
-      const current = entries.slice(marker + 1, cut);
+      const current = entries.slice(last + 1, cut);
       const messages = current.flatMap(e => e.messages).filter(m => m.role !== 'system');
       // When only old history would be summarized, discard it without a model call.
-      if (!messages.length) return { compaction: { summary: '', firstKeptEntryId: afterEntry, tokensBefore: preparation.tokensBefore } };
+      if (!messages.length) return { compaction: { summary: '', firstKeptEntryId: entries[last].sourceEntry.id, tokensBefore: preparation.tokensBefore } };
       const split = Math.max(0, messages.length - preparation.turnPrefixMessages.length);
       preparation.messagesToSummarize = messages.slice(0, split);
       preparation.turnPrefixMessages = messages.slice(split);
       preparation.previousSummary = undefined;
-      preparation.fileOps = prepareBranchEntries(current.map(e => e.sourceEntry)).fileOps;
+      // Edits can follow the cut. Only take edits from the retained tail, never its tool calls.
+      const edits = entries.slice(cut).map(e => e.sourceEntry).filter(e => e.type === 'context_edit');
+      preparation.fileOps = prepareBranchEntries([...current.map(e => e.sourceEntry), ...edits]).fileOps;
     },
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {
-      // Pi clones the messages and other extensions can remove or insert some before this hook.
-      // Match each old message once. System messages carry the prompt and tool state and always stay.
-      const previous = previousAtBoundary();
+      // Pi clones messages. Extensions may rewrite a reply's content or drop the reply entirely.
+      // Match the remaining metadata only until we reach this window's first message.
+      const { previous, first } = boundary();
       let own = after === undefined ? messages : messages.filter(message => {
         if (message.role === 'system') return true;
         if (message.timestamp < after) return false;
-        const i = previous.findIndex(old => old.timestamp === message.timestamp && isDeepStrictEqual(old, message));
-        if (i < 0) return true;
+        if (!previous.length) return true;
+        const i = previous.findIndex(old => old.timestamp === message.timestamp && isDeepStrictEqual(
+          old.role === 'assistant' && message.role === 'assistant' ? { ...old, content: message.content } : old, message));
+        if (i < 0) {
+          if (isDeepStrictEqual(first, message)) previous.length = 0;
+          return true;
+        }
         previous.splice(i, 1);
         return false;
       });
@@ -442,7 +454,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (steered.length) {
         const read = new Map<string, number>();
         for (const entry of command.sessionManager.getBranch()) {
-          if (entry.id === afterEntry) read.clear();
+          if (previousIds.has(entry.id)) continue;
           if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (after === undefined || Date.parse(entry.timestamp) >= after)) {
             const body = textContent(entry.content);
             read.set(body, (read.get(body) ?? 0) + 1);

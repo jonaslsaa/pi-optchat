@@ -94,9 +94,21 @@ const windowOf = (details: unknown) => typeof details === 'object' && details !=
  * Older windows tagged only the handoff request, not the completion marker itself. */
 export function windowEntries(file: string, { id, window }: RunInfo) {
   const { after, afterEntry } = window ?? {};
+  const entries = parseSessionEntries(readFileSync(file, 'utf8'));
+  // Only the marker's ancestors belong to the previous conversation. A sibling branch may
+  // have been saved earlier in the file and selected later without reopening the window.
+  const previous = new Set<string>();
+  let ancestor = afterEntry;
+  for (let i = entries.length - 1; ancestor && i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === 'session' || entry.id !== ancestor) continue;
+    previous.add(entry.id);
+    ancestor = entry.parentId ?? undefined;
+  }
   const own = [];
   let handoff: string | undefined;
-  for (const entry of parseSessionEntries(readFileSync(file, 'utf8'))) {
+  for (const entry of entries) {
+    if (entry.type !== 'session' && previous.has(entry.id)) continue;
     // An interrupted handoff may have no closing marker. Its late guidance still belongs to that window.
     if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (windowOf(entry.details) ?? id) !== id) continue;
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) {
@@ -106,8 +118,6 @@ export function windowEntries(file: string, { id, window }: RunInfo) {
     }
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) {
       if ((windowOf(entry.data) ?? handoff) === id) break;
-      // A marker on another branch can share the timestamp. Only ours starts this transcript.
-      if (entry.id === afterEntry) own.splice(own[0]?.type === 'session' ? 1 : 0);
       handoff = undefined;
     }
     if (entry.type === 'session' || after === undefined || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after) own.push(entry);
