@@ -6,7 +6,7 @@ import type { Static } from 'typebox';
 import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import { record } from './core/cache.ts';
 import type { PageRequest } from './core/tools.ts';
-import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
+import { sessionEntryToContextMessages, type BeforeAgentStartEvent, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
 import { MemoryReader } from './memory.ts';
@@ -25,7 +25,7 @@ import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript
  */
 export const ROLE_STATUS = 'optchat.role';
 export type Role = { role: 'owner'; profile: string }
-  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number };
+  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number; keepAtBoundary?: number };
 const RECONNECT_MS = 5000;
 
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
@@ -88,13 +88,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const branch = ctx.sessionManager.getBranch();
   const endedAt = branch.findLastIndex(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
   const ended = endedAt >= 0 ? branch[endedAt] : undefined;
-  let after = ended ? Date.parse(ended.timestamp) : undefined;
-  // Hosts and the agent keep messages at or after the boundary. If the last reply shares the marker's
-  // millisecond, skip it and let the clock advance before Pi timestamps the next prompt.
-  if (after !== undefined && endedAt > 0 && entryTime(branch[endedAt - 1]) === after) {
-    await waitPast(after);
-    after++;
-  }
+  const completedAt = ended ? Date.parse(ended.timestamp) : undefined;
+  let after = completedAt;
   const activeBranch = endedAt >= 0 ? branch.slice(endedAt + 1) : branch;
   let id = randomUUID().slice(0, 8), task: string | undefined, recorded = false;
   if (persistent) {
@@ -129,6 +124,15 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     }
   }
+  // Pi stamps a fresh prompt after this hook. If an older session already has messages
+  // in the marker's millisecond, keep just the ones that follow it on this branch.
+  let keepAtBoundary = 0;
+  if (after !== undefined && after === completedAt && endedAt > 0 && entryTime(branch[endedAt - 1]) === after) {
+    await waitPast(after);
+    keepAtBoundary = activeBranch.filter(entry => entryTime(entry) === after)
+      .flatMap(sessionEntryToContextMessages).filter(message => message.role !== 'system').length;
+    if (!keepAtBoundary) after++;
+  }
   const memory = await windowMemory(dir, !!workspace);
   let config = memory.settings();
   const owner = workspace ? 'worker' : 'main window';
@@ -160,7 +164,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     const show = (key: string, text: string) => { if (shown.get(key) !== text) { shown.set(key, text); ctx.ui.setStatus(key, text); } };
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
-    if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
+    if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed,
+      ...(after === undefined ? {} : { after }), ...(keepAtBoundary ? { keepAtBoundary } : {}) } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
   // Once the owner or queue has the handoff, retry only the marker if writing it fails.
@@ -348,7 +353,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {
       // System messages carry the prompt and tool state (the first, then any changes), not the conversation: they all stay.
-      let own = after === undefined ? messages : messages.filter(message => message.role === 'system' || message.timestamp >= after);
+      const boundary = keepAtBoundary ? messages.filter(m => m.role !== 'system' && m.timestamp === after).slice(-keepAtBoundary) : undefined;
+      let own = after === undefined ? messages : messages.filter(message => message.role === 'system'
+        || message.timestamp > after || message.timestamp === after && (!boundary || boundary.includes(message)));
       if (handingOff) {
         // An aborted turn can leave a steered `optchat-report` message in Pi's steering queue, which `runLoop` drains after
         // our hidden `HANDOFF_TYPE` prompt. Drop anything appended after the handoff request so the model answers the handoff.

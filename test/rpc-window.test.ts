@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkS
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
 import { getCurrentSystemPrompt, getCurrentTools, type SystemMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
@@ -262,6 +263,30 @@ test('a window that completes and then closes is handed off once', async () => {
     await new Promise(resolve => setTimeout(resolve, 300));
     assert.equal(reports(), 1, 'its socket dropping after the handoff ends nothing more');
   } finally { await owner.close(); }
+});
+
+test('a resumed window keeps a prompt written in the same millisecond as the previous handoff', async t => {
+  const name = profile(), owner = await rpc(name);
+  t.after(owner.close);
+  const saved = SessionManager.create(root, root), timestamp = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: timestamp });
+  saved.appendMessage(fauxAssistantMessage('Old handoff.', { timestamp }));
+  saved.appendCustomEntry('optchat-window-completed', { window: 'old' });
+  saved.appendMessage({ role: 'user', content: 'New question.', timestamp });
+  t.mock.timers.reset();
+
+  const win = await rpc(name, undefined, 'rpc', true, undefined, { sessionFile: saved.getSessionFile()! });
+  t.after(win.close);
+  const role = win.role();
+  assert.ok(role?.role === 'window' && role.after === timestamp);
+  assert.equal(role.keepAtBoundary, 1, 'only the new prompt belongs to this window at the cutoff');
+  await win.ask('Follow up.');
+  assert.match(win.sent[0].messages.join(' '), /New question/);
+  assert.doesNotMatch(win.sent[0].messages.join(' '), /Old handoff/);
+  await win.ask('/complete');
+  const copy = readFileSync(readRun(profilePath(name), role.id).sessionFile!, 'utf8');
+  assert.match(copy, /New question/);
+  assert.doesNotMatch(copy, /Old handoff/);
 });
 
 test('a completed window\'s session resumed in a new process starts a new conversation without the completed one', async () => {

@@ -57,8 +57,7 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
 export function runMessages(run: RunInfo): AgentMessage[] {
   const file = run.sessionFile ?? (placement(run) === 'window' ? run.window?.session : undefined);
   if (!file || !existsSync(file)) return [];
-  const messages = sessionMessages(file), after = run.window?.after;
-  return after === undefined ? messages : messages.filter(message => message.timestamp >= after);
+  return sessionMessages(file, run.id, run.window?.after);
 }
 /** What a window that ended with `/complete` sends the owner (or queues for the next one): its handoff text plus any unread guidance/reports. */
 export interface RemoteHandoff { text?: string; undelivered?: string[]; unread?: string[] }
@@ -99,6 +98,8 @@ export function windowEntries(file: string, id: string, after?: number) {
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) handoff = windowOf(entry.details);
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) {
       if ((windowOf(entry.data) ?? handoff) === id) break;
+      // Entries on both sides can share the cutoff. Keep the header and start at the marker.
+      if (after === Date.parse(entry.timestamp)) own.splice(own[0]?.type === 'session' ? 1 : 0);
       handoff = undefined;
     }
     if (entry.type === 'session' || after === undefined || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after) own.push(entry);
@@ -114,9 +115,9 @@ export function windowEntries(file: string, id: string, after?: number) {
  * its window ID, so reopening a session after an interrupted `/complete` (no `COMPLETED_TYPE` marker) starts a fresh
  * window ID whose subsequent delivered guidance is always kept.
  */
-export function sessionMessages(file: string): AgentMessage[] {
+export function sessionMessages(file: string, id?: string, after?: number): AgentMessage[] {
   // A live agent may still be writing. SessionManager.open can initialize or migrate the file.
-  const entries = parseSessionEntries(readFileSync(file, 'utf8'));
+  const entries = id && after !== undefined ? windowEntries(file, id, after) : parseSessionEntries(readFileSync(file, 'utf8'));
   let handoffWindow: string | null | undefined;
   return entries.flatMap(entry => {
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details) ?? null; return []; }
