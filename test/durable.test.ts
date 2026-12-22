@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configure, createRegistry, defineExtension, defineTool, Harness, section, type ConversationId, type Extension } from '@earendil-works/pi-durable';
+import { CompactionTask, configure, createRegistry, defineExtension, defineTool, Harness, section, type ConversationId, type Extension } from '@earendil-works/pi-durable';
 import { Type } from 'typebox';
 import { SqliteStorage } from '@earendil-works/pi-durable/storage/sqlite';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
@@ -94,6 +94,19 @@ const dirs: string[] = [];
 after(() => dirs.forEach(removeDir));
 const read = (n: number) => fauxAssistantMessage(fauxToolCall('date', { id: n }), { stopReason: 'toolUse' });
 const file = () => { const dir = mkdtempSync(join(tmpdir(), 'optchat-durable-')); dirs.push(dir); return join(dir, 'agent.sqlite'); };
+
+test('OptChat declines compaction only for the conversation it remembers', async () => {
+  const sync = new DatabaseSync(':memory:'), db = new NodeSqliteDatabase(sync);
+  const store = new SqliteStore(db, (sql, ...params) => sync.prepare(sql).iterate(...params));
+  const memory = await openMemory(store, async () => '');
+  try {
+    const { extension } = optchat({ memory, conversation: 2 as ConversationId });
+    const hooks = extension.hooks?.find(h => h.task === CompactionTask.definition.name)?.handlers;
+    assert.ok(hooks && 'beforeCompact' in hooks && typeof hooks.beforeCompact === 'function');
+    assert.deepEqual(await hooks.beforeCompact({}, { conversationId: 2 }, context), { kind: 'decline', decline: true });
+    assert.equal(await hooks.beforeCompact({}, { conversationId: 1 }, context), undefined);
+  } finally { await memory.close(); await db.close(); }
+});
 
 test('each request is the view, the previous exchange and the current context; what a reset ended is in memory', async () => {
   const agent = await open(file(), [
