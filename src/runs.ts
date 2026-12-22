@@ -88,7 +88,8 @@ export function queuedWindows(profileDirectory: string): QueuedWindow[] {
 /** A connected run that has ended but whose handoff summary has not reached the main agent yet. */
 export const isHandingOff = (run: RunInfo) => !isActiveRun(run) && !!run.handoff && !run.handoff.delivered;
 export const CUT_OFF = 'Pi closed before this agent finished. Its partial transcript is retained.';
-const windowOf = (details: unknown) => typeof details === 'object' && details !== null && 'window' in details && typeof details.window === 'string' ? details.window : undefined;
+// An untagged legacy handoff (null) must match untagged reports. No active handoff (undefined) matches none.
+const windowOf = (details: unknown) => typeof details === 'object' && details !== null && 'window' in details && typeof details.window === 'string' ? details.window : null;
 
 /** A queued handoff can arrive after its file was reused. A completion on another branch is not our end.
  * Older windows tagged only the handoff request, not the completion marker itself. */
@@ -106,11 +107,11 @@ export function windowEntries(file: string, { id, window }: RunInfo) {
     ancestor = entry.parentId ?? undefined;
   }
   const own = [];
-  let handoff: string | undefined;
+  let handoff: string | null | undefined;
   for (const entry of entries) {
-    if (entry.type !== 'session' && previous.has(entry.id)) continue;
-    // An interrupted handoff may have no closing marker. Its late guidance still belongs to that window.
-    if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (windowOf(entry.details) ?? id) !== id) continue;
+    // A reopened branch can inherit delivered guidance. Identify reports drained into an earlier
+    // handoff before filtering out the request by ancestry or time.
+    if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && handoff !== id && windowOf(entry.details) === handoff) continue;
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) {
       handoff = windowOf(entry.details);
       // Even if the clock stepped back, our handoff request marks the guidance drained after it as unread.
@@ -120,6 +121,7 @@ export function windowEntries(file: string, { id, window }: RunInfo) {
       if ((windowOf(entry.data) ?? handoff) === id) break;
       handoff = undefined;
     }
+    if (entry.type !== 'session' && previous.has(entry.id)) continue;
     if (entry.type === 'session' || after === undefined || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after) own.push(entry);
   }
   return own;
@@ -138,14 +140,13 @@ export function sessionMessages(file: string, run?: RunInfo): AgentMessage[] {
   const entries = run?.window?.after !== undefined ? windowEntries(file, run) : parseSessionEntries(readFileSync(file, 'utf8'));
   let handoffWindow: string | null | undefined;
   return entries.flatMap(entry => {
-    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details) ?? null; return []; }
+    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details); return []; }
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) { handoffWindow = undefined; return []; }
     if (entry.type === 'message') return [entry.message];
     // Main-agent guidance in a remote window is saved as an `optchat-report` custom message (rpc-window.ts); keep only that
     // here so subagent reports aren't misattributed as user messages in handoffs or zoom.
     if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && textContent(entry.content).startsWith(MAIN_GUIDANCE)) {
-      const reportWindow = windowOf(entry.details);
-      if (handoffWindow !== undefined && (handoffWindow === null ? reportWindow === undefined : reportWindow === handoffWindow)) return [];
+      if (windowOf(entry.details) === handoffWindow) return [];
       return [{ role: 'user' as const, content: entry.content, timestamp: Date.parse(entry.timestamp) }];
     }
     return [];
