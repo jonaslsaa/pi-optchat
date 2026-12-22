@@ -502,7 +502,7 @@ export default function optchat(pi: ExtensionAPI) {
       // A prompt after /complete starts the next connected conversation, as new_session would, without the one before in its context.
       if (rpcWindow.completed) {
         try {
-          rpcWindow.retryMarker();
+          if (!rpcWindow.ensureMarker()) return { action: 'handled' };
           await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace });
         } catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       }

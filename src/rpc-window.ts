@@ -25,7 +25,7 @@ import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript
  */
 export const ROLE_STATUS = 'optchat.role';
 export type Role = { role: 'owner'; profile: string }
-  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number; skipAtBoundary?: number };
+  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; markerPending?: true; after?: number; skipAtBoundary?: number };
 const RECONNECT_MS = 5000;
 
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
@@ -157,6 +157,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true, details: { window: id } }, { triggerTurn: true, deliverAs: 'steer' });
     }
   };
+  let markerPending = false;
   /** Sent only when it changes: the reconnect timer asks every few seconds. */
   const publish = () => {
     if (closed) return; // Pi's context is gone with the session.
@@ -164,14 +165,22 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed,
-      after, skipAtBoundary: previousAtBoundary() || undefined } satisfies Role));
+      markerPending: markerPending || undefined, after, skipAtBoundary: previousAtBoundary() || undefined } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
-  // Once the owner or queue has the handoff, retry only the marker if writing it fails.
-  let markerPending = false;
-  const writeMarker = () => {
-    pi.appendEntry(COMPLETED_TYPE, { window: id });
-    markerPending = false;
+  // The window has ended even if the session can't be reused yet. Retry only the marker.
+  const ensureMarker = () => {
+    if (completed && !markerPending) return true;
+    completed = true; clearInterval(reconnect);
+    try {
+      pi.appendEntry(COMPLETED_TYPE, { window: id });
+      markerPending = false;
+    } catch (error) {
+      markerPending = true;
+      ctx.ui.notify(`The conversation ended but Pi could not save the completion marker. Retry /complete before sending another prompt. ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+    publish();
+    return !markerPending;
   };
   /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
@@ -181,10 +190,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       // Its subagents' reports and messages, which its agent takes as the main agent takes reports.
       opened = await connectWindow(dir, event => {
         if (event.name === 'finished') {
-          if (!closed) {
-            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
-            clearInterval(reconnect); connection?.close(); publish();
-          }
+          if (!closed) { connection?.close(); ensureMarker(); }
           return;
         }
         if (event.name !== 'message' || closed) return;
@@ -226,8 +232,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/is already ending or ended/.test(message)) {
-            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
-            permanentError = true; clearInterval(reconnect); connection?.close();
+            permanentError = true; connection?.close(); ensureMarker();
           } else if (/is already a run/.test(message)) {
             permanentError = true; clearInterval(reconnect);
           }
@@ -296,7 +301,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   return {
     id, profile, workspace, session: ctx.sessionManager.getSessionId(), publish,
     get completed() { return completed; },
-    retryMarker() { if (markerPending) writeMarker(); },
+    ensureMarker,
     memory: memory.read,
     /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
     async page(run: string, page: PageRequest, signal?: AbortSignal) {
@@ -384,7 +389,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     delegate,
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
-      if (markerPending) return writeMarker();
+      if (markerPending) {
+        if (ensureMarker()) command.ui.notify('Completion marker saved. The next prompt starts a new conversation.', 'info');
+        return;
+      }
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }
       let text: string | undefined;
       late = [];
@@ -427,9 +435,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
-      completed = true; clearInterval(reconnect);
-      markerPending = true;
-      try { writeMarker(); } finally { publish(); }
+      if (!ensureMarker()) return;
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
