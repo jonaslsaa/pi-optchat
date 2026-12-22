@@ -1,5 +1,5 @@
 import type { ImageContent, Message, TextContent, UserMessage } from '@earendil-works/pi-ai';
-import { CAP, cap, type Kind, type Memory } from './memory.ts';
+import { CAP, cap, isView, type Kind, type Memory } from './memory.ts';
 import { isImage, refName } from './images.ts';
 
 /** A turn's messages as core reads them: pi-ai's, plus a host's own (Pi's custom messages), which pass through untouched. */
@@ -41,16 +41,59 @@ export function logMessage(memory: Memory, message: AnyMessage, { kind, receipt,
   const date = new Date(message.timestamp).toISOString();
   for (const [k, text] of said(message, { kind, imageRef })) memory.append(k, text, date, receipt);
 }
+
+interface WindowOpened { agent: string; by: 'user' | 'agent'; task: string }
+/** The quiet work entry Main receives when a connected window opens. Keep the advice in one final paragraph. */
+export function formatWindowOpened({ agent, by, cwd, task, external }: WindowOpened & { cwd: string; external: boolean }) {
+  const who = by === 'agent' ? 'An agent' : 'User';
+  const where = external ? `${cwd}, in a Pi window of its own` : cwd;
+  const what = external ? 'It sends' : 'It stays open between replies and sends';
+  return `[${agent}] ${who} started a connected conversation in ${where}. That agent is handling this request with the user directly. Initial message: ${task}\n\n${what} a final handoff on completion or disconnect. While open, zoom("${agent}") reads its conversation so far and tell reaches it.`;
+}
+/** Read a window start from the log without depending on the advice's wording. Before “Initial message”,
+ * the advice was separated from the task by a single newline. */
+export function parseWindowOpened(text: string): WindowOpened | undefined {
+  const head = /^\[([\w-]+)\] (User|An agent) started a connected conversation in .+?(\. Initial message|\. Initial request|; don't do it yourself): /s.exec(text);
+  if (!head) return;
+  const end = text.lastIndexOf(head[3] === '. Initial message' ? '\n\n' : '\n');
+  if (end < head[0].length) return;
+  return { agent: head[1], by: head[2] === 'An agent' ? 'agent' : 'user', task: text.slice(head[0].length, end) };
+}
+
 /** Ends a child conversation's first input, before its task. */
-export const TASK_HEADER = '\n\nYour task:\n';
+const TASK_HEADER = '\n\nYour task:\n';
 /** A child conversation's first input: the view, then optionally the exchange before the run and the run so far as `kind: text`
- * lines (each image as `[image]`), then its task. With the view and task alone, it is what Pi's subagents get. */
-export function childInput({ view, previous = [], run = [], task }: { view: string; previous?: readonly AnyMessage[]; run?: readonly AnyMessage[]; task: string }) {
+ * lines (each image as `[image]`), an optional note (e.g. batch mates), then its task. */
+export function childInput({ view, previous = [], run = [], note, task }: { view: string; note?: string; previous?: readonly AnyMessage[]; run?: readonly AnyMessage[]; task: string }) {
   const part = (title: string, messages: readonly AnyMessage[]) => {
     const lines = messages.flatMap(m => said(m, { imageRef: () => '[image]' })).map(([kind, text]) => `${kind}: ${text}`);
     return lines.length ? [`${title}:\n${lines.join('\n')}`] : [];
   };
-  return `${[view, ...part('The exchange before this run', previous), ...part('This run so far', run)].join('\n\n')}${TASK_HEADER}${task}`;
+  return `${[view, ...part('The exchange before this run', previous), ...part('This run so far', run), ...(note ? [note] : [])].join('\n\n')}${TASK_HEADER}${task}`;
+}
+const VIEW_CLOSE = '\n</chat>';
+/** View lines contain no newlines. The first closing line ends the view, even if the task quotes another. */
+export function viewEnd(text: string) {
+  const close = text.indexOf(VIEW_CLOSE);
+  return close < 0 ? undefined : close + VIEW_CLOSE.length;
+}
+/** Keep the original suffix (sibling notes, expanded skills, etc.) and give the cache marker a text block. */
+export function replaceView(message: UserMessage, view: string): UserMessage | undefined {
+  const [block, ...rest] = typeof message.content === 'string' ? [{ type: 'text' as const, text: message.content }] : message.content;
+  if (block?.type !== 'text' || !isView(block.text)) return;
+  const end = viewEnd(block.text);
+  if (end === undefined) return;
+  return { ...message, content: [{ ...block, text: view + block.text.slice(end) }, ...rest] };
+}
+/** Pi's subagent input has just a view and possibly a single-line note before the task.
+ * Only the task expands skills; zoom keeps its heading but omits the view and note. */
+export function splitChildTask(text: string) {
+  const end = viewEnd(text);
+  if (end === undefined) return;
+  const header = text.indexOf(TASK_HEADER, end);
+  if (header < 0) return;
+  const at = header + TASK_HEADER.length;
+  return { prefix: text.slice(0, at), task: text.slice(at), withHeader: text.slice(header).trimStart() };
 }
 /** A text block that is only an image's ref, which a host may send in the image's place until the request is built (durable). */
 const isRef = (block: TextContent | ImageContent) => block.type === 'text' && refName(block.text) !== undefined;

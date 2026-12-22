@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { readLimits } from '../src/limits.ts';
@@ -28,7 +28,10 @@ for (const name of ['work', 'personal']) {
 rememberProfile('personal');
 
 /** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; later?: ExtensionFactory; headers?: Record<string, string>; error?: string; api?: 'anthropic-messages' | 'openai-completions' } = {}) {
+async function headless(mode: 'print' | 'rpc', options: {
+  flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory;
+  tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string; api?: 'anthropic-messages' | 'openai-completions';
+} = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -39,7 +42,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
       sent.push(JSON.stringify(context.messages));
       const last = context.messages.at(-1);
       const prompt = textContent(last && 'content' in last ? last.content : '');
-      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `OK to: ${prompt}` }],
+      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: options.answer ?? `OK to: ${prompt}` }],
         api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
       const stream = createAssistantMessageEventStream();
       // An answer comes with the provider's headers, as Pi's own providers hand them over; one that is refused comes with none.
@@ -53,11 +56,11 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   });
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
-    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat, ...options.later ? [options.later] : []] });
+    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [...options.earlier ? [options.earlier] : [], optchat, ...options.later ? [options.later] : []] });
   await loader.reload();
   const manager = SessionManager.create(dir, join(dir, 'sessions'));
   if (options.bound) manager.appendCustomEntry('optchat.profile', { name: options.bound });
-  const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager, tools: [] });
+  const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager, tools: options.tools ?? [] });
   if (options.flag) session.extensionRunner.setFlagValue('optchat-profile', options.flag);
   if (options.agent !== undefined) session.extensionRunner.setFlagValue('optchat-agent', options.agent);
   if (options.connect) session.extensionRunner.setFlagValue('optchat-connect', options.connect);
@@ -73,7 +76,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   };
   const bindings = () => manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []);
   const close = async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); };
-  return { ask, bindings, close, errors, notes, sent, session };
+  return { ask, bindings, close, errors, notes, sent, session, entries: () => manager.getEntries() };
 }
 
 test('a headless run without a binding or --optchat-profile is plain Pi: it answers, and no profile is picked or created', async () => {
@@ -100,27 +103,38 @@ test('--optchat-profile still opens that profile headlessly', async () => {
   } finally { await pi.close(); }
 });
 
-for (const mode of ['print', 'rpc'] as const) for (const flag of [undefined, 'work'])
+for (const [mode, role] of [['print', 'plain'], ['rpc', 'plain'], ['print', 'owner'], ['rpc', 'owner'], ['rpc', 'window']] as const)
   for (const api of ['anthropic-messages', 'openai-completions'] as const)
-    test(`${mode} ${api} caching is managed only with an active OptChat profile (${flag ?? 'plain Pi'})`, async () => {
-      const pi = await headless(mode, { flag, api });
+    test(`${mode} ${api} caching follows the session's role (${role})`, async t => {
+      if (role === 'window') {
+        const owner = await headless('rpc', { flag: 'work' });
+        t.after(owner.close);
+        assert.deepEqual(owner.errors, []);
+      }
+      const pi = await headless(mode, { api, flag: role === 'plain' ? undefined : 'work', connect: role === 'window' ? 'join' : undefined });
       try {
+        assert.deepEqual(pi.errors, []);
         const runner = pi.session.extensionRunner;
         const warming = await runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action: 'warm',
           warmCost: 0.01, missCost: 0.1, continuationProbability: 0.5 });
-        // A pasted OptChat view is ordinary input in plain Pi, even though it matches OptChat's cache format.
+        // A user can paste a view into plain Pi. Keep Pi's original blocks and one-hour TTLs in that case.
+        const prefix = '<chat>\n0+1|user: Earlier request\n1+1|talk: Earlier answer\n2+1|user: Continue\n';
+        const native = { type: 'ephemeral', ttl: '1h' };
         const payload = {
-          system: [{ type: 'text', text: 'Instructions', cache_control: { type: 'ephemeral', ttl: '1h' } }],
-          messages: [{ role: 'user', content: [{ type: 'text', text: '<chat>\n0+1|user: Earlier request\n1+1|talk: Earlier answer\n2+1|user: Continue\n</chat>',
-            cache_control: { type: 'ephemeral', ttl: '1h' } }] }],
+          system: [{ type: 'text', text: 'Instructions', cache_control: native }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: prefix + '</chat>', cache_control: native }] }],
         };
-        const original = structuredClone(payload), output = await runner.emitBeforeProviderRequest(payload);
-        if (flag && api === 'anthropic-messages') {
-          assert.notDeepEqual(output, original, 'an active profile still applies OptChat cache marks');
-          assert.equal('cache_control' in payload.system[0], false);
-          assert.ok(payload.messages[0].content.length > 1, 'the memory view is split into cache blocks');
-        } else assert.deepEqual(output, original, 'native cache marks, TTLs and blocks stay intact');
-        assert.equal(warming, flag ? 'stop' : 'warm', 'plain Pi keeps its own warming decision');
+        const output = await runner.emitBeforeProviderRequest(structuredClone(payload));
+        if (role !== 'plain' && api === 'anthropic-messages') {
+          assert.deepEqual(output, {
+            system: [{ type: 'text', text: 'Instructions' }],
+            messages: [{ role: 'user', content: [
+              { type: 'text', text: prefix, cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: '</chat>', cache_control: { type: 'ephemeral' } },
+            ] }],
+          }, 'OptChat marks the last whole view block and the end of the request');
+        } else assert.deepEqual(output, payload, 'native cache marks, TTLs and blocks stay intact');
+        assert.equal(warming, role === 'plain' ? 'warm' : 'stop', 'only OptChat sessions stop warming');
         assert.deepEqual(pi.errors, []);
       } finally { await pi.close(); }
     });
@@ -183,6 +197,51 @@ test('the model gets the system prompt Pi has now, with sections extensions load
     assert.match(pi.sent[0], /You are OptChat/);
     assert.match(pi.sent[0], /SECTION-FROM-LATER-EXTENSION/);
   } finally { await pi.close(); }
+});
+
+for (const order of ['earlier', 'later'] as const) test(`request-only prompt and tool changes survive extensions loaded ${order} without persisting`, async t => {
+  for (const change of ['append', 'prepend', 'replace', 'clear', 'sections'] as const) await t.test(change, async () => {
+    let revision = 1;
+    const extension: ExtensionFactory = pi => {
+      pi.on('before_agent_start', event => { event.systemPromptOptions.sections.fixture = 'BASELINE_SECTION'; });
+      pi.on('context_with_system', event => {
+        if (!revision) return;
+        const marker = `REQUEST_PROMPT_${revision}`;
+        if (change === 'sections') return { messages: [...event.messages, { role: 'system', content: '', timestamp: 0,
+          sections: { fixture: null, request: marker }, toolsRemoved: [{ name: 'date' }] }] };
+        const prompt = getCurrentSystemPrompt(event.messages), head = getCurrentSystemMessage(event.messages)!;
+        const content = change === 'append' ? `${prompt}\n${marker}` : change === 'prepend' ? `${marker}\n${prompt}` : change === 'clear' ? '' : marker;
+        return { messages: [{ role: 'system', timestamp: 0, content, toolsAdded: head.toolsAdded?.filter(tool => tool.name !== 'date') },
+          ...event.messages.filter(message => message.role !== 'system')] };
+      });
+    };
+    const name = `request-${order}-${change}`;
+    createProfile(name); saveConfig(profilePath(name), loadConfig(profilePath('work')));
+    const pi = await headless('print', { flag: name, tools: ['zoom', 'date'], answer: 'OK', [order]: extension });
+    try {
+      for (revision = 1; revision <= 2; revision++) {
+        await pi.ask(`Request ${revision}.`);
+        const messages = JSON.parse(pi.sent.at(-1)!), prompt = getCurrentSystemPrompt(messages);
+        if (change === 'clear') assert.equal(prompt, '', 'an explicitly empty prompt stays empty');
+        else {
+          assert.deepEqual(prompt.match(/REQUEST_PROMPT_\d+/g), [`REQUEST_PROMPT_${revision}`], 'only the current revision is sent');
+          if (change === 'prepend' || change === 'replace') assert.ok(prompt.startsWith(`REQUEST_PROMPT_${revision}`));
+          if (change === 'replace') assert.equal(prompt, `REQUEST_PROMPT_${revision}`);
+          else assert.match(prompt, /You are OptChat/, 'additive edits preserve OptChat instructions');
+          if (change === 'append' || change === 'prepend') assert.match(prompt, /BASELINE_SECTION/);
+          if (change === 'sections') assert.ok(!prompt.includes('BASELINE_SECTION'), 'a deleted section is not restored');
+        }
+        assert.deepEqual(getCurrentTools(messages).map(tool => tool.name), ['zoom'], 'the prompt and tools describe the same request');
+      }
+      revision = 0; await pi.ask('The extension no longer edits the request.');
+      const messages = JSON.parse(pi.sent.at(-1)!), prompt = getCurrentSystemPrompt(messages);
+      assert.doesNotMatch(prompt, /REQUEST_PROMPT_/);
+      assert.match(prompt, /You are OptChat/); assert.match(prompt, /BASELINE_SECTION/);
+      assert.deepEqual(getCurrentTools(messages).map(tool => tool.name), ['zoom', 'date']);
+      assert.doesNotMatch(JSON.stringify(pi.entries()), /REQUEST_PROMPT_/, 'request-time changes do not rewrite session history');
+      assert.deepEqual(pi.errors, []);
+    } finally { await pi.close(); }
+  });
 });
 
 test('a requested profile that cannot open fails visibly and does not run without memory', async () => {

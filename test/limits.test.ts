@@ -51,6 +51,28 @@ test('a subscription\'s limits are read from an answer\'s headers, saved whole, 
   }
 });
 
+test('an account on a monthly spend cap (overage-only headers, or alongside 5h/7d) keeps limits.json up to date', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-limits-overage-'));
+  const overageHeaders = {
+    'anthropic-ratelimit-unified-overage-in-use': 'true',
+    'anthropic-ratelimit-unified-overage-reset': '1798761600',
+    'anthropic-ratelimit-unified-overage-status': 'allowed',
+    'anthropic-ratelimit-unified-overage-utilization': '0.06',
+    'anthropic-ratelimit-unified-representative-claim': 'overage',
+    'anthropic-ratelimit-unified-reset': '1798761600',
+    'anthropic-ratelimit-unified-status': 'allowed',
+  };
+  const overageLimit = { window: 'overage' as const, used: 0.06, resets: '2027-01-01T00:00:00.000Z', reached: false };
+  noteLimits(dir, overageHeaders, NOW);
+  assert.deepEqual(readLimits(dir), { at: AT, overage: true, limits: [overageLimit] });
+
+  // When Anthropic sends overage with a reset timestamp alongside 5h and 7d, all three windows are recorded.
+  assert.deepEqual(
+    limitsFrom({ ...HEADERS, 'anthropic-ratelimit-unified-overage-reset': '1798761600', 'anthropic-ratelimit-unified-overage-utilization': '0.25', 'anthropic-ratelimit-unified-overage-status': 'rejected' }, NOW),
+    { at: AT, overage: true, limits: [...SAVED.limits, { window: 'overage', used: 0.25, resets: '2027-01-01T00:00:00.000Z', reached: true }] },
+  );
+});
+
 test('a request the provider turns away for a rate limit is noted with the windows as they were, and the next good answer clears it', () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-limits-'));
   noteRefusal(dir, '500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', NOW);
