@@ -129,6 +129,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const owner = workspace ? 'worker' : 'main window';
   type Connection = Awaited<ReturnType<typeof connectWindow>>;
   let connection: Connection | undefined, registered = false, queued = false, completed = false, closed = false, permanentError = false;
+  let completionMarker: Promise<void> | undefined;
   /** What the owner takes from a registered window (see REMOTE_ACTIONS): an older one starts no agents for it. */
   let owns: string[] = [];
   /** Set by /complete: reports and guidance still on their way go into the handoff, not into its handoff turn; the owner sends later reports to the main chat. */
@@ -407,10 +408,12 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
-      const last = command.sessionManager.getLeafEntry();
-      if (last) await waitPast(entryTime(last));
-      pi.appendEntry(COMPLETED_TYPE, { window: id });
-      completed = true; clearInterval(reconnect); publish();
+      // The handoff is already delivered or queued. Shutdown must not replace it with a disconnect while the marker waits.
+      completed = true; clearInterval(reconnect);
+      completionMarker = markCompleted(command);
+      await completionMarker;
+      if (closed) return;
+      publish();
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
@@ -425,9 +428,16 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           await connection.request('suspend', undefined, undefined, { timeout: 500 }).catch(() => {});
         }
         connection?.close();
+        await completionMarker;
       }
     },
   };
+
+  async function markCompleted(command: ExtensionCommandContext) {
+    const last = command.sessionManager.getLeafEntry();
+    if (last) await waitPast(entryTime(last));
+    pi.appendEntry(COMPLETED_TYPE, { window: id });
+  }
 
   async function writeHandoff(command: ExtensionCommandContext, undelivered: string[], unread: string[]) {
     handingOff = true;
