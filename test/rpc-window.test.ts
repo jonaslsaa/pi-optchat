@@ -87,12 +87,9 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
 
 /** The window's `after` is where its conversation starts: a host that shows messages from it shows what the agent read, then its reply. */
 function assertBoundary(window: Awaited<ReturnType<typeof rpc>>) {
-  const role = window.role(), branch = window.session.sessionManager.getBranch();
-  const marker = branch.findLastIndex(e => e.type === 'custom' && e.customType === 'optchat-window-completed');
-  const reply = branch[marker - 1];
-  assert.ok(role?.role === 'window' && reply?.type === 'message');
-  assert.equal(role.after, Math.max(Date.parse(branch[marker].timestamp), reply.message.timestamp + 1));
-  const shown = window.session.messages.filter(m => m.timestamp >= role.after!);
+  const role = window.role(), marker = window.session.sessionManager.getBranch().findLast(e => e.type === 'custom' && e.customType === 'optchat-window-completed');
+  assert.ok(role?.role === 'window' && marker && role.after === Date.parse(marker.timestamp), 'the boundary is the completion marker');
+  const shown = window.session.messages.filter(m => m.role !== 'system' && m.timestamp >= role.after!).slice(role.skipAtBoundary ?? 0);
   assert.deepEqual(shown.map(m => m.role), ['user', 'assistant'], 'from it on: the request the agent read, and its reply');
 }
 
@@ -270,19 +267,25 @@ test('a resumed window keeps a prompt written in the same millisecond as the pre
   t.after(owner.close);
   const saved = SessionManager.create(root, root), timestamp = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now: timestamp });
-  saved.appendMessage(fauxAssistantMessage('Old handoff.', { timestamp }));
+  const old = saved.appendMessage(fauxAssistantMessage('Old handoff.', { timestamp }));
   saved.appendCustomEntry('optchat-window-completed', { window: 'old' });
-  saved.appendMessage({ role: 'user', content: 'New question.', timestamp });
+  const removed = saved.appendMessage({ role: 'user', content: 'Removed question.', timestamp });
+  const question = saved.appendMessage({ role: 'user', content: 'New question.', timestamp });
+  // Another branch finishes in the same millisecond, later in the file but off this window's path.
+  saved.branch(old);
+  saved.appendCustomEntry('optchat-window-completed', { window: 'other' });
+  saved.branch(question);
+  saved.appendContextEdit(removed, null);
   t.mock.timers.reset();
 
   const win = await rpc(name, undefined, 'rpc', true, undefined, { sessionFile: saved.getSessionFile()! });
   t.after(win.close);
   const role = win.role();
   assert.ok(role?.role === 'window' && role.after === timestamp);
-  assert.equal(role.keepAtBoundary, 1, 'only the new prompt belongs to this window at the cutoff');
+  assert.equal(role.skipAtBoundary, 1, 'only the old handoff is skipped at the cutoff');
   await win.ask('Follow up.');
   assert.match(win.sent[0].messages.join(' '), /New question/);
-  assert.doesNotMatch(win.sent[0].messages.join(' '), /Old handoff/);
+  assert.doesNotMatch(win.sent[0].messages.join(' '), /Old handoff|Removed question/);
   await win.ask('/complete');
   const copy = readFileSync(readRun(profilePath(name), role.id).sessionFile!, 'utf8');
   assert.match(copy, /New question/);

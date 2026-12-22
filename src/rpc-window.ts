@@ -6,7 +6,7 @@ import type { Static } from 'typebox';
 import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import { record } from './core/cache.ts';
 import type { PageRequest } from './core/tools.ts';
-import { sessionEntryToContextMessages, type BeforeAgentStartEvent, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
+import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
 import { MemoryReader } from './memory.ts';
@@ -25,7 +25,7 @@ import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript
  */
 export const ROLE_STATUS = 'optchat.role';
 export type Role = { role: 'owner'; profile: string }
-  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number; keepAtBoundary?: number };
+  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number; skipAtBoundary?: number };
 const RECONNECT_MS = 5000;
 
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
@@ -65,14 +65,6 @@ function windowEnded(dir: string, id: string) {
   return queuedWindows(dir).some(w => w.id === id && (w.reason !== undefined || !!w.completing));
 }
 
-const entryTime = (entry: SessionEntry) => entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
-
-// Let Pi timestamp the next prompt after the last entry. Bound the wait in case the clock moved back.
-async function waitPast(timestamp: number) {
-  const ahead = timestamp - Date.now();
-  if (ahead >= 0 && ahead < 50) await new Promise(resolve => setTimeout(resolve, ahead + 2));
-}
-
 /**
  * A connected window whose agent runs here, in its own Pi process: an RPC host's second session on a profile another Pi owns.
  * Pi's own agent loop answers, so the host shows everything and its tools, approvals and MCP stay its own. Memory is read from disk
@@ -104,11 +96,13 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (handoffStarted || windowEnded(dir, savedId)) {
         // Never resurrect a conversation whose /complete or explicit end already ran, even if Pi died before writing COMPLETED_TYPE.
         const lastTs = activeBranch.reduce((max, entry) => {
-          const ts = entryTime(entry);
+          const ts = entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
           return Number.isFinite(ts) ? Math.max(max, ts) : max;
         }, 0);
         if (lastTs > 0) {
-          await waitPast(lastTs);
+          const now = Date.now();
+          // Bounded step past a same-millisecond entry; never spin on clock-skewed future timestamps.
+          if (lastTs >= now && lastTs - now < 50) await new Promise(resolve => setTimeout(resolve, lastTs - now + 2));
           after = Date.now();
         }
       } else {
@@ -124,15 +118,20 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     }
   }
-  // Pi stamps a fresh prompt after this hook. If an older session already has messages
-  // in the marker's millisecond, keep just the ones that follow it on this branch.
-  let keepAtBoundary = 0;
-  if (after !== undefined && after === completedAt && endedAt > 0 && entryTime(branch[endedAt - 1]) === after) {
-    await waitPast(after);
-    keepAtBoundary = activeBranch.filter(entry => entryTime(entry) === after)
-      .flatMap(sessionEntryToContextMessages).filter(message => message.role !== 'system').length;
-    if (!keepAtBoundary) after++;
-  }
+  // The host and the agent see messages without the marker. Count only those before it that
+  // pass the time filter and still appear in Pi's context after edits and compaction.
+  const afterEntry = after === completedAt ? ended?.id : undefined;
+  const overlap = after !== undefined && afterEntry && branch.some((entry, i) => i < endedAt
+    && (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after);
+  const previousAtBoundary = () => {
+    if (!overlap || after === undefined) return 0;
+    let count = 0;
+    for (const { sourceEntry, messages } of ctx.sessionManager.buildSessionProjection().entries) {
+      if (sourceEntry.id === afterEntry) return count;
+      for (const message of messages) if (message.role !== 'system' && message.timestamp >= after) count++;
+    }
+    return 0;
+  };
   const memory = await windowMemory(dir, !!workspace);
   let config = memory.settings();
   const owner = workspace ? 'worker' : 'main window';
@@ -165,7 +164,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed,
-      ...(after === undefined ? {} : { after }), ...(keepAtBoundary ? { keepAtBoundary } : {}) } satisfies Role));
+      after, skipAtBoundary: previousAtBoundary() || undefined } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
   // Once the owner or queue has the handoff, retry only the marker if writing it fails.
@@ -206,7 +205,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const self = (): RemoteWindow => {
     const model = ctx.model, session = ctx.sessionManager.getSessionFile();
     return { id, task: task ?? '', cwd: ctx.cwd, model: model ? `${model.provider}/${model.id}` : 'unknown', thinking: pi.getThinkingLevel(), pid: process.pid,
-      ...(session ? { session } : {}), ...(after === undefined ? {} : { after }), receives: true, ...(persistent ? { persistent: true } : {}), ...(late ? { completing: true } : {}) };
+      ...(session ? { session } : {}), after, afterEntry, receives: true, ...(persistent ? { persistent: true } : {}), ...(late ? { completing: true } : {}) };
   };
   /**
    * Connects, and registers with the owner once there is a request; without one reachable, queues itself so a kill can't lose the
@@ -353,9 +352,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {
       // System messages carry the prompt and tool state (the first, then any changes), not the conversation: they all stay.
-      const boundary = keepAtBoundary ? messages.filter(m => m.role !== 'system' && m.timestamp === after).slice(-keepAtBoundary) : undefined;
-      let own = after === undefined ? messages : messages.filter(message => message.role === 'system'
-        || message.timestamp > after || message.timestamp === after && (!boundary || boundary.includes(message)));
+      const skip = previousAtBoundary();
+      let seen = 0;
+      let own = after === undefined ? messages : messages.filter(message => message.role === 'system' || message.timestamp >= after && seen++ >= skip);
       if (handingOff) {
         // An aborted turn can leave a steered `optchat-report` message in Pi's steering queue, which `runLoop` drains after
         // our hidden `HANDOFF_TYPE` prompt. Drop anything appended after the handoff request so the model answers the handoff.
@@ -406,6 +405,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (steered.length) {
         const read = new Map<string, number>();
         for (const entry of command.sessionManager.getBranch()) {
+          if (entry.id === afterEntry) read.clear();
           if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (after === undefined || Date.parse(entry.timestamp) >= after)) {
             const body = textContent(entry.content);
             read.set(body, (read.get(body) ?? 0) + 1);

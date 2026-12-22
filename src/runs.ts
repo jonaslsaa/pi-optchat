@@ -49,6 +49,7 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
     && Number.isSafeInteger(value.pid) && (value.title === undefined || typeof value.title === 'string')
     && (value.session === undefined || typeof value.session === 'string' && value.session.endsWith('.jsonl'))
     && (value.after === undefined || typeof value.after === 'number')
+    && (value.afterEntry === undefined || typeof value.afterEntry === 'string')
     && (value.receives === undefined || typeof value.receives === 'boolean')
     && (value.persistent === undefined || typeof value.persistent === 'boolean')
     && (value.completing === undefined || typeof value.completing === 'boolean');
@@ -57,7 +58,7 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
 export function runMessages(run: RunInfo): AgentMessage[] {
   const file = run.sessionFile ?? (placement(run) === 'window' ? run.window?.session : undefined);
   if (!file || !existsSync(file)) return [];
-  return sessionMessages(file, run.id, run.window?.after);
+  return sessionMessages(file, run);
 }
 /** What a window that ended with `/complete` sends the owner (or queues for the next one): its handoff text plus any unread guidance/reports. */
 export interface RemoteHandoff { text?: string; undelivered?: string[]; unread?: string[] }
@@ -91,15 +92,16 @@ const windowOf = (details: unknown) => typeof details === 'object' && details !=
 
 /** A queued handoff can arrive after its file was reused. A completion on another branch is not our end.
  * Older windows tagged only the handoff request, not the completion marker itself. */
-export function windowEntries(file: string, id: string, after?: number) {
+export function windowEntries(file: string, { id, window }: RunInfo) {
+  const { after, afterEntry } = window ?? {};
   const own = [];
   let handoff: string | undefined;
   for (const entry of parseSessionEntries(readFileSync(file, 'utf8'))) {
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) handoff = windowOf(entry.details);
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) {
       if ((windowOf(entry.data) ?? handoff) === id) break;
-      // Entries on both sides can share the cutoff. Keep the header and start at the marker.
-      if (after === Date.parse(entry.timestamp)) own.splice(own[0]?.type === 'session' ? 1 : 0);
+      // A marker on another branch can share the timestamp. Only ours starts this transcript.
+      if (entry.id === afterEntry) own.splice(own[0]?.type === 'session' ? 1 : 0);
       handoff = undefined;
     }
     if (entry.type === 'session' || after === undefined || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after) own.push(entry);
@@ -115,9 +117,9 @@ export function windowEntries(file: string, id: string, after?: number) {
  * its window ID, so reopening a session after an interrupted `/complete` (no `COMPLETED_TYPE` marker) starts a fresh
  * window ID whose subsequent delivered guidance is always kept.
  */
-export function sessionMessages(file: string, id?: string, after?: number): AgentMessage[] {
+export function sessionMessages(file: string, run?: RunInfo): AgentMessage[] {
   // A live agent may still be writing. SessionManager.open can initialize or migrate the file.
-  const entries = id && after !== undefined ? windowEntries(file, id, after) : parseSessionEntries(readFileSync(file, 'utf8'));
+  const entries = run?.window?.after !== undefined ? windowEntries(file, run) : parseSessionEntries(readFileSync(file, 'utf8'));
   let handoffWindow: string | null | undefined;
   return entries.flatMap(entry => {
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details) ?? null; return []; }
