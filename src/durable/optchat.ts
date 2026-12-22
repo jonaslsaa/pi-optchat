@@ -23,6 +23,8 @@ const remembered = (entry: EntryRecord) => !ResetEntry.is(entry) ? chat(entry).m
 /** Each message OptChat logs from a Pi entry carries the entry's id, so the log itself says how far it has read Pi's transcript. */
 const RECEIPT = 'pi:';
 const OPTCHAT_SECTION = 'optchat';
+// Pi Durable checks for `decline` in 1.5 and 1.6 and reads `kind` from 1.7 on.
+const DECLINE_COMPACTION = { kind: 'decline', decline: true } as const;
 /** The answer that ends a run, whether it succeeded, failed or was aborted. */
 const endsRun = (m: Message) => m.role === 'assistant' && m.stopReason !== 'toolUse';
 const encoder = new TextEncoder();
@@ -296,7 +298,7 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
       name: 'optchat',
       tools,
       sections: [section(OPTCHAT_SECTION, ({ conversationId }) => conversationId === id ? text : childPrompt, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), ...sharedPrompt ? [hook(GenerationTask, sharedPrompt)] : [], hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
+      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), ...sharedPrompt ? [hook(GenerationTask, sharedPrompt)] : [], hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? DECLINE_COMPACTION : undefined })],
       tasks: [Remember],
     }),
     /** The first input of a child conversation that sees OptChat's memory as the conversation's next request would: the view (with
