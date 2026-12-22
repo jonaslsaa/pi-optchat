@@ -172,7 +172,6 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const writeMarker = () => {
     pi.appendEntry(COMPLETED_TYPE, { window: id });
     markerPending = false;
-    publish();
   };
   /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
@@ -429,7 +428,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
       completed = true; clearInterval(reconnect);
-      markerPending = true; writeMarker();
+      markerPending = true;
+      try { writeMarker(); } finally { publish(); }
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
