@@ -323,6 +323,49 @@ test('after a turn adds up to 60 blocks of lines, a mark of the next call still 
   assert.ok(!found(400), 'beyond 60 blocks the last entry is out of reach');
 });
 
+test('a mark on the system prompt takes the place of the view mark 40 blocks back, and a request with no view keeps its own marks', () => {
+  const line = '0+1|summary of a decision\n', view = '<chat>\n' + line.repeat(1000) + '</chat>', mark = { type: 'ephemeral' };
+  const payload = (content: { type: string, text: string }[]) => ({
+    system: [{ type: 'text', text: 'identity', cache_control: mark }, { type: 'text', text: 'system', cache_control: mark }],
+    tools: [{ name: 'zoom', cache_control: mark }], messages: [{ role: 'user', content }],
+  });
+  const output = cachePayload(payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), { system: true }) as ReturnType<typeof payload>;
+  assert.equal((JSON.stringify(output).match(/cache_control/g) ?? []).length, 4, 'Anthropic\'s limit');
+  assert.deepEqual(output.system.map(block => 'cache_control' in block), [false, true], 'the prompt\'s last block, which the tools come before');
+  assert.ok(!('cache_control' in output.tools[0]));
+  const blocks = output.messages[0].content, pieces = splitView(view).length;
+  assert.deepEqual(blocks.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 22, pieces - 2, blocks.length - 1]);
+  const marks = (lines: number) => (cachePayload(payload([{ type: 'text', text: '<chat>\n' + line.repeat(lines) + '</chat>' }]), { system: true }) as ReturnType<typeof payload>)
+    .messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []);
+  const found = (added: number) => marks(1000 + added).some(next => marks(1000).some(last => next >= last && next - last <= 20));
+  assert.ok([4, 100, 160].every(found) && !found(240), 'the next call finds the last one\'s view after up to 40 blocks of new lines');
+  const unended = cachePayload(payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), { system: true, end: false }) as ReturnType<typeof payload>;
+  assert.deepEqual(unended.messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 42, pieces - 22, pieces - 2], 'with no mark at the end, the view keeps its three');
+  for (const empty of [undefined, '', [{ type: 'text', text: '' }]]) {
+    const out = cachePayload({ ...payload([{ type: 'text', text: view }, { type: 'text', text: 'new question' }]), system: structuredClone(empty) }, { system: true }) as { system?: unknown; messages: [{ content: { cache_control?: unknown }[] }] };
+    assert.deepEqual(out.system, empty, 'missing or empty system prompt is left untouched, never marked');
+    assert.deepEqual(out.messages[0].content.flatMap((b, j) => 'cache_control' in b ? [j] : []), [pieces - 42, pieces - 22, pieces - 2, out.messages[0].content.length - 1], 'view keeps all three marks when no system mark is placed');
+  }
+  const plain = payload([{ type: 'text', text: 'no view here' }]);
+  assert.deepEqual(cachePayload(structuredClone(plain), { system: 'sys' }), plain);
+});
+
+test('a mark after the shared start of the system prompt lets requests whose prompts go on differently read one entry', () => {
+  const view = '<chat>\n' + '0+1|summary of a decision\n'.repeat(200) + '</chat>', shared = 'You are a helpful agent.\n\nHow to use the tools.';
+  const request = (own: string, system: unknown = [{ type: 'text', text: 'identity' }, { type: 'text', text: shared + own }]) =>
+    cachePayload({ tools: [{ name: 'zoom' }], system, messages: [{ role: 'user', content: [{ type: 'text', text: view }] }] }, { system: shared }) as
+      { tools: unknown[], system: { type: string, text: string, cache_control?: unknown }[] };
+  const [ada, grace] = [request('\n\nThe user is Ada.'), request('\n\nThe user is Grace.')];
+  // Anthropic caches tools, then system, then messages, and an entry is the request up to a mark.
+  const entry = ({ tools, system }: typeof ada) => JSON.stringify([tools, system.slice(0, system.findIndex(block => 'cache_control' in block) + 1)]);
+  assert.equal(entry(ada), entry(grace));
+  assert.deepEqual(ada.system.slice(1), [{ type: 'text', text: shared, cache_control: { type: 'ephemeral' } }, { type: 'text', text: '\n\nThe user is Ada.' }]);
+  assert.equal(ada.system.slice(1).map(block => block.text).join(''), shared + '\n\nThe user is Ada.', 'the prompt reads as it did');
+  assert.deepEqual(request('', 'Another prompt.').system, [{ type: 'text', text: 'Another prompt.', cache_control: { type: 'ephemeral' } }],
+    'a prompt that starts differently, here given as a string, is marked at its end');
+  assert.deepEqual(request('').system.map(block => 'cache_control' in block), [false, true], 'so is a prompt that is only the shared text');
+});
+
 test('the most due pair is the one that ended longest ago in its own line size, so the view merges as Taelin\'s rollback push', () => {
   // Recipe §3.2: at T=10 the old rule, measured from a pair's first message, merged 0-7; push merges 8-9.
   assert.equal(mostDue([{ l: 2, i: 0 }, { l: 2, i: 1 }, { l: 0, i: 8 }, { l: 0, i: 9 }], 10, () => true), 2);
@@ -980,4 +1023,73 @@ test('placeView puts the view at its anchored request, else at the newest one, a
   assert.equal(kept.anchor, 2, 'an unchanged view stays put');
   assert.ok(text(kept.messages[1]).includes('VIEW') && !text(kept.messages[2]).includes('VIEW'));
   assert.equal(placeView([user('three', 3)], 'VIEW', 2).anchor, 3, 'an anchor compacted away moves to the newest request');
+});
+
+test('import summaries date the imported messages, not the surrounding chat or the model’s guesses', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const body = 'é'.repeat(225); // each long answer forces the next merge to compact
+  const calls: Compression[] = [];
+  const memory = new Memory(dir, async input => {
+    calls.push(input);
+    return `[IMP 2025-01-01] answer [IMP 2024-02-02] ${body}`;
+  });
+  try {
+    memory.append('user', 'Q'.repeat(600), '2026-11-23T08:00:00Z', undefined, origin);
+    memory.append('talk', 'A'.repeat(600), '2026-12-01T08:00:00Z', undefined, origin);
+    memory.append('talk', 'Earlier', '2026-10-02T08:00:00Z', undefined, { ...origin, source: 'codex' });
+    memory.append('user', 'Current question', '2027-01-01T09:30:00Z');
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    const answer = calls.find(c => !c.part.l && c.part.i === 1)!;
+    assert.match(answer.source, /^\[IMP 2026-12-01\] talk \(claude\): A/);
+    assert.equal(memory.summary({ l: 0, i: 1 }), `[IMP 2026-12-01] answer ${body}`);
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP 2026-11-23..2026-12-01] answer ${body}`);
+    assert.equal(memory.summary({ l: 1, i: 1 }), '[IMP 2026-10-02] talk (codex): Earlier\nuser: Current question');
+    const header = '[IMP 2026-10-02..2026-12-01] [+ live] ';
+    assert.equal(calls.find(c => c.part.l === 2)?.reservedBytes, bytes(header));
+    assert.equal(memory.summary({ l: 2, i: 0 }), `${header}answer ${body}`);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('a verbatim join that fits after flattening CRLF keeps each imported date and its trailing space', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const memory = new Memory(dir, async input => input.source);
+  try {
+    memory.append('user', 'a\r\n'.repeat(80), '2026-01-01', undefined, origin);
+    memory.append('user', 'b\r\n'.repeat(80), '2026-01-02', undefined, origin);
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP 2026-01-01] user: ${'a '.repeat(80)}\n[IMP 2026-01-02] user: ${'b '.repeat(80)}`);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('a header-only reply falls back to the start of both imported lines under one correct header', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const memory = new Memory(dir, async () => '[IMP 2025-01-01]', () => {});
+  try {
+    memory.append('user', 'a'.repeat(260), 'undated', undefined, origin);
+    memory.append('user', 'b'.repeat(260), '2026-01-02', undefined, origin);
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    const expected = `[IMP 2026-01-02] (not summarized: zoom it) user: ${'a'.repeat(260)} user: ${'b'.repeat(260)}`;
+    assert.equal(memory.summary({ l: 1, i: 0 }), expected.slice(0, NODE));
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('an undated import stays historical in a mixed merge, without erasing literal tags in prose', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const prose = 'fixed [IMP] dates, [IMP <day>] docs and [+ live] tag';
+  const calls: Compression[] = [];
+  const memory = new Memory(dir, async input => {
+    calls.push(input);
+    return `[IMP 2025-01-01] [+ live] ${prose} [IMP 2024-01-01] [+ live] yesterday`;
+  });
+  try {
+    memory.append('user', 'a'.repeat(260), '', undefined, origin);
+    memory.append('user', 'b'.repeat(260), '2026-01-02');
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    assert.equal(calls[0].historical, true);
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP] [+ live] ${prose} yesterday`);
+  } finally { await memory.close(); removeDir(dir); }
 });

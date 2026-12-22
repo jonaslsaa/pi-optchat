@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import { record } from './core/cache.ts';
 import { atomicWrite } from './store.ts';
 
-/** The windows a subscription's use is counted in, as the provider names them: five hours and seven days. */
-export const LIMIT_WINDOWS = ['5h', '7d'] as const;
+/** The windows a subscription's use is counted in, as the provider names them: five hours, seven days, and extra-usage spend (`overage`). */
+export const LIMIT_WINDOWS = ['5h', '7d', 'overage'] as const;
 /** One limit as the provider last counted it: the share of it that is used (1 is all of it; it can be more), when the window
  * starts again, and whether it is `reached`, which is when the provider refuses requests on it. */
 export interface Limit { window: typeof LIMIT_WINDOWS[number]; used: number; resets: string; reached: boolean }
