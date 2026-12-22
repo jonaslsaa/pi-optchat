@@ -15,7 +15,7 @@ const agentDir = process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'o
 after(() => removeDir(agentDir));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent, options: { mode?: 'tui' | 'print' | 'rpc'; flag?: string } = {}) {
+async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent, options: { mode?: 'tui' | 'print' | 'json' | 'rpc'; flag?: string } = {}) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
@@ -256,7 +256,7 @@ for (const names of [[], ['solo'], ['work', 'personal']]) test(`an unset default
 }));
 
 test('/new keeps the profile of the session it replaces', () => withHome('optchat-new-', async (dir, sessions) => {
-  createProfile('work'); createProfile('personal');
+  createProfile('work'); createProfile('personal'); saveDefaultProfile('personal');
   const previous = SessionManager.create(dir, join(dir, 'sessions'));
   previous.appendCustomEntry('optchat.profile', { name: 'work' });
   previous.appendMessage({ role: 'user', content: 'earlier turn', timestamp: Date.now() }); // Pi writes the file once it has a message
@@ -322,6 +322,7 @@ test('a saved default opens fresh interactive sessions, below explicit choices a
     [undefined, 'work', 'personal', 'tui', 'work'],
     ['work', undefined, 'personal', 'tui', 'work'],
     [undefined, undefined, undefined, 'print', undefined],
+    [undefined, undefined, undefined, 'json', undefined],
     [undefined, undefined, undefined, 'rpc', undefined],
   ] as const) {
     if (env) process.env.OPTCHAT_PROFILE = env; else delete process.env.OPTCHAT_PROFILE;

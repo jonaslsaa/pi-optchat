@@ -4,11 +4,13 @@
 
 A Pi extension that gives you one endless chat per profile, remembered through a summary tree instead of compaction. It implements [Victor Taelin's OptChat recipe](https://gist.github.com/VictorTaelin/91837951a5ce5b38f341ec1ba1df6449).
 
+> 🖥️ **Prefer a desktop app?** [OptChat for macOS and Linux](https://github.com/jonaslsaa/optchat-app) uses the same profiles and memory as your terminal.
+
 - **Memory**: every message is kept, and each turn starts from a fresh context holding a bounded view of everything so far.
 - **Profiles**: separate memories and instructions, such as `work` and `personal`.
 - **Subagents**: delegate tasks to background agents, watch them live, and send them guidance.
 - **Import**: bring in history from Claude Code (conversations and memories), Codex, Pi and [OMP](https://github.com/can1357/oh-my-pi), or ChatGPT.
-- **Connected windows**: a second Pi window on the same profile becomes a subagent you talk to directly, or opens an existing background subagent.
+- **Connected windows**: a second Pi window on the same profile becomes a subagent you talk to directly, or opens an existing background subagent. Ask a connected window to wrap up and hand back to Main. In the OptChat app you can also ask for a separate conversation to open in the background.
 
 It runs inside ordinary Pi, with no fork or separate launcher.
 
@@ -30,36 +32,38 @@ To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data 
 ## Quick start
 
 1. Restart Pi.
-2. Run `/optchat profile`, choose **+ Create profile**, and name it, for example `work`.
-3. Chat normally.
+2. In the startup picker, choose **+ Create profile** and name it, for example `work`. Inside a Git worktree you can also choose **+ Create project profile**.
+3. Chat normally. The footer shows the active profile.
 
-The footer shows the active profile. Memory follows the profile across directories and Pi sessions. Resumed sessions restore their profile, and `/new` keeps the window's choice once its session has a message. Fresh launches open the project profile when one exists; otherwise interactive Pi uses `OPTCHAT_PROFILE` if set, then your saved default. When no project, environment override or saved default applies, startup opens the profile picker.
+Run `/optchat profile` to open the picker at any time. Switching starts a fresh session. Resumed sessions restore their original choice, and `/new` keeps the window's choice once its session has a message.
 
-Run `/optchat profile` to switch or create a profile. Highlight a global profile and press uppercase **D** to make it the default for future interactive sessions; its name gains **(default)** immediately, without switching the current conversation. Profiles held by another Pi show **(in-use)**. There is no separate default settings menu. The preference is saved under `OPTCHAT_HOME` (normally `~/.optchat`) separately from the last-used profile.
+A fresh interactive launch uses `--optchat-profile work` if supplied, then the current worktree's project profile, then `OPTCHAT_PROFILE`, then your saved default. If none applies, Pi opens the picker, even if you have only one global profile.
 
-The bottom entry, **none**, initially carries **(default)** to indicate that no automatic default has been set. Startup still opens the picker in that case. Select it to start a fresh plain Pi session with native tools, prompts, caching and compaction, and no OptChat memory or footer. **Esc** also selects **none** when no profile is loaded; otherwise it closes the picker and keeps the current profile. Press **D** on **none** to clear the saved default and restore the startup picker. An existing global profile named `none` is shown as **none (global)**. A lone global profile is not automatically selected unless you make it the default. Existing session bindings, `--optchat-profile`, `/new` continuation, and project profiles take precedence over the saved default.
+- Highlight a global profile and press uppercase **D** to mark it **(default)** without switching conversations. This preference lives under `OPTCHAT_HOME` (normally `~/.optchat`) separately from the last-used profile.
+- Select **none** for plain Pi with native tools, prompts, caching and compaction. **Esc** selects **none** when no profile is loaded and otherwise keeps the current profile. A global profile named `none` appears as **none (global)**.
+- Press **D** on **none** to clear the saved default. **none (default)** means startup will ask you to choose when no other preference applies.
+- Profiles held by another Pi show **(in-use)**. If a project or saved default is busy at startup, select it in the picker for connection options, choose another profile, or press **Esc** for plain Pi.
 
-Use `pi --no-optchat` (for example, `pi --no-optchat -p "your task"`) to run plain Pi without a picker, project autoload or connection to another instance. This applies to interactive, print and RPC modes for the whole process, including `/new`, and takes precedence over saved bindings and other OptChat flags. It leaves saved profile choices unchanged. Agents receive five sentences distinguishing unattended launch modes, plain Pi, intentionally sharing an occupied profile, and children with their own project profiles. Print/RPC avoid interactive pickers but do not disable OptChat: by default an occupied profile is joined, its memory is available to the child, and the owner receives the child's handoff. Joined `-p` tasks run as the owner's configured subagents; RPC runs connected agents in their own processes.
-
-An orchestrator can launch multiple Pi children in their own project directories without `--no-optchat`: each loads its own project profile and keeps separate memory. Each project must be a separate Git repository or worktree (nested repositories work); ordinary subdirectories of one worktree share its project profile.
+Use `pi --no-optchat` to skip profile discovery, the picker and connections for the entire process, including `/new`. It takes precedence over saved bindings and all other OptChat flags and leaves saved choices unchanged.
 
 ### Headless and RPC
 
-- `pi -p`, `--mode rpc` and other extensions' runners can use an existing project profile, `--optchat-profile work`, or a saved session binding. `OPTCHAT_PROFILE` and the saved default apply to interactive Pi only. Without a selected profile, the run is plain Pi with no OptChat memory.
-- In hosts that create sessions themselves (Pi Web), send `/optchat profile work` as the first message of a new session.
-- If the profile is open in another Pi, `pi -p` joins it as a connected window by default, and so does an RPC session (one T3 Code thread or OptChat app window per process), with its agent running in its own process; `--optchat-connect auto|join|off` controls this.
+- Print, JSON and RPC sessions use a saved binding, an explicit `--optchat-profile work`, or an existing project profile. Otherwise they run plain Pi. The saved default and `OPTCHAT_PROFILE` apply only to interactive Pi.
+- In an unbound RPC or SDK session, send `/optchat profile work` as the first message to select a global profile.
+- By default, `pi -p` and RPC join a busy profile. The owner runs a joined print task as a subagent. A connected RPC agent runs in its own process. Both read shared memory and send the owner a handoff. Use `--optchat-connect auto|join|off` to control joining. JSON mode never joins.
+- To run a child independently, use `pi --no-optchat -p "your task"`. To give children separate memories, start each in a different worktree with its own project profile.
 
-Details, errors and join rules: [docs/connected-windows.md](docs/connected-windows.md#headless-and-rpc-runs).
+See [headless and RPC runs](docs/connected-windows.md#headless-and-rpc-runs) for connection rules and errors.
 
 ### Project profiles
 
-Inside a Git repository, `/optchat profile` offers **+ Create project profile**. It creates one memory at the Git worktree root's `.pi/optchat/` and switches to it in a fresh session. The footer uses the worktree directory's name; the picker marks it **(this project)** to distinguish it from a same-named global profile.
+Inside a Git worktree, `/optchat profile` offers **+ Create project profile**. It creates memory in `.pi/optchat/` at the worktree root and switches to it in a fresh session. The footer uses the worktree directory's name. The picker adds **(this project)** to distinguish it from a same-named global profile.
 
-Subsequent fresh launches anywhere in that worktree open the project profile automatically, without a picker. This includes print and RPC modes. Separate worktrees and nested repositories have separate project memories. Startup never creates a profile. Outside Git, or when no project profile exists, the saved interactive default applies. Project profiles cannot be saved as the default for other directories; project defaults saved by earlier builds are ignored.
+A fresh launch anywhere in that worktree automatically opens its existing project profile. Ordinary subdirectories share the same memory. Nested repositories and linked worktrees each have their own. Discovery never creates a profile. Project profiles cannot be saved as global defaults, and project defaults from earlier builds are ignored.
 
-Use `/optchat profile` to switch to a global profile or **none** for a session. `/new` keeps your selection, and resumed sessions retain their original profile directory even when launched elsewhere. The next fresh launch in the project loads its project profile again. `--optchat-profile` still explicitly selects a named global profile; `--no-optchat` disables OptChat for that process. `OPTCHAT_HOME` continues to control global storage and does not move project memory.
+You can switch to a global profile or **none** for a session. The next fresh launch in the project loads its project profile again. A resumed project session keeps its original directory even when launched elsewhere. If its profile is busy and the session already has messages, use `/optchat profile` to start another session. Missing or invalid project data raises an error.
 
-Creation adds `/.pi/optchat/` to Git's local exclude file when needed, without modifying tracked source files. Tracked profile data or conflicting `.gitignore` rules must be resolved before the profile opens. `.pi`, `.pi/optchat`, and any checkpoint `.git` must be real directories. If a fresh interactive launch finds its project or default profile busy, it opens the picker with that profile marked **(in-use)**. Select it to see the connection options, choose another profile, or choose **none** (also **Esc**) for plain Pi. A resumed conversation with messages keeps its original binding and reports the conflict; use `/optchat profile` to start a new session with another choice. Missing or invalid project data still reports an error instead of silently selecting another memory. Print/RPC runs retain their existing `--optchat-connect` join behavior.
+Creation adds `/.pi/optchat/` to Git's local exclude file when needed. Resolve any tracked profile data or conflicting `.gitignore` rules before opening the profile. `.pi`, `.pi/optchat`, and the checkpoint `.git` must be real directories. Back up the profile before removing its worktree.
 
 ## How it works
 
@@ -103,17 +107,19 @@ Compression and subagents make extra model requests with your provider credentia
 
 ## Settings
 
-`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Previous exchange, Summary size tolerance and Turn refresh threshold.
+`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Subagent levels, Previous exchange, Computer use, Summary size tolerance and Turn refresh threshold.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Compactor model | Sonnet 5.5, medium | Same as `/optchat model`. Applies to the next summary. |
 | Subagent model | Opus 5.5, high | Same as `/optchat agents model`. Applies to new subagents. |
-| Subagent levels | 1 | 1: only the main agent and connected windows start subagents. 2 or more: subagents may start their own, that many levels deep. Applies to subagents started or resumed after the change. |
+| Subagent levels | 3 | 1: only the main agent and connected windows start subagents. 2 or more: subagents may start their own, that many levels deep. Applies to subagents started or resumed after the change. |
 | Max active agents | 8 | Subagents running at once in the profile, all levels together, so it also caps how deep a chain can go. |
 | Group subagent reports | off | Off: each subagent reports as soon as it finishes (the recipe). On: the subagents started by one spawn report together, in one message once the last of them finishes. Applies to the next spawn. |
 | Previous exchange | on | Replays your last request and answer in full with the next turn. Off is the recipe. |
 | Previous exchange limit | 16 KB | A larger last exchange is left out. |
+| Computer use | off in standalone Pi | Gives Main, connected windows and delegating subagents the `computer` tool when a local or remote desktop is ready. |
+| Allow on this computer | on | Turn off to allow only enabled remote desktops when Computer use is on. |
 | Memory search | off | Gives the agent, and subagents started or resumed after the change, a `search` tool over your original messages. Off is the recipe: zoom and date only. Applies from the next turn. |
 | Summary size tolerance | 640 bytes | The compactor is always asked for 512-byte lines; a longer line up to this size is kept instead of retried. 512 is the recipe's strict rule. |
 | Turn refresh threshold | 30% | Once the current turn's verbatim messages pass this share of the model's context window, they move into memory and the turn goes on with a fresh window (see [Good to know](#good-to-know)). Type 30, 30% or 0.3. 0% is off, as in the recipe. Applies from the next call. |
@@ -121,7 +127,7 @@ Compression and subagents make extra model requests with your provider credentia
 
 Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once); Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults.
 
-**Upgrading from 0.6.x:** subagent levels used to be fixed at 3 and now default to 1, so subagents no longer start their own subagents until you set Subagent levels to 2 or 3.
+**Upgrading:** existing profiles keep their saved **Subagent levels**. If yours is set to 1, change it to 3 in `/optchat settings` to let subagents delegate further.
 
 ![Settings page](docs/screenshots/settings.png)
 
@@ -129,15 +135,26 @@ Numbers must be whole numbers of at least 1 (512 for the summary size tolerance,
 
 Ask in plain words, for example: "Spawn an agent to investigate this repository and report back."
 
-- **What they get**: the profile's memory view (frozen at launch) and instructions, read-only `zoom`/`date`, normal coding tools, your installed extensions, and your MCP servers.
+- **What they get**: the profile's memory view (refreshed after more than an hour without a reply) and instructions, read-only `zoom`/`date`, normal coding tools, your installed extensions, and your MCP servers.
 - **Reports**: each child reports when it finishes, as one message starting `[id]`, shown in a dark grey `↳ subagent <id>` box. Turn on **Group subagent reports** to get one message per spawn instead.
 - **Model**: children run the profile's subagent model. Ask for another in your request ("review it with anthropic/claude-haiku-5-5 at low") and the agent sets that task's `model` and `thinking`.
 - **Talking**: the parent sends guidance with `tell`; the child messages its parent mid-run with `tell_parent`. `tell` to a finished child resumes it with its saved transcript.
-- **Limits**: by default only the main agent and connected windows start subagents. **Subagent levels** lets them delegate further, and **Max active agents** (8) caps how many run at once; going over returns an error, there is no queue.
-- **Stopping**: stopping an agent stops its whole subtree. Agents run inside the Pi process, so closing Pi stops them.
+- **Hand off work**: ask a new subagent to take over existing ones, for example “Once both reviews finish, fix the issues and run the tests.” The new parent receives their reports and sends you its result. This needs at least two **Subagent levels**.
+- **Limits**: subagents can nest three levels deep by default. Set **Subagent levels** to 1 to disable nesting. **Max active agents** (8) caps how many run at once; going over returns an error, there is no queue.
+- **Stopping**: stopping an agent stops its whole subtree. Closing Pi stops local agents. Remote agents keep working and report back when you reconnect, except for desktop tasks.
 - **Restarts**: agents cut off by a close, crash or `/reload` resume when the profile next opens in interactive Pi, and the main agent is told which. Ones you stopped or paused stay stopped.
 
 More (MCP inheritance, per-task models, report formats, the "agents at work" status line, resume rules): [docs/subagents.md](docs/subagents.md).
+
+### Computer use
+
+Computer use is **off by default in standalone Pi**. A host can set `OPTCHAT_COMPUTER_USE_DEFAULT=1` (or `true`) in both Pi and the process reading `pi-optchat/files`. This only supplies the default when the profile has no saved `computerUse` choice; an explicit on or off always wins. Enable it in `/optchat settings` (`computerUse: true`) and leave Pi’s built-in MCP extension enabled. Install the standalone [Cua Driver](https://github.com/trycua/cua) (tested with 0.82.1). On macOS, `cua-driver permissions status` checks Accessibility and Screen Recording; use `cua-driver permissions grant` to set them up. OptChat prefers CuaDriver.app in `/Applications` or `~/Applications`, then `~/.local/bin` and `PATH`. It checks readiness in the background at startup, then on subsequent turns (after 30 seconds if unavailable, one minute if ready). A turn starting during the initial check waits up to two seconds from the start of the check. Slower checks and later rechecks run in the background; the tool appears on the next turn after success. OptChat opts out of Cua Driver telemetry for its readiness checks and MCP processes without changing your global preferences. No edits to `mcp.json` are needed. The `optchat_cua` server name is reserved for these tasks.
+
+Main, connected windows and subagents below the delegation depth limit can delegate work in **your real apps**. Screenshots and accessibility data can reach the computer agent’s model and its saved transcript. Each `computer` call takes one task with the same fields as a `spawn` task, including optional `cwd` (defaults to the current directory; `~` works). It gets the usual subagent file and shell tools, skills, extensions and `AGENTS.md`, plus Cua’s `apps`, `computer` and `browser` (including signed-in Chrome when the driver policy and browser allow it). It cannot delegate. Actions run sequentially. Cua screenshots keep their native size so pixels match click coordinates; very large images may exceed your provider’s limits. Other tool images still use the normal resizing limits. Only one computer task can hold the desktop per OS user, even across profiles. Interrupt pauses it; Stop releases the desktop. `tell` resumes the same kind of agent. Desktop tasks never resume automatically after a restart.
+
+With a [machine bridge](docs/remote-agents.md), Main and connected Home windows can call `computer({ task: "Check the new layout", machine: "lab" })` to use the desktop on `lab`, with its own driver, working directory and permissions. Turn off **Allow on this computer** (`computerLocal: false`) to disable Home’s desktop while keeping enabled remote desktops available. Omitting `machine` always means the caller’s machine, even if only remote desktops are ready. **Remote desktop tasks stop if the worker loses its connection to Home.** They are never restarted automatically.
+
+Turning **Computer use** off in `/optchat settings` (`computerUse: false`) prevents launches and resumes and stops remote desktop tasks. Neither toggle stops an already running local task; use **Stop** to end it. In the profile's `config.json`, optional `computer` uses the same `{ provider, model, thinking }` shape as `subagent` and defaults to that choice. On Windows/Linux, OptChat inherits the driver’s environment and defaults unless you explicitly set `computerPermissionMode` (`standard`, `bounded` or `unrestricted`). OptChat passes an explicit preference as `CUA_DRIVER_PERMISSION_MODE` to the MCP process. Selecting `unrestricted` also sets `CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1`, bypassing Cua approvals on those machines. Driver requirements still apply (e.g. a reviewed manifest for bounded mode). On macOS the shared CuaDriver.app daemon fixes its policy at startup: the profile cannot change it. OptChat closes its own MCP connection, never the shared daemon.
 
 ## Agents, usage and activity inspector
 
@@ -181,7 +198,7 @@ Pick the destination profile, then run `/optchat import`.
 1. **Source**: Claude Code, Claude Code memories, Codex, Pi / OMP, or a ChatGPT export (ZIP, folder, or `conversations.json`). Scanning is local and makes no model calls.
 2. **Select**: for the local sources, pick projects (busiest first), optionally filter by start date, then take all conversations or pick some.
 3. **Mode** (only if the profile already has history): **Append** keeps existing summaries and adds the import (faster, cheaper); **Rebuild by conversation start date** regenerates the whole tree.
-4. **Preview**: destination, new and duplicate counts, text size, rough token estimate, and compactor. A big import costs about 3x that estimate in compactor input.
+4. **Preview**: destination, new and duplicate counts, text size, rough token estimate, summary/merge counts, and compactor.
 
 - Only user messages and final assistant replies come in, with original dates, one note per conversation, marked `[IMP <day>]` so old requests are not treated as new instructions. Tool calls, reasoning and file bytes are left out.
 - Re-importing skips messages already present.
@@ -197,6 +214,7 @@ Each profile is locked to one Pi process. Open the same profile in a second term
 - Your first message starts a subagent in the second window's working directory; later messages continue it. The window looks like a normal Pi chat: messages you send while it works queue under the spinner, Esc interrupts, Alt+Up takes the last queued one back.
 - The subagent runs inside the original process, which stays the only writer of memory.
 - `/tell-main <message>` messages the main agent. `/complete` ends the conversation and the window's agent writes a handoff for the main agent (the compactor if it can't); closing the window also produces one, marked **interrupted**.
+- RPC hosts that manage their own window lifecycle can pass `--optchat-persist-window` alongside `--session <file>` so closing the process suspends the conversation (and queues incoming subagent reports) instead of handing off; reopening the same `--session` reclaims the window, and `/complete` or `endWindow(directory, id)` from `pi-optchat/files` ends it.
 - Text only. The connection is a local socket restricted to your OS user (on Windows a named pipe, without that restriction; see [Windows](#windows)); no daemon or server.
 
 To open an existing background agent instead, pick it from the menu, or pass its ID:
@@ -211,7 +229,7 @@ Details (reload behaviour, handoff limits, attach rules, headless joins): [docs/
 
 ## Storage
 
-Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPTCHAT_HOME`):
+Global profiles live in `~/.optchat/profiles/<name>/` by default. `OPTCHAT_HOME` changes the global root. Project profiles stay in `.pi/optchat/` at the worktree root. Both use the same layout.
 
 | Path | Contents |
 | --- | --- |
@@ -251,6 +269,7 @@ Pipe names and permissions: [docs/storage.md](docs/storage.md#windows-difference
 - **Profiles separate memory and instructions only.** Agents keep full filesystem access and share provider credentials.
 - **Use worktrees** when parallel agents edit the same repository; they share the filesystem.
 - **Instructions**: the main agent and subagents get Pi's usual global and repository `AGENTS.md` files and your skills, followed by the profile's `AGENTS.md`, which comes last and wins. OptChat replaces only Pi's opening prompt. Prompt templates work in the main session only.
+- **Skills anywhere**: you can invoke one or more `/skill:<name>` commands anywhere in a message (including mid-sentence and after citations); single leading `/skill:<name>` commands and leading prompt templates keep Pi's own behaviour. Quoted `/skill:` tokens inside leading citations, top-level fenced code blocks (```` ``` ```` / `~~~`), and inline backtick spans (within a paragraph) are skipped — tokens inside blockquoted fences still activate.
 - **Tab title**: `π personal` while waiting for you, `● π personal` while the agent works, plus `· 2 agents` while subagents run. A connected window shows `↳ personal`, `● ↳ personal`, then `↳ personal · done` or `↳ personal · disconnected`. OptChat replaces Pi's default title and puts its own back when Pi resets it (new session, reload, rename).
 - **Images** you paste, or a tool returns, are kept under the profile's `images/` (once each, shrunk to 2,048 px on the long side and about 1.5 MB with Pi's own resizer; smaller ones stay as they are). The log names each as `[image <hash>]`, and `zoom(id, 1)` returns a message's images with its text. A message's own summary is written with its images in view (short ones too, if the compactor's model takes images), so it says what they show; summaries stay text. Imported conversations keep a text placeholder.
 - **Long turns** (#146): Pi's auto-compaction is off for the main agent, since memory replaces it. Once the current turn's verbatim messages pass the Turn refresh threshold (30% of the model's window by default), they are flushed to memory, the view is rebuilt, and only the task message plus the last tool call and its result stay verbatim; the earlier steps are the view's last lines, a zoom away. In an A/B on a 200K model, turns that otherwise gave up around 100K tokens kept going and covered the whole task. `OPTCHAT_REFRESH_AT` (a fraction, e.g. `0.3`; `0` is off) overrides the setting. Subagents use Pi's own compaction instead, starting at about the same point.
@@ -271,12 +290,13 @@ OptChat keeps the recipe's numbers: 512-byte lines, binary merges, the 128,000 �
 | Tool-result summaries | Result only | Also sees the raw tool call | Recall 3.88 → 4.22 (#153) |
 | Cache marks | View in 4-line blocks, one mark on the last whole block | Two more marks, 20 and 40 blocks before it | With one mark, a turn that added over 80 lines made the next turn rewrite the whole view; now up to 240 lines still read from cache |
 | Previous exchange | Memory view only | Last request and answer in full (up to 16 KB) | "Why is that?" refers to what you actually read |
-| Subagents | Reports start `[Name]` | Built in with Pi's SDK, not a separate package; reports start `[id]`; Subagent levels setting (default 1) | |
+| Subagents | Reports start `[Name]` | Built in with Pi's SDK, not a separate package; reports start `[id]`; Subagent levels setting (default 3) | |
 | Memory search | Not there | Opt-in `search` over original messages | Exact names, numbers and errors the view doesn't show |
 | Large messages | Returned whole, middle cut by the 30,000-character cap | `zoom(id, 1)` pages at 25,000 characters | Nothing cut out |
 | Long turns | No limit; a long turn can run out of window | Turn refresh at 30% of the window | Turns kept going past ~100K tokens (#146) |
 | Profiles, inspector, usage, import, connected windows | Not there | Added | |
-| Computer use, always-on hosting | In the recipe | Not done | |
+| Computer use | In the recipe | Opt-in | Per-machine Cua Driver agent |
+| Always-on hosting | In the recipe | Not done | |
 
 ## Development
 
@@ -292,6 +312,7 @@ Restart Pi after source changes. Use `OPTCHAT_HOME` to test against a throwaway 
 ```sh
 npm run check      # type check
 npm test           # offline tests, no paid model calls
+npm run test:fuzz  # longer offline restart/link/replica tests; replay with SEED=<printed number> npm run test:fuzz
 npm run test:live  # paid Anthropic calls on synthetic data in a disposable profile
 ```
 

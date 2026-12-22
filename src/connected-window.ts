@@ -2,7 +2,7 @@ import { getMarkdownTheme, keyText, UserMessageComponent, type ExtensionAPI, typ
 import { Container, Editor, getKeybindings, Loader, Markdown, Spacer, TruncatedText, TuiAltScreen, TuiMainScreen, type Component, type TUI } from '@earendil-works/pi-tui';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { connectWindow, type LiveState, type WindowEvent } from './window-client.ts';
-import { prepareProjectProfile, resolveProfile, type ProfileSelection } from './project-profiles.ts';
+import { prepareProfile, type ProfileSelection } from './project-profiles.ts';
 import { TranscriptView } from './agent-view.ts';
 import { isReport, reportBox } from './report-message.ts';
 import { statusState, windowTitle, type WindowState } from './title.ts';
@@ -85,8 +85,7 @@ class LiveTurn implements Component {
 }
 
 export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContext, selection: ProfileSelection, setTitle: (title: string) => void = title => ctx.ui.setTitle(title), agentId?: string, activeOnly = false) {
-  prepareProjectProfile(selection);
-  const { name: profile, dir } = resolveProfile(selection);
+  const { name: profile, dir } = prepareProfile(selection);
   // Each window draws with its own transcript, so nothing from an earlier window carries over.
   transcript = undefined;
   let label: string | undefined, started = false, ended = false, liveTurn: LiveTurn | undefined, live: LiveState | undefined, turn: AgentMessage[] = [];

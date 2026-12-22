@@ -11,6 +11,7 @@ import optchat from '../src/index.ts';
 import { createProfile, lastProfile, loadConfig, profilePath, profileOwner, saveConfig } from '../src/profiles.ts';
 import { createProjectProfile, discoverProjectProfile, resolveProfile } from '../src/project-profiles.ts';
 import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts';
+import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { profilePickerUI, removeDir } from './support.ts';
 
@@ -31,8 +32,13 @@ function global(name: string) {
   createProfile(name); const dir = profilePath(name);
   saveConfig(dir, { ...loadConfig(dir), compactor: fixture, subagent: fixture });
 }
-async function start(dir: string, options: { mode?: 'tui' | 'rpc' | 'print'; bound?: unknown; flag?: string; disabled?: boolean; connect?: string; agent?: string; ui?: Partial<ExtensionUIContext>; manager?: SessionManager; lifecycle?: boolean; fromFile?: boolean } = {}) {
+async function start(dir: string, options: {
+  mode?: 'tui' | 'rpc' | 'print' | 'json'; bound?: unknown; flag?: string; disabled?: boolean; connect?: string; agent?: string;
+  persist?: boolean; worker?: string; workerWindow?: string;
+  ui?: Partial<ExtensionUIContext>; manager?: SessionManager; lifecycle?: boolean; fromFile?: boolean;
+} = {}) {
   const state = sandbox(), sent: Context[] = [], notes: string[] = [], errors: string[] = [], picks: string[][] = [], statuses: string[] = [];
+  let role: Role | undefined;
   const runtime = await ModelRuntime.create({ authPath: join(state, 'auth.json'), modelsPath: null, modelsStorePath: join(state, 'models.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
     baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
@@ -55,6 +61,9 @@ async function start(dir: string, options: { mode?: 'tui' | 'rpc' | 'print'; bou
   if (options.disabled !== undefined) session.extensionRunner.setFlagValue('no-optchat', options.disabled);
   if (options.connect !== undefined) session.extensionRunner.setFlagValue('optchat-connect', options.connect);
   if (options.agent !== undefined) session.extensionRunner.setFlagValue('optchat-agent', options.agent);
+  if (options.persist) session.extensionRunner.setFlagValue('optchat-persist-window', true);
+  if (options.worker) session.extensionRunner.setFlagValue('optchat-worker', options.worker);
+  if (options.workerWindow) session.extensionRunner.setFlagValue('optchat-worker-window', options.workerWindow);
   let host: AgentSessionRuntime | undefined;
   if (options.lifecycle) {
     const make: CreateAgentSessionRuntimeFactory = async target => {
@@ -68,13 +77,17 @@ async function start(dir: string, options: { mode?: 'tui' | 'rpc' | 'print'; bou
     host = new AgentSessionRuntime(session, { cwd: dir, agentDir: join(state, 'agent'), modelRuntime: runtime, resourceLoader: loader, settingsManager, diagnostics: [] }, make);
   }
   const bind = async (current: AgentSession) => current.bindExtensions({ mode: options.mode ?? 'rpc', onError: error => { errors.push(error.error); },
-    uiContext: { ...current.extensionRunner.getUIContext(), notify: note => { notes.push(note); }, setStatus: (_key, text) => { if (text) statuses.push(text); }, select: async (_title, choices) => { picks.push(choices); return undefined; }, ...options.ui, custom: options.ui?.custom ?? profilePickerUI(options.ui?.select ?? (async (_title, choices) => { picks.push(choices); return undefined; })) },
+    uiContext: { ...current.extensionRunner.getUIContext(), notify: note => { notes.push(note); },
+      setStatus: (key, text) => {
+        if (key === ROLE_STATUS) role = text ? JSON.parse(text) : undefined;
+        if (text) statuses.push(text);
+      }, select: async (_title, choices) => { picks.push(choices); return undefined; }, ...options.ui, custom: options.ui?.custom ?? profilePickerUI(options.ui?.select ?? (async (_title, choices) => { picks.push(choices); return undefined; })) },
     ...host && { commandContextActions: { waitForIdle: () => current.agent.waitForIdle(), newSession: host.newSession.bind(host), fork: host.fork.bind(host),
       switchSession: host.switchSession.bind(host), navigateTree: () => { throw new Error('Unused fixture action'); }, reload: () => { throw new Error('Unused fixture action'); } } } });
   host?.setRebindSession(bind);
   await bind(session);
   const current = () => host?.session ?? session;
-  return { get session() { return current(); }, sent, notes, errors, picks, statuses, get manager() { return current().sessionManager; }, host,
+  return { get session() { return current(); }, sent, notes, errors, picks, statuses, role: () => role, get manager() { return current().sessionManager; }, host,
     bindings: () => current().sessionManager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []),
     close: async () => { if (host) await host.dispose(); else { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); } process.exitCode = undefined; } };
 }
@@ -134,11 +147,11 @@ test('project discovery refuses symlinked storage', { skip: process.platform ===
   }
 });
 
-test('an existing project autoloads without a picker in TUI, print and RPC, independently of OPTCHAT_HOME', async () => {
+test('an existing project autoloads without a picker in TUI, print, JSON and RPC, independently of OPTCHAT_HOME', async () => {
   const dir = repository(), child = join(dir, 'src'); mkdirSync(child);
   const ref = project(dir), home = process.env.OPTCHAT_HOME;
   writeFileSync(join(ref.dir, 'AGENTS.md'), 'PROJECT-INSTRUCTIONS');
-  for (const mode of ['tui', 'print', 'rpc'] as const) {
+  for (const mode of ['tui', 'print', 'json', 'rpc'] as const) {
     const pi = await start(child, { mode });
     try {
       assert.deepEqual(pi.errors, []); assert.deepEqual(pi.picks, []);
@@ -243,7 +256,7 @@ test('--no-optchat bypasses a busy project, bindings and explicit flags in every
   const dir = repository(), ref = project(dir), owner = await start(dir);
   const firstOwner = await profileOwner(ref.dir);
   try {
-    for (const mode of ['tui', 'print', 'rpc'] as const) {
+    for (const mode of ['tui', 'print', 'json', 'rpc'] as const) {
       const pi = await start(dir, { mode, disabled: true, bound: ref, flag: 'missing', connect: 'join', agent: 'unused', lifecycle: true });
       try {
         assert.deepEqual(pi.picks, []); assert.deepEqual(pi.errors, []); assert.deepEqual(pi.notes, []);
@@ -340,6 +353,54 @@ test('an RPC window can join an existing project owner using the project directo
   } finally { await owner.close(); }
 });
 
+
+test('a persistent project window resumes and starts another conversation after /complete on the same worktree', async () => {
+  const dir = join(sandbox(), 'release'); mkdirSync(dir); git(dir, 'init', '-q');
+  const ref = project(dir); global('release');
+  writeFileSync(join(ref.dir, 'AGENTS.md'), 'WORKTREE-ONLY');
+  const owner = await start(dir);
+  try {
+    const first = await start(dir, { persist: true });
+    const original = first.role();
+    try {
+      assert.ok(original?.role === 'window' && original.connected);
+      await first.session.prompt('Start in this worktree');
+    } finally { await first.close(); }
+    const manager = SessionManager.open(first.manager.getSessionFile()!);
+    const resumed = await start(sandbox(), { manager, persist: true, lifecycle: true });
+    try {
+      assert.deepEqual(resumed.role(), original);
+      await resumed.session.prompt('/complete');
+      const completed = resumed.role();
+      assert.ok(completed?.role === 'window' && completed.completed);
+      await resumed.session.prompt('Start a new topic');
+      const next = resumed.role();
+      assert.ok(next?.role === 'window' && next.connected && next.id !== original.id);
+      assert.match(JSON.stringify(resumed.sent.at(-1)), /WORKTREE-ONLY/);
+      assert.deepEqual(resumed.bindings(), [ref]);
+      assert.deepEqual(resumed.errors, []);
+    } finally { await resumed.close(); }
+  } finally { await owner.close(); }
+});
+
+test('worker and worker-window flags bypass the local project even with a non-profile display name', async () => {
+  const dir = repository(), ref = project(dir), workspace = sandbox(), config = loadConfig(ref.dir);
+  writeFileSync(join(workspace, 'context.json'), JSON.stringify({ view: '', instructions: 'FROM-HOME', settings: config, choice: config.subagent, session: 'main' }));
+  const worker = await start(dir, { worker: workspace });
+  try {
+    assert.deepEqual(worker.errors, []);
+    const window = await start(dir, { workerWindow: workspace, flag: 'Lab machine' });
+    try {
+      assert.deepEqual(window.errors, []);
+      const role = window.role();
+      assert.ok(role?.role === 'window' && role.connected && role.profile === 'Lab machine');
+      await window.session.prompt('Use the worker');
+      assert.match(JSON.stringify(window.sent), /FROM-HOME/);
+      assert.deepEqual(worker.bindings(), []); assert.deepEqual(window.bindings(), []);
+      assert.equal(await profileOwner(ref.dir), undefined);
+    } finally { await window.close(); }
+  } finally { await worker.close(); }
+});
 
 test('project display names with spaces are readable through the existing profile-owner API', async () => {
   const dir = join(sandbox(), 'Large Project'); mkdirSync(dir); git(dir, 'init', '-q');

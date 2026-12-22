@@ -5,12 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer, type Socket } from 'node:net';
-import { createAgentSession, DefaultResourceLoader, type ToolDefinition, SettingsManager, CustomMessageComponent, initTheme, ModelRegistry, ModelRuntime, type ExtensionAPI, type TerminalInputHandler, type ExtensionContext, type MessageRenderer, type Theme } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, type ToolDefinition, type AgentSession, SettingsManager, CustomMessageComponent, initTheme, ModelRegistry, ModelRuntime, type ExtensionAPI, type TerminalInputHandler, type ExtensionContext, type MessageRenderer, type Theme } from '@earendil-works/pi-coding-agent';
 import { Editor, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, TuiMainScreen, type Component, type Terminal } from '@earendil-works/pi-tui';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { showAgentView } from '../src/agent-view.ts';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
+import { formatWindowOpened, parseWindowOpened } from '../src/core/index.ts';
+import { readRun } from '../src/runs.ts';
 import { Memory } from '../src/memory.ts';
 import { emptyUsage, UsageLedger } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
@@ -24,7 +26,6 @@ import { HANDOFF_REQUEST } from '../src/prompts.ts';
 import { removeDir } from './support.ts';
 import { Type } from 'typebox';
 
-/** These tests cover delegation below the first level, which profiles opt into with Subagent levels. */
 const nested = () => ({ subagentLevels: 3, maxAgents: 8 });
 
 // Children load installed extensions from Pi's agent dir; keep tests away from the user's real one.
@@ -55,18 +56,20 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
       const stream = createAssistantMessageEventStream();
       const last = context.messages.at(-1);
       const text = textContent(last && 'content' in last ? last.content : '');
+      // Match fixture commands only in the assigned task, not a sibling's label.
+      const task = text.split('Your task:\n').at(-1)!;
       const summary = text.includes('Prior handoff:'), handoff = context.messages.some(m => m.role === 'user' && textContent(m.content).startsWith(HANDOFF_REQUEST));
       contexts.push({ messages: context.messages.map(m => JSON.stringify(m)), handoff });
       if (summary) summaries.push(text); else if (!handoff) requests.push(text);
       if (summary) summaryOptions.push({ maxTokens: options?.maxTokens, systemPrompt: textContent(context.messages.find(m => m.role === 'system')?.content) });
-      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: summary ? control.summaryText : `Reply: ${text.split('Your task:\n').at(-1)}` }],
+      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: summary ? control.summaryText : `Reply: ${task}` }],
         api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
       if (summary && control.truncateSummary) message.stopReason = 'length';
-      if (!summary && text.split('Your task:\n').at(-1) === 'provider-failure') {
+      if (!summary && task === 'provider-failure') {
         message.stopReason = 'error'; message.errorMessage = 'Synthetic provider error';
         message.content = [{ type: 'text', text: 'PARTIAL_FINAL_TEXT' }];
       }
-      if (!summary && last?.role === 'user' && text.includes('descendant-evidence-task')) {
+      if (!summary && last?.role === 'user' && task.includes('descendant-evidence-task')) {
         message.stopReason = 'toolUse';
         message.content = [{ type: 'toolCall', id: 'evidence', name: 'bash', arguments: { command: "printf 'DESCENDANT_TESTS_PASSED_123\\n'" } }];
       }
@@ -83,18 +86,31 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
         message.content = [{ type: 'toolCall', id: 'spawn-one', name: 'spawn', arguments: { tasks: [{ task: 'hold work descendant' }] } }];
         message.stopReason = 'toolUse';
       }
-      if (last?.role === 'user' && text.split('Your task:\n').at(-1) === 'spawn quick') {
+      if (last?.role === 'user' && task === 'spawn quick') {
         message.content = [{ type: 'toolCall', id: 'spawn-quick', name: 'spawn', arguments: { tasks: [{ task: 'slow descendant' }] } }];
         message.stopReason = 'toolUse';
       }
-      if (!summary && text.split('Your task:\n').at(-1) === 'long reply') message.content = [{ type: 'text', text: `${'x'.repeat(300_000)}END` }];
+      if (!summary && task === 'long reply') message.content = [{ type: 'text', text: `${'x'.repeat(300_000)}END` }];
       if (text === 'ask main') {
         message.content = [{ type: 'toolCall', id: 'tell-main', name: 'tell_parent', arguments: { message: 'Need a decision from the main agent.' } }];
         message.stopReason = 'toolUse';
       }
+      if (!summary && !handoff && last?.role === 'user' && task === 'stuck turn') {
+        message.content = [{ type: 'toolCall', id: 'stuck-turn', name: 'stuck', arguments: {} }];
+        message.stopReason = 'toolUse';
+      }
+      if (!summary && !handoff && last?.role === 'user' && task.startsWith('complete-window')) {
+        const [, target] = task.split(':');
+        message.content = [{ type: 'toolCall', id: task === 'complete-window-error' ? 'complete-err' : 'complete-win', name: 'complete_window', arguments: target ? { id: target } : {} }];
+        message.stopReason = 'toolUse';
+      }
+      if (!summary && !handoff && last?.role === 'toolResult' && last.toolCallId === 'complete-err') {
+        message.stopReason = 'error'; message.errorMessage = 'Synthetic failure after complete_window';
+        message.content = [{ type: 'text', text: '' }];
+      }
       void (async () => {
         stream.push({ type: 'start', partial: message });
-        const hold = summary || handoff ? control.holdSummary : text.includes('hold work') || last?.role === 'toolResult' && text.includes('DESCENDANT_TESTS_PASSED_123');
+        const hold = summary || handoff ? control.holdSummary : task.includes('hold work') || last?.role === 'toolResult' && text.includes('DESCENDANT_TESTS_PASSED_123');
         // A held reply is mid-stream, as a real one would be while the model is still writing.
         if (hold) stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Reply', partial: message });
         // Outlasts a few window status ticks, so its parent is seen waiting on it.
@@ -121,6 +137,223 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
     async close() { await children.close(); await memory.close(); await unlock(); removeDir(dir); } };
 }
 
+function blockNextStart(session: AgentSession) {
+  const entered = Promise.withResolvers<void>(), released = Promise.withResolvers<void>();
+  const before = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+  session.extensionRunner.emitBeforeAgentStart = async (...args) => {
+    session.extensionRunner.emitBeforeAgentStart = before;
+    entered.resolve();
+    await released.promise;
+    return before(...args);
+  };
+  return { entered: entered.promise, release: released.resolve };
+}
+
+for (const channel of ['guidance', 'skill guidance', 'parent report'] as const) test(`an external callback queues ${channel} once and keeps the connected conversation open`, async () => {
+  const f = await fixture();
+  let gate: ReturnType<typeof blockNextStart> | undefined, callback: Promise<void> | undefined;
+  try {
+    if (channel === 'skill guidance') {
+      mkdirSync(join(f.dir, '.pi', 'skills', 'review'), { recursive: true });
+      writeFileSync(join(f.dir, '.pi', 'skills', 'review', 'SKILL.md'), '---\nname: review\ndescription: Reviews code.\n---\nREVIEW_SKILL_BODY\n');
+    }
+    const [id] = await f.children.spawn([{ task: 'Investigate this repository.' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    const live = f.children.live(id)!;
+    if (channel === 'parent report') {
+      await f.children.tell(id, 'spawn one', 'user');
+      await until(() => live.info.state === 'waiting' && [...f.children.history.records.values()].some(run => run.parentId === id));
+    }
+    gate = blockNextStart(live.session);
+    callback = live.session.sendCustomMessage({ customType: 'background-task', content: 'Background task succeeded.', display: true }, { triggerTurn: true, deliverAs: 'followUp' });
+    await gate.entered;
+    assert.equal(live.session.isStreaming, true);
+    assert.equal(live.info.state, 'waiting', 'the callback has not emitted agent_start yet');
+    const marker = channel === 'parent report' ? 'Need a decision from the main agent.' : 'Check the background result.';
+    if (channel !== 'parent report') {
+      await live.session.steer('Earlier queued parent report.');
+      await f.children.tell(id, channel === 'skill guidance' ? `/skill:review ${marker}` : marker, channel === 'skill guidance' ? 'user' : 'manager');
+    } else {
+      const descendant = [...f.children.history.records.values()].find(run => run.parentId === id)!;
+      const tool = f.children.live(descendant.id)!.session.agent.state.tools.find(tool => tool.name === 'tell_parent')!;
+      await tool.execute('callback-report', { message: marker });
+    }
+    await until(() => live.session.getSteeringMessages().some(text => text.includes(marker)) || !!live.info.handoff);
+    assert.equal(live.info.handoff, undefined, 'dispatch must not fail while the SDK callback owns the run');
+    assert.equal(live.info.state, 'running');
+    assert.equal(live.session.isStreaming, true, 'queueing is not completion');
+    gate.release();
+    await callback;
+    await until(() => live.info.state === 'waiting' && !live.session.isStreaming && live.session.messages.some(m => m.role === 'user' && textContent(m.content).includes(marker)));
+    assert.equal(live.session.messages.filter(m => m.role === 'user' && textContent(m.content).includes(marker)).length, 1);
+    assert.equal(f.requests.filter(text => text.includes(marker)).length, 1);
+    if (channel !== 'parent report') {
+      assert.deepEqual(live.info.guidance.map(g => g.state), ['delivered']);
+      if (channel === 'skill guidance') assert.ok(live.info.guidance[0].sent?.includes('REVIEW_SKILL_BODY'));
+      else assert.equal(live.info.guidance[0].sent, undefined, 'an earlier queued report must not be attributed to the guidance');
+    }
+    const handoff = await f.children.finish(id, 'complete');
+    assert.equal(live.info.state, 'completed');
+    assert.equal(handoff?.reason, 'complete');
+  } finally { gate?.release(); await callback?.catch(() => {}); await f.close(); }
+});
+
+test('an external callback updates the connected lifecycle without manager guidance', async () => {
+  const f = await fixture();
+  try {
+    const [id] = await f.children.spawn([{ task: 'Investigate this repository.' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    const live = f.children.live(id)!, states: string[] = [];
+    const unsubscribe = f.children.subscribe(() => { if (live.session.isStreaming) states.push(live.info.state); });
+    try { await live.session.sendCustomMessage({ customType: 'background-task', content: 'Background task succeeded.', display: true }, { triggerTurn: true }); }
+    finally { unsubscribe(); }
+    await until(() => live.info.state === 'waiting' && !live.session.isStreaming);
+    assert.ok(states.includes('running'), 'an externally started run must not remain waiting');
+    assert.equal(live.info.handoff, undefined);
+    const handoff = await f.children.finish(id, 'disconnected');
+    assert.equal(live.info.state, 'interrupted');
+    assert.equal(handoff?.reason, 'disconnected');
+  } finally { await f.close(); }
+});
+
+test('an external callback provider error wakes the loop and ends the connected conversation with a failed handoff', async () => {
+  const f = await fixture();
+  try {
+    const [id] = await f.children.spawn([{ task: 'Investigate this repository.' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    await f.children.live(id)!.session.sendCustomMessage({ customType: 'background-task', content: 'provider-failure', display: true }, { triggerTurn: true });
+    await until(() => !f.children.live(id));
+    const run = readRun(f.dir, id);
+    assert.equal(run.state, 'interrupted');
+    assert.equal(run.handoff?.reason, 'failed');
+  } finally { await f.close(); }
+});
+
+test('interrupting a callback run held before agent_start delivers queued guidance as a fresh turn', async () => {
+  const f = await fixture();
+  let gate: ReturnType<typeof blockNextStart> | undefined, callback: Promise<void> | undefined;
+  try {
+    const [id] = await f.children.spawn([{ task: 'Investigate this repository.' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    const live = f.children.live(id)!;
+    gate = blockNextStart(live.session);
+    callback = live.session.sendCustomMessage({ customType: 'background-task', content: 'Background task succeeded.', display: true }, { triggerTurn: true });
+    await gate.entered;
+    await f.children.tell(id, 'Drop the callback and check tests instead.', 'user');
+    const interrupted = f.children.interrupt(id);
+    gate.release();
+    assert.equal(await interrupted, 'continued');
+    await callback;
+    await until(() => live.info.state === 'waiting' && !live.session.isStreaming && f.requests.some(text => text.includes('Drop the callback and check tests instead.')));
+    assert.equal(live.info.handoff, undefined);
+    assert.deepEqual(live.info.guidance.map(g => g.state), ['delivered']);
+  } finally { gate?.release(); await callback?.catch(() => {}); await f.close(); }
+});
+
+test('a second tell does not block behind a prompt still running before_agent_start', async () => {
+  const f = await fixture();
+  let gate: ReturnType<typeof blockNextStart> | undefined;
+  try {
+    const [id] = await f.children.spawn([{ task: 'Investigate this repository.' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    const live = f.children.live(id)!;
+    gate = blockNextStart(live.session);
+    await f.children.tell(id, 'First message.', 'user');
+    await gate.entered;
+    // A second tell while the first prompt is still in before_agent_start must return promptly, not wait for the gate.
+    const second = await Promise.race([
+      f.children.tell(id, 'Second message.', 'user'),
+      new Promise<'timed-out'>(resolve => setTimeout(() => resolve('timed-out'), 500)),
+    ]);
+    assert.notEqual(second, 'timed-out', 'tell must not block behind before_agent_start');
+    gate.release();
+    await until(() => live.info.state === 'waiting' && !live.session.isStreaming && live.info.guidance.every(g => g.state === 'delivered'));
+    assert.equal(live.session.messages.filter(m => m.role === 'user' && textContent(m.content).includes('First message.')).length, 1);
+    assert.equal(live.session.messages.filter(m => m.role === 'user' && textContent(m.content).includes('Second message.')).length, 1);
+  } finally { gate?.release(); await f.close(); }
+});
+
+test('a plain subagent waiting on its child keeps running when a child reports during an external callback', async () => {
+  const f = await fixture();
+  let gate: ReturnType<typeof blockNextStart> | undefined, callback: Promise<void> | undefined;
+  try {
+    const [parentId] = await f.children.spawn([{ task: 'spawn quick' }], f.dir);
+    await until(() => f.children.history.records.get(parentId)?.state === 'waiting'
+      && [...f.children.history.records.values()].some(run => run.parentId === parentId));
+    const parent = f.children.live(parentId)!;
+    const child = [...f.children.history.records.values()].find(run => run.parentId === parentId)!;
+    gate = blockNextStart(parent.session);
+    callback = parent.session.sendCustomMessage({ customType: 'background-task', content: 'Background task succeeded.', display: true }, { triggerTurn: true });
+    await gate.entered;
+    const tool = f.children.live(child.id)!.session.agent.state.tools.find(t => t.name === 'tell_parent')!;
+    await tool.execute('callback-child-report', { message: 'Child report during callback.' });
+    await until(() => parent.session.getSteeringMessages().some(text => text.includes('Child report during callback.')));
+    gate.release();
+    await callback;
+    await until(() => !f.children.live(parentId));
+    const run = readRun(f.dir, parentId);
+    assert.equal(run.state, 'completed');
+    assert.equal(f.requests.filter(text => text.includes('Child report during callback.')).length, 1);
+  } finally { gate?.release(); await callback?.catch(() => {}); await f.close(); }
+});
+
+test('a callback that finishes while steer() is still awaiting input hooks does not strand the message', async () => {
+  const f = await fixture();
+  let gate: ReturnType<typeof blockNextStart> | undefined, callback: Promise<void> | undefined;
+  const inputEntered = Promise.withResolvers<void>(), inputReleased = Promise.withResolvers<void>();
+  try {
+    const [id] = await f.children.spawn([{ task: 'Investigate this repository.' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    const live = f.children.live(id)!;
+    const runner = live.session.extensionRunner;
+    const origHas = runner.hasHandlers.bind(runner), origEmit = runner.emitInput.bind(runner);
+    let intercept = true;
+    runner.hasHandlers = (type: string) => (intercept && type === 'input') || origHas(type);
+    runner.emitInput = async (text, images, source) => {
+      if (intercept && text.includes('Survive callback end')) {
+        intercept = false;
+        inputEntered.resolve();
+        await inputReleased.promise;
+        return { action: 'continue' };
+      }
+      return origEmit(text, images, source);
+    };
+    gate = blockNextStart(live.session);
+    callback = live.session.sendCustomMessage({ customType: 'background-task', content: 'Background task succeeded.', display: true }, { triggerTurn: true });
+    await gate.entered;
+    await f.children.tell(id, 'Survive callback end', 'user');
+    await inputEntered.promise;
+    // Finish the callback run completely before steer() finishes its input hook.
+    gate.release();
+    await callback;
+    assert.equal(live.session.isStreaming, false);
+    inputReleased.resolve();
+    await until(() => live.info.state === 'waiting' && !live.session.isStreaming && f.requests.some(text => text.includes('Survive callback end')));
+    assert.equal(live.session.getSteeringMessages().length, 0);
+    assert.equal(f.requests.filter(text => text.includes('Survive callback end')).length, 1);
+    assert.deepEqual(live.info.guidance.map(g => g.state), ['delivered']);
+  } finally { gate?.release(); inputReleased.resolve(); await callback?.catch(() => {}); await f.close(); }
+});
+
+test('a window start keeps the whole task regardless of how the advice to Main is worded', () => {
+  const opened = { agent: 'a-1', by: 'user', task: 'Check the canary.\n\nUse tell with this agent ID if needed.' } as const;
+  const note = formatWindowOpened({ ...opened, cwd: '/work/env', external: true });
+  assert.deepEqual(parseWindowOpened(note), opened);
+  assert.deepEqual(parseWindowOpened(note.slice(0, note.lastIndexOf('\n\n')) + '\n\nNew advice.'), opened);
+  assert.equal(parseWindowOpened('[a-1] Connected conversation completed.\n\nFull chat: zoom("a-1")'), undefined);
+});
+
+test('window starts in old logs still identify the author and task', () => {
+  const head = `[abc12345] User started a connected conversation in /work/env`;
+  const direct = `That agent is handling this request with the user directly; don't do it yourself`;
+  const opened = { agent: 'abc12345', by: 'user', task: 'One.\n\nTwo.' };
+  for (const note of [
+    `${head}. ${direct}. Initial message: ${opened.task}\n\nUse tell with this agent ID only if you know something it needs.`,
+    `${head}, in a Pi window of its own. ${direct}. Initial message: ${opened.task}\n\nIt runs in another Pi process, so tell can't reach it.`,
+    `${head}. Initial request: ${opened.task}\nUse tell with this agent ID to coordinate.`,
+  ]) assert.deepEqual(parseWindowOpened(note), opened);
+});
+
 test('connected window keeps one real SDK conversation, communicates both ways, and completes its subtree with one handoff', async () => {
   const f = await fixture();
   // The compactor's handoff: the window fails to write its own.
@@ -132,7 +365,8 @@ test('connected window keeps one real SDK conversation, communicates both ways, 
     await client.request('start', 'Investigate this repository.', f.dir);
     const id = events.find(e => e.name === 'started')?.text; assert.ok(id);
     await until(() => f.children.history.records.get(id)?.state === 'waiting');
-    assert.equal(f.reports.length, 1); assert.match(f.reports[0], /User started/);
+    assert.equal(f.reports.length, 1);
+    assert.deepEqual(parseWindowOpened(f.reports[0]), { agent: id, by: 'user', task: 'Investigate this repository.' });
     assert.equal(f.children.active, true, 'the conversation remains open between replies');
     await client.request('say', 'Correction: keep the existing API.');
     await until(() => f.children.messages(id).some(m => m.role === 'assistant' && textContent(m.content) === 'Reply: Correction: keep the existing API.'));
@@ -155,7 +389,7 @@ test('connected window keeps one real SDK conversation, communicates both ways, 
     assert.equal(f.children.history.records.get(descendant)?.state, 'stopped');
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
     assert.equal(f.children.history.records.get(id)?.handoff?.delivered, true);
-    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+    assert.match(f.reports.at(-1) ?? '', /Connected conversation completed/);
     assert.equal(f.summaries.length, 1);
     assert.match(f.summaries[0], /Correction: keep the existing API/);
     assert.match(f.summaries[0], /Main agent: proceed/);
@@ -217,7 +451,7 @@ test("a headless run joins a busy profile: it gets the final reply after the age
     const [id] = [...f.children.history.records.values()].filter(run => run.connected).map(run => run.id);
     await until(() => f.children.history.records.get(id)?.handoff?.delivered === true);
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
-    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+    assert.match(f.reports.at(-1) ?? '', /Connected conversation completed/);
     await assert.rejects(joined.ask('again', f.dir), /one request/);
     // Window events cut long text for display; the printed reply is never cut.
     assert.equal(await (await joinHeadless(f.dir)).ask('long reply', f.dir), `${'x'.repeat(300_000)}END`);
@@ -322,6 +556,41 @@ test('a connected window draws each reply with its tool results, the live turn, 
     await until(() => f.children.history.records.get(id)?.guidance.at(-1)?.state === 'delivered' && !/Steering/.test(live()));
   } finally {
     widget?.dispose?.();
+    window.close(); await close(); await f.close();
+    removeDir(process.env.OPTCHAT_HOME!);
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+  }
+});
+
+test('a connected window expands mid-message and multi-skill inputs and shows them as typed in the chat', async () => {
+  const f = await fixture();
+  mkdirSync(join(f.dir, '.pi', 'skills', 'review'), { recursive: true });
+  writeFileSync(join(f.dir, '.pi', 'skills', 'review', 'SKILL.md'), '---\nname: review\ndescription: Reviews code.\n---\nREVIEW_SKILL_BODY\n');
+  mkdirSync(join(f.dir, '.pi', 'skills', 'design'), { recursive: true });
+  writeFileSync(join(f.dir, '.pi', 'skills', 'design', 'SKILL.md'), '---\nname: design\ndescription: Designs systems.\n---\nDESIGN_SKILL_BODY\n');
+  const oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = mkdtempSync(join(tmpdir(), 'optchat-home-'));
+  createProfile('skills-win');
+  const close = await serveWindows(profilePath('skills-win'), f.children, () => true, async text => { f.reports.push(text); });
+  const sent: { content: unknown; details?: { from?: string; turn?: unknown[] } }[] = [];
+  const pi = { registerMessageRenderer() {}, sendMessage: (m: typeof sent[number]) => { sent.push(m); } } as unknown as ExtensionAPI;
+  const ctx = { cwd: f.dir, shutdown() {}, ui: { setStatus() {}, notify() {}, setWorkingMessage() {}, setTitle() {},
+    onTerminalInput: () => () => {}, getEditorText: () => '', setEditorText() {}, setWidget() {} } } as unknown as ExtensionContext;
+  const window = await openConnectedWindow(pi, ctx, 'skills-win');
+  try {
+    await window.submit('Start with /skill:design and /skill:review.');
+    const id = [...f.children.history.records.keys()][0]; assert.ok(id);
+    await until(() => sent.some(m => m.details?.from === 'user' && m.content === 'Start with /skill:design and /skill:review.'));
+    const firstTurn = f.children.retained(id).find(m => m.role === 'user');
+    const firstText = textContent(firstTurn?.content);
+    assert.ok(firstText.includes('DESIGN_SKILL_BODY') && firstText.includes('REVIEW_SKILL_BODY'), 'initial task expands both skills');
+
+    await window.submit('Now apply /skill:review then /skill:design.');
+    await until(() => sent.some(m => m.details?.from === 'user' && m.content === 'Now apply /skill:review then /skill:design.'));
+    await until(() => f.children.history.records.get(id)?.guidance.at(-1)?.state === 'delivered');
+    const expanded = f.children.history.records.get(id)?.guidance.at(-1)?.sent ?? '';
+    assert.ok(expanded.includes('REVIEW_SKILL_BODY') && expanded.includes('DESIGN_SKILL_BODY'), 'steered/follow-up guidance expands both skills');
+  } finally {
     window.close(); await close(); await f.close();
     removeDir(process.env.OPTCHAT_HOME!);
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
@@ -1102,8 +1371,8 @@ test('an ended window writes its own handoff from its cached context, and the co
     await until(() => f.children.history.records.get(id)?.state === 'waiting');
     await f.children.finish(id, 'complete');
     const text = f.children.history.records.get(id)?.handoff?.text ?? '';
-    assert.match(text, /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
-    assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: the user completed it/);
+    assert.match(text, /Connected conversation completed\..*\nWindow handoff: kept the existing API\.\n/);
+    assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: it was handed back to the main chat/);
     assertCachedPrefix(f.contexts);
     assert.equal(f.summaries.length, 0);
     // The handoff is a turn in the window's own transcript, so its usage is counted with the window's.
@@ -1204,7 +1473,7 @@ test('closing while a window writes its handoff does not wait for it, and the ne
     try {
       await restored.recoverHandoffs();
       assert.equal(delivered.length, 1);
-      assert.match(delivered[0], /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
+      assert.match(delivered[0], /Connected conversation completed\..*\nWindow handoff: kept the existing API\.\n/);
       assert.equal(f.summaries.length, 0);
     } finally { await restored.close(); }
   } finally { await f.close(); }
@@ -1387,8 +1656,62 @@ test('a parent guides only its own children, and only a window running its own a
     const id = events.find(e => e.name === 'started')?.text; assert.ok(id);
     for (const action of ['spawn', 'tell', 'models'] as const)
       await assert.rejects(client.request(action, JSON.stringify([{ task: 'x' }]), f.dir), new RegExp(`Only a window running its own agent asks for ${action}`));
+    assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('peers'));
     const [other] = await f.children.spawn([{ task: 'not yours' }], f.dir);
+    assert.ok(!f.children.live(other)!.session.getActiveToolNames().some(tool => tool === 'complete_window' || tool === 'open_window'));
+    const peers = f.children.live(other)!.session.agent.state.tools.find(tool => tool.name === 'peers')!;
+    assert.equal(textContent((await peers.execute('test', {})).content), 'No active siblings.');
     await until(() => f.children.history.records.get(other)?.state === 'completed');
+    assert.equal(f.children.transcript(id, other), undefined, 'a top-level subagent cannot read a connected window as a sibling');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);
   } finally { client.close(); await close(); await f.close(); }
+});
+
+test('a terminal window can request its own handoff, not another window’s', async () => {
+  const f = await fixture();
+  try {
+    const [id] = await f.children.spawn([{ task: 'complete-window:deadbeef' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(id)?.info.state === 'waiting');
+    assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('open_window'));
+    const rejected = f.children.messages(id).find(m => m.role === 'toolResult' && m.toolName === 'complete_window');
+    assert.ok(rejected?.role === 'toolResult' && rejected.isError);
+    assert.match(textContent(rejected.content), /can only complete itself/);
+    await f.children.tell(id, 'complete-window', 'user');
+    await until(() => !f.children.live(id));
+    assert.ok(f.reports.some(r => r.includes(`[${id}] Connected conversation completed.`) && r.includes('Window handoff: kept the existing API.')));
+  } finally { await f.close(); }
+});
+
+test('a handoff requested by Main waits for the current turn and new user input cancels it', async () => {
+  const f = await fixture();
+  try {
+    for (const cancel of [false, true]) {
+      const [id] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
+      await until(() => !!f.children.live(id)?.tools.has('stuck-turn'));
+      assert.match(f.children.queueWindowCompletion(id) ?? '', /Queued/);
+      assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+      if (cancel) await f.children.tell(id, 'actually keep this open', 'user');
+      f.control.releaseTool();
+      if (cancel) {
+        await until(() => f.children.live(id)?.info.state === 'waiting');
+        assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+        f.children.queueWindowCompletion(id);
+      }
+      await until(() => !f.children.live(id));
+      assert.equal(f.children.history.records.get(id)?.handoff?.reason, 'complete');
+    }
+    const [failed] = await f.children.spawn([{ task: 'complete-window-error' }], f.dir, undefined, undefined, true);
+    await until(() => !f.children.live(failed));
+    assert.equal(f.children.history.records.get(failed)?.handoff?.reason, 'failed');
+  } finally { f.control.releaseTool(); await f.close(); }
+});
+
+test('a skill in an agent opening does not hide the author or forward the expanded skill to Main', async () => {
+  const f = await fixture();
+  try {
+    const task = '<skill name="review" location="/test">\nSKILL BODY\n</skill>\n\n[Opened by Main chat agent, not the user]\n\nRun /skill:review';
+    await f.children.adopt({ id: 'agopen01', task, cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
+    assert.deepEqual(parseWindowOpened(f.reports[0]), { agent: 'agopen01', by: 'agent', task: '[Opened by Main chat agent, not the user]\n\nRun /skill:review' });
+    assert.doesNotMatch(f.reports[0], /SKILL BODY/);
+  } finally { await f.close(); }
 });

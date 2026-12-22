@@ -52,7 +52,7 @@ function directory(path: string) {
   if (entry && !entry.isDirectory()) throw new Error(`Project profile requires a real directory, not a file or symlink: ${path}`);
   return entry !== undefined;
 }
-function present(profile: ProjectProfile) {
+export function projectProfileExists(profile: ProjectProfile) {
   projectRoot(profile);
   if (!directory(dirname(profile.dir)) || !directory(profile.dir)) return false;
   directory(join(profile.dir, '.git')); // Checkpoints must not follow a linked Git directory.
@@ -60,10 +60,11 @@ function present(profile: ProjectProfile) {
 }
 export function discoverProjectProfile(cwd: string) {
   const profile = projectLocation(cwd);
-  return profile && present(profile) ? profile : undefined;
+  return profile && projectProfileExists(profile) ? profile : undefined;
 }
 /** Keep private memory out of the source repository without editing tracked .gitignore files. */
-function protect(profile: ProjectProfile) {
+function protectProjectProfile(profile: ProjectProfile) {
+  for (const purpose of ['lock', 'windows', 'remote'] as const) checkSocketPath(profileSocket(profile.dir, purpose));
   const root = projectRoot(profile), current = projectLocation(root);
   if (!current || current.dir !== profile.dir) return; // A saved session may outlive its source repository.
   const tracked = git(root, ['ls-files', '--', relative]);
@@ -83,18 +84,19 @@ function protect(profile: ProjectProfile) {
   if (!text.split(/\r?\n/).includes(`/${relative}/`)) appendFileSync(path, `${text && !text.endsWith('\n') ? newline : ''}/${relative}/${newline}`);
   if (!ignored()) throw new Error(`Project .gitignore rules expose ${relative}. Add /${relative}/ to the project .gitignore before opening its profile.`);
 }
-export function prepareProjectProfile(profile: ProfileSelection) {
-  if (typeof profile === 'string') return;
-  if (!present(profile)) throw new Error(`Project profile does not exist: ${profile.dir}`);
-  checkSocketPath(profileSocket(profile.dir)); checkSocketPath(profileSocket(profile.dir, 'windows'));
-  protect(profile);
+/** Validate before opening a profile or connecting to its owner. Picker labels only need resolveProfile. */
+export function prepareProfile(profile: ProfileSelection) {
+  if (typeof profile !== 'string') {
+    if (!projectProfileExists(profile)) throw new Error(`Project profile does not exist: ${profile.dir}`);
+    protectProjectProfile(profile);
+  }
+  return resolveProfile(profile);
 }
 export function createProjectProfile(cwd: string): ProjectProfile {
   const profile = projectLocation(cwd);
   if (!profile) throw new Error('Project profiles require a Git worktree.');
-  if (present(profile)) { prepareProjectProfile(profile); return profile; }
-  checkSocketPath(profileSocket(profile.dir)); checkSocketPath(profileSocket(profile.dir, 'windows'));
-  protect(profile);
-  createProfileDirectory(profile.dir, resolveProfile(profile).name);
+  const exists = projectProfileExists(profile);
+  protectProjectProfile(profile);
+  if (!exists) createProfileDirectory(profile.dir, resolveProfile(profile).name);
   return profile;
 }
