@@ -295,7 +295,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   };
 
   return {
-    id, profile, workspace, session: ctx.sessionManager.getSessionId(),
+    id, profile, workspace, session: ctx.sessionManager.getSessionId(), publish,
     get completed() { return completed; },
     retryMarker() { if (markerPending) writeMarker(); },
     memory: memory.read,

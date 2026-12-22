@@ -636,6 +636,9 @@ export default function optchat(pi: ExtensionAPI) {
     ctx.ui.notify('OptChat manages history between turns. Pi compaction is disabled; an exceptionally long single run may require stopping and continuing in a new turn.', 'info');
     return { cancel: true };
   });
+  // Pi may have changed which messages before the window's marker are still visible to the host.
+  pi.on('session_compact', () => rpcWindow?.publish());
+  pi.on('session_tree', () => rpcWindow?.publish());
   const collectUsage = (ctx: ExtensionContext) => {
     try { active?.usage.backfill(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId()); }
     catch (error) { ctx.ui.notify(`Could not save usage: ${errorText(error)}`, 'error'); }

@@ -97,7 +97,11 @@ export function windowEntries(file: string, { id, window }: RunInfo) {
   const own = [];
   let handoff: string | undefined;
   for (const entry of parseSessionEntries(readFileSync(file, 'utf8'))) {
-    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) handoff = windowOf(entry.details);
+    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) {
+      handoff = windowOf(entry.details);
+      // Even if the clock stepped back, our handoff request marks the guidance drained after it as unread.
+      if (handoff === id) { own.push(entry); continue; }
+    }
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) {
       if ((windowOf(entry.data) ?? handoff) === id) break;
       // A marker on another branch can share the timestamp. Only ours starts this transcript.
