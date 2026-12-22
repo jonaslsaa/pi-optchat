@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkS
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
 import { getCurrentSystemPrompt, getCurrentTools, type SystemMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
@@ -88,7 +89,7 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
 function assertBoundary(window: Awaited<ReturnType<typeof rpc>>) {
   const role = window.role(), marker = window.session.sessionManager.getBranch().findLast(e => e.type === 'custom' && e.customType === 'optchat-window-completed');
   assert.ok(role?.role === 'window' && marker && role.after === Date.parse(marker.timestamp), 'the boundary is the completion marker');
-  const shown = window.session.messages.filter(m => m.timestamp >= role.after!);
+  const shown = window.session.messages.filter(m => m.role !== 'system' && m.timestamp >= role.after!).slice(role.skipAtBoundary ?? 0);
   assert.deepEqual(shown.map(m => m.role), ['user', 'assistant'], 'from it on: the request the agent read, and its reply');
 }
 
@@ -259,6 +260,36 @@ test('a window that completes and then closes is handed off once', async () => {
     await new Promise(resolve => setTimeout(resolve, 300));
     assert.equal(reports(), 1, 'its socket dropping after the handoff ends nothing more');
   } finally { await owner.close(); }
+});
+
+test('a resumed window keeps a prompt written in the same millisecond as the previous handoff', async t => {
+  const name = profile(), owner = await rpc(name);
+  t.after(owner.close);
+  const saved = SessionManager.create(root, root), timestamp = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: timestamp });
+  const old = saved.appendMessage(fauxAssistantMessage('Old handoff.', { timestamp }));
+  saved.appendCustomEntry('optchat-window-completed', { window: 'old' });
+  const removed = saved.appendMessage({ role: 'user', content: 'Removed question.', timestamp });
+  const question = saved.appendMessage({ role: 'user', content: 'New question.', timestamp });
+  // Another branch finishes in the same millisecond, later in the file but off this window's path.
+  saved.branch(old);
+  saved.appendCustomEntry('optchat-window-completed', { window: 'other' });
+  saved.branch(question);
+  saved.appendContextEdit(removed, null);
+  t.mock.timers.reset();
+
+  const win = await rpc(name, undefined, 'rpc', true, undefined, { sessionFile: saved.getSessionFile()! });
+  t.after(win.close);
+  const role = win.role();
+  assert.ok(role?.role === 'window' && role.after === timestamp);
+  assert.equal(role.skipAtBoundary, 1, 'only the old handoff is skipped at the cutoff');
+  await win.ask('Follow up.');
+  assert.match(win.sent[0].messages.join(' '), /New question/);
+  assert.doesNotMatch(win.sent[0].messages.join(' '), /Old handoff|Removed question/);
+  await win.ask('/complete');
+  const copy = readFileSync(readRun(profilePath(name), role.id).sessionFile!, 'utf8');
+  assert.match(copy, /New question/);
+  assert.doesNotMatch(copy, /Old handoff/);
 });
 
 test('a completed window\'s session resumed in a new process starts a new conversation without the completed one', async () => {

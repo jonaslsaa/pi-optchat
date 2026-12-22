@@ -194,7 +194,7 @@ export default function optchat(pi: ExtensionAPI) {
   const required = () => { if (!active) throw new Error('Choose an OptChat profile first: /optchat profile'); return active; };
   /** The status line, and for RPC hosts what this Pi is to its profile (`optchat.role`). A window keeps both itself (rpc-window.ts). */
   const status = (ctx: ExtensionContext) => {
-    if (rpcWindow) return;
+    if (rpcWindow) return rpcWindow.publish();
     const a = active;
     if (ctx.mode === 'rpc') ctx.ui.setStatus(ROLE_STATUS, a ? JSON.stringify({ role: 'owner', profile: a.name } satisfies Role) : undefined);
     if (!a) { ctx.ui.setStatus('optchat', 'OptChat: choose profile'); return; }
@@ -501,8 +501,10 @@ export default function optchat(pi: ExtensionAPI) {
     if (rpcWindow) {
       // A prompt after /complete starts the next connected conversation, as new_session would, without the one before in its context.
       if (rpcWindow.completed) {
-        try { await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace }); }
-        catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
+        try {
+          if (!rpcWindow.ensureMarker()) return { action: 'handled' };
+          await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace });
+        } catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       }
       if (event.source === 'extension') return { action: 'continue' };
       const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
@@ -629,11 +631,14 @@ export default function optchat(pi: ExtensionAPI) {
   });
   pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
-  pi.on('session_before_compact', (_event, ctx) => {
-    if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.
+  pi.on('session_before_compact', (event, ctx) => {
+    if (rpcWindow) return rpcWindow.beforeCompact(event);
     ctx.ui.notify('OptChat manages history between turns. Pi compaction is disabled; an exceptionally long single run may require stopping and continuing in a new turn.', 'info');
     return { cancel: true };
   });
+  // Pi may have changed which messages before the window's marker are still visible to the host.
+  pi.on('session_compact', () => rpcWindow?.publish());
+  pi.on('session_tree', () => rpcWindow?.publish());
   const collectUsage = (ctx: ExtensionContext) => {
     try { active?.usage.backfill(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId()); }
     catch (error) { ctx.ui.notify(`Could not save usage: ${errorText(error)}`, 'error'); }

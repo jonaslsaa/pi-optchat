@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Static } from 'typebox';
 import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import { record } from './core/cache.ts';
 import type { PageRequest } from './core/tools.ts';
-import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { prepareBranchEntries, type BeforeAgentStartEvent, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
 import { MemoryReader } from './memory.ts';
@@ -25,7 +26,7 @@ import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript
  */
 export const ROLE_STATUS = 'optchat.role';
 export type Role = { role: 'owner'; profile: string }
-  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number };
+  | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; markerPending?: true; after?: number; skipAtBoundary?: number };
 const RECONNECT_MS = 5000;
 
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
@@ -80,7 +81,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const branch = ctx.sessionManager.getBranch();
   const endedAt = branch.findLastIndex(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
   const ended = endedAt >= 0 ? branch[endedAt] : undefined;
-  let after = ended ? Date.parse(ended.timestamp) : undefined;
+  const completedAt = ended ? Date.parse(ended.timestamp) : undefined;
+  let after = completedAt;
   const activeBranch = endedAt >= 0 ? branch.slice(endedAt + 1) : branch;
   let id = randomUUID().slice(0, 8), task: string | undefined, recorded = false;
   if (persistent) {
@@ -117,6 +119,23 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     }
   }
+  // Tree navigation can leave the marker behind while retaining some of its ancestors.
+  const afterEntry = after === completedAt ? ended?.id : undefined;
+  const previousIds = new Set(afterEntry ? branch.slice(0, endedAt + 1).map(entry => entry.id) : []);
+  const boundary = () => {
+    const previous: AgentMessage[] = [];
+    if (!afterEntry || after === undefined) return { previous };
+    const { entries } = ctx.sessionManager.buildSessionProjection();
+    const last = entries.findLastIndex(e => previousIds.has(e.sourceEntry.id));
+    for (const [i, entry] of entries.entries()) {
+      for (const message of entry.messages) {
+        if (message.role === 'system' || message.timestamp < after) continue;
+        if (i > last) return { previous, first: message };
+        previous.push(message);
+      }
+    }
+    return { previous };
+  };
   const memory = await windowMemory(dir, !!workspace);
   let config = memory.settings();
   const owner = workspace ? 'worker' : 'main window';
@@ -142,14 +161,36 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true, details: { window: id } }, { triggerTurn: true, deliverAs: 'steer' });
     }
   };
+  // Pi uses null for an empty branch. Undefined means there is no pending write.
+  let pendingLeaf: string | null | undefined;
   /** Sent only when it changes: the reconnect timer asks every few seconds. */
   const publish = () => {
     if (closed) return; // Pi's context is gone with the session.
     const show = (key: string, text: string) => { if (shown.get(key) !== text) { shown.set(key, text); ctx.ui.setStatus(key, text); } };
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
-    if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
+    if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed,
+      markerPending: pendingLeaf === undefined ? undefined : true, after, skipAtBoundary: boundary().previous.length || undefined } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
+  };
+  // The window has ended even if the session can't be reused yet. Retry only the marker.
+  const ensureMarker = () => {
+    if (completed && pendingLeaf === undefined) return true;
+    const leaf = ctx.sessionManager.getLeafId();
+    if (pendingLeaf !== undefined && pendingLeaf !== leaf) {
+      ctx.ui.notify('Return to the end of the completed branch and retry /complete before sending another prompt.', 'error');
+      return false;
+    }
+    completed = true; clearInterval(reconnect);
+    try {
+      pi.appendEntry(COMPLETED_TYPE, { window: id });
+      pendingLeaf = undefined;
+    } catch (error) {
+      pendingLeaf = leaf;
+      ctx.ui.notify(`The conversation ended but Pi could not save the completion marker. Retry /complete before sending another prompt. ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+    publish();
+    return pendingLeaf === undefined;
   };
   /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
@@ -159,10 +200,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       // Its subagents' reports and messages, which its agent takes as the main agent takes reports.
       opened = await connectWindow(dir, event => {
         if (event.name === 'finished') {
-          if (!closed) {
-            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
-            clearInterval(reconnect); connection?.close(); publish();
-          }
+          if (!closed) { connection?.close(); ensureMarker(); }
           return;
         }
         if (event.name !== 'message' || closed) return;
@@ -182,7 +220,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const self = (): RemoteWindow => {
     const model = ctx.model, session = ctx.sessionManager.getSessionFile();
     return { id, task: task ?? '', cwd: ctx.cwd, model: model ? `${model.provider}/${model.id}` : 'unknown', thinking: pi.getThinkingLevel(), pid: process.pid,
-      ...(session ? { session } : {}), ...(after === undefined ? {} : { after }), receives: true, ...(persistent ? { persistent: true } : {}), ...(late ? { completing: true } : {}) };
+      ...(session ? { session } : {}), after, afterEntry, receives: true, ...(persistent ? { persistent: true } : {}), ...(late ? { completing: true } : {}) };
   };
   /**
    * Connects, and registers with the owner once there is a request; without one reachable, queues itself so a kill can't lose the
@@ -204,8 +242,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/is already ending or ended/.test(message)) {
-            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
-            permanentError = true; clearInterval(reconnect); connection?.close();
+            permanentError = true; connection?.close(); ensureMarker();
           } else if (/is already a run/.test(message)) {
             permanentError = true; clearInterval(reconnect);
           }
@@ -272,8 +309,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   };
 
   return {
-    id, profile, workspace, session: ctx.sessionManager.getSessionId(),
+    id, profile, workspace, session: ctx.sessionManager.getSessionId(), publish,
     get completed() { return completed; },
+    ensureMarker,
     memory: memory.read,
     /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
     async page(run: string, page: PageRequest, signal?: AbortSignal) {
@@ -325,10 +363,44 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
       event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint, syncComputer(ready, desktops)].filter(Boolean).join('\n\n');
     },
+    /** Pi compacts the session before context hooks run. Keep its cut and split turn, but summarize only this window. */
+    beforeCompact({ preparation }: SessionBeforeCompactEvent) {
+      if (!afterEntry) return;
+      const { entries } = ctx.sessionManager.buildSessionProjection();
+      const last = entries.findLastIndex(e => previousIds.has(e.sourceEntry.id));
+      if (last < 0) return;
+      const cut = entries.findIndex(e => e.sourceEntry.id === preparation.firstKeptEntryId);
+      if (cut < 0) return;
+      const current = entries.slice(last + 1, cut);
+      const messages = current.flatMap(e => e.messages).filter(m => m.role !== 'system');
+      // When only old history would be summarized, discard it without a model call.
+      if (!messages.length) return { compaction: { summary: '', firstKeptEntryId: entries[last].sourceEntry.id, tokensBefore: preparation.tokensBefore } };
+      const split = Math.max(0, messages.length - preparation.turnPrefixMessages.length);
+      preparation.messagesToSummarize = messages.slice(0, split);
+      preparation.turnPrefixMessages = messages.slice(split);
+      preparation.previousSummary = undefined;
+      // Edits can follow the cut. Only take edits from the retained tail, never its tool calls.
+      const edits = entries.slice(cut).map(e => e.sourceEntry).filter(e => e.type === 'context_edit');
+      preparation.fileOps = prepareBranchEntries([...current.map(e => e.sourceEntry), ...edits]).fileOps;
+    },
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {
-      // System messages carry the prompt and tool state (the first, then any changes), not the conversation: they all stay.
-      let own = after === undefined ? messages : messages.filter(message => message.role === 'system' || message.timestamp >= after);
+      // Pi clones messages. Extensions may rewrite a reply's content or drop the reply entirely.
+      // Match the remaining metadata only until we reach this window's first message.
+      const { previous, first } = boundary();
+      let own = after === undefined ? messages : messages.filter(message => {
+        if (message.role === 'system') return true;
+        if (message.timestamp < after) return false;
+        if (!previous.length) return true;
+        const i = previous.findIndex(old => old.timestamp === message.timestamp && isDeepStrictEqual(
+          old.role === 'assistant' && message.role === 'assistant' ? { ...old, content: message.content } : old, message));
+        if (i < 0) {
+          if (isDeepStrictEqual(first, message)) previous.length = 0;
+          return true;
+        }
+        previous.splice(i, 1);
+        return false;
+      });
       if (handingOff) {
         // An aborted turn can leave a steered `optchat-report` message in Pi's steering queue, which `runLoop` drains after
         // our hidden `HANDOFF_TYPE` prompt. Drop anything appended after the handoff request so the model answers the handoff.
@@ -359,6 +431,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     delegate,
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
+      if (pendingLeaf !== undefined) {
+        if (ensureMarker()) command.ui.notify('Completion marker saved. The next prompt starts a new conversation.', 'info');
+        return;
+      }
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }
       let text: string | undefined;
       late = [];
@@ -378,6 +454,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (steered.length) {
         const read = new Map<string, number>();
         for (const entry of command.sessionManager.getBranch()) {
+          if (previousIds.has(entry.id)) continue;
           if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (after === undefined || Date.parse(entry.timestamp) >= after)) {
             const body = textContent(entry.content);
             read.set(body, (read.get(body) ?? 0) + 1);
@@ -400,8 +477,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
-      pi.appendEntry(COMPLETED_TYPE, { window: id });
-      completed = true; clearInterval(reconnect); publish();
+      if (!ensureMarker()) return;
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
