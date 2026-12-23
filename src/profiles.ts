@@ -21,17 +21,26 @@ function permissionMode(value: unknown) {
   if (!mode) throw new Error(`computerPermissionMode must be one of ${permissionModes.join(', ')}.`);
   return mode;
 }
+function idleCustomTypes(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)) {
+    throw new Error('logIdleCustomTypes must be an array of non-empty strings.');
+  }
+  return [...value];
+}
 /** `main` is the last model and thinking level picked in Pi while this profile was open, recorded on the first open too. */
 export interface ProfileConfig extends Settings {
   compactor: ModelChoice; subagent: ModelChoice; main?: ModelChoice;
   computer?: ModelChoice;
   /** Leave unset to inherit Cua Driver's environment and default policy. */
   computerPermissionMode?: ComputerPermissionMode;
+  /** Custom message types logged to memory even when emitted while idle (`triggerTurn: false`). */
+  logIdleCustomTypes: string[];
 }
 /** A new profile's config. One shared object: copy it, don't change it. */
 export const defaults: ProfileConfig = {
   compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
   subagent: { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high' },
+  logIdleCustomTypes: [],
   ...DEFAULT_SETTINGS,
   get computerUse() { return DEFAULT_SETTINGS.computerUse; },
 };
@@ -96,10 +105,12 @@ export const loadConfig = (dir: string) => parseConfig(dir, JSON.parse(readFileS
 function parseConfig(dir: string, value: unknown): ProfileConfig {
   if (!record(value) || !isModelChoice(value.compactor) || !isModelChoice(value.subagent)
     || value.computer !== undefined && !isModelChoice(value.computer) || value.main !== undefined && !isModelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
-  const { compactor, subagent, main, computer, computerPermissionMode } = value;
+  const { compactor, subagent, main, computer, computerPermissionMode, logIdleCustomTypes } = value;
   try {
     return { compactor, subagent, ...main && { main }, ...computer && { computer },
-      ...computerPermissionMode !== undefined && { computerPermissionMode: permissionMode(computerPermissionMode) }, ...readSettings(value) };
+      ...computerPermissionMode !== undefined && { computerPermissionMode: permissionMode(computerPermissionMode) },
+      logIdleCustomTypes: logIdleCustomTypes === undefined ? [] : idleCustomTypes(logIdleCustomTypes),
+      ...readSettings(value) };
   } catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
 }
 /** What another app may change: any setting, and the compactor, subagent or computer model. The main model follows Pi's own pick. */
@@ -108,9 +119,10 @@ export type ConfigPatch = Partial<Omit<ProfileConfig, 'main' | 'computer' | 'com
 };
 /** JSON null clears a model or permission override. Don't touch absent keys. */
 function changes(patch: ConfigPatch | Partial<ProfileConfig>): Partial<ProfileConfig> {
-  const { computer, computerPermissionMode, ...rest } = patch;
+  const { computer, computerPermissionMode, logIdleCustomTypes, ...rest } = patch;
   return { ...rest, ...'computer' in patch && { computer: computer ?? undefined },
-    ...'computerPermissionMode' in patch && { computerPermissionMode: computerPermissionMode ?? undefined } };
+    ...'computerPermissionMode' in patch && { computerPermissionMode: computerPermissionMode ?? undefined },
+    ...'logIdleCustomTypes' in patch && logIdleCustomTypes !== undefined && { logIdleCustomTypes: [...logIdleCustomTypes] } };
 }
 /** Checks a change as the settings page would; throws the first reason it can't be used. */
 export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
@@ -119,6 +131,7 @@ export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
     if (key === 'main') throw new Error('The main model follows Pi: pick it there (RPC set_model), and Pi saves it to the profile.');
     if ((key === 'computer' || key === 'computerPermissionMode') && value === null) continue;
     if (key === 'computerPermissionMode') { permissionMode(value); continue; }
+    if (key === 'logIdleCustomTypes') { idleCustomTypes(value); continue; }
     if (key === 'compactor' || key === 'subagent' || key === 'computer') {
       if (!isModelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);
       continue;
