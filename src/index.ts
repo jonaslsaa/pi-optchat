@@ -104,7 +104,11 @@ export default function optchat(pi: ExtensionAPI) {
   let idle = () => true;
   const receipts = new Map<AgentMessage, string>();
   let checkpoints = Promise.resolve();
+  let activeCtx: ExtensionContext | undefined;
+  const seenIdleCustom = new Set<string>();
+  let idleSync = Promise.resolve();
   let importing = false;
+  let memoryClosed = false;
   let stopping = false;
   let importController: AbortController | undefined;
   let importTask: Promise<void> | undefined;
@@ -216,6 +220,59 @@ export default function optchat(pi: ExtensionAPI) {
       receipts.delete(message);
     }
   };
+  const markIdleCustomSeen = (ctx: ExtensionContext) => {
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type === 'custom_message') seenIdleCustom.add(entry.id);
+    }
+  };
+  const syncIdleCustom = (ctx: ExtensionContext, { checkpoint: shouldCheckpoint = true, allowStopping = false, allowImporting = false } = {}) => {
+    if (stopping && !allowStopping) return idleSync;
+    const task = idleSync.then(async () => {
+      const a = active;
+      const unavailable = () => !a || active !== a || Boolean(fault) || memoryClosed || runStarted || (!allowStopping && stopping) || (!allowImporting && importing);
+      if (unavailable() || !a) return;
+      if (!a.config.logIdleCustomTypes.length) { markIdleCustomSeen(ctx); return; }
+      const blocked = () => unavailable() || Boolean(pendingImport(a.dir));
+      if (blocked()) return;
+      for (const entry of ctx.sessionManager.getBranch()) {
+        if (blocked()) return;
+        if (entry.type !== 'custom_message' || seenIdleCustom.has(entry.id)) continue;
+        if (!entry.display || !a.config.logIdleCustomTypes.includes(entry.customType)) {
+          seenIdleCustom.add(entry.id);
+          continue;
+        }
+        const message = asUser(boundedMessage({
+          role: 'custom', customType: entry.customType, content: entry.content,
+          display: entry.display, details: entry.details, timestamp: Date.parse(entry.timestamp) || Date.now(),
+        }), true);
+        if (message.role === 'user') {
+          try { await saveImages(a.memory.store, message.content); }
+          catch (error) { ctx.ui.notify(`OptChat could not keep an image: ${errorText(error)}`, 'warning'); }
+        }
+        if (blocked()) return;
+        if (!a.config.logIdleCustomTypes.includes(entry.customType)) {
+          seenIdleCustom.add(entry.id);
+          continue;
+        }
+        try {
+          logMessage(a.memory, message);
+        } catch (error) {
+          fault = errorText(error); ctx.ui.notify(fault, 'error');
+          return;
+        }
+        seenIdleCustom.add(entry.id);
+        if (shouldCheckpoint) {
+          const dir = a.dir;
+          checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
+        }
+      }
+    });
+    idleSync = task.catch(() => {});
+    return task;
+  };
+  // Pi's ExtensionAPI does not expose a hook for idle sendMessage({ triggerTurn: false }) appends;
+  // extensions may emit `pi:custom_message` for immediate idle sync, while lifecycle hooks catch plain callers.
+  pi.events.on('pi:custom_message', () => { if (active && activeCtx && !runStarted && !stopping) void syncIdleCustom(activeCtx); });
   // Shown as a dark background box, not as the user's own message.
   const sendReport = (reports: PendingReports, report: Report) => {
     for (const { text, count, id } of reports.beginSend(report, !idle())) {
@@ -242,11 +299,16 @@ export default function optchat(pi: ExtensionAPI) {
       await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
       await recovery;
-      await old.children.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
+      await old.children.close();
+      if (activeCtx && !runStarted && old.config.logIdleCustomTypes.length) {
+        await syncIdleCustom(activeCtx, { checkpoint: false, allowStopping: true }).catch(() => {});
+      }
+      await idleSync;
+      flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
-      await old.memory.close(); await checkpoints;
+      memoryClosed = true; await old.memory.close(); await checkpoints;
     } finally {
-      await old.memory.close(); await old.unlock(); active = undefined;
+      await old.memory.close(); await old.unlock(); active = undefined; activeCtx = undefined; memoryClosed = false; seenIdleCustom.clear();
       run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
       unstatus?.(); unstatus = undefined;
@@ -288,7 +350,7 @@ export default function optchat(pi: ExtensionAPI) {
     // Pi's RPC mode binds extensions twice after new_session/switch_session/fork/clone (setRebindSession, then rebindSession()),
     // so session_start can arrive again for the session this profile already serves. Taking the lock again would meet our own socket.
     // Only the same session is kept: another session without a session_shutdown still fails loudly below.
-    if (active?.name === name && active.session === ctx.sessionManager.getSessionId()) { await restoreMain(ctx, active); showTitle(ctx); status(ctx); return; }
+    if (active?.name === name && active.session === ctx.sessionManager.getSessionId()) { activeCtx = ctx; await restoreMain(ctx, active); showTitle(ctx); status(ctx); return; }
     const unlock = await holdProfile(storeFor(dir), dir, name, describeOwner({ profile: name, pid: process.pid, host: hostname(), cwd: ctx.cwd }), warning => ctx.ui.notify(warning, 'warning'));
     let openingMemory: Memory | undefined;
     try {
@@ -314,7 +376,7 @@ export default function optchat(pi: ExtensionAPI) {
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, dir) });
       reports.recover(memory);
       rememberProfile(name);
-      active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; activeCtx = ctx; memoryClosed = false; seenIdleCustom.clear(); markIdleCustomSeen(ctx); fault = undefined; idle = () => ctx.isIdle();
       syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
@@ -534,6 +596,8 @@ export default function optchat(pi: ExtensionAPI) {
     if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn, syncComputer); return; }
     const desktop = syncComputer(active ? await active.children.computerForTurn() : false, active?.children.computerMachines);
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
+    activeCtx = ctx;
+    if (!stopping) await syncIdleCustom(ctx);
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
@@ -546,7 +610,8 @@ export default function optchat(pi: ExtensionAPI) {
   });
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
   pi.on('message_end', async (event, ctx) => {
-    if (!active || !runStarted) return;
+    if (!active) return;
+    if (!runStarted) { if (event.message.role === 'custom' && !stopping) await syncIdleCustom(ctx); return; }
     const bounded = boundedMessage(event.message);
     // Pi puts the message that starts a run first, before any context it or other extensions inject.
     const message = asUser(bounded, wake); if (bounded.role !== 'system') wake = false;
@@ -646,6 +711,7 @@ export default function optchat(pi: ExtensionAPI) {
     collectUsage(ctx);
     if (active && event.message.role === 'assistant') noteRefusal(active.dir, event.message.errorMessage);
   });
+  pi.on('agent_end', (_event, ctx) => { if (active && runStarted) markIdleCustomSeen(ctx); });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
@@ -654,6 +720,9 @@ export default function optchat(pi: ExtensionAPI) {
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
+    if (active && !stopping && active.config.logIdleCustomTypes.length) {
+      await syncIdleCustom(ctx, { checkpoint: false }).catch(error => ctx.ui.notify(errorText(error), 'error'));
+    }
     if (active) {
       const dir = active.dir;
       checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
@@ -790,6 +859,7 @@ export default function optchat(pi: ExtensionAPI) {
     status(ctx);
     const signal = importController.signal;
     importTask = (async () => {
+      await idleSync;
       let job = pendingImport(a.dir);
       const plan = await start.choose(job, signal);
       if (!plan) return;
@@ -798,13 +868,15 @@ export default function optchat(pi: ExtensionAPI) {
       } else {
         if (plan.model) checkModel(ctx, 'import model', plan.model);
         signal.throwIfAborted();
-        flush(); a.inbox.recover(a.memory); await checkpoints; await a.memory.close(); closed = true;
+        if (!runStarted) await syncIdleCustom(ctx, { checkpoint: false, allowImporting: true });
+        signal.throwIfAborted();
+        flush(); a.inbox.recover(a.memory); await checkpoints; memoryClosed = true; await a.memory.close(); closed = true;
         signal.throwIfAborted();
         job = prepareImport(a.dir, a.memory, plan.entries, plan.mode, plan.skipped, plan.model);
       }
       if (!job) return;
       const model = job.model;
-      if (!closed) { await a.memory.close(); closed = true; }
+      if (!closed) { await idleSync; memoryClosed = true; await a.memory.close(); closed = true; }
       const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
       }, limits: a.dir, accepted: () => a.config.summaryAcceptBytes });
