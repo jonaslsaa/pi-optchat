@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
-import { createAgentSession, createEventBus, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, createEventBus, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { checkPatch, createProfile, defaults, loadConfig, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
 import { readImage, readMemory, updateConfig } from '../src/files.ts';
@@ -24,7 +24,7 @@ async function until(condition: () => boolean, timeoutMs = 10000) {
   }
 }
 
-async function openSession(dir: string, name: string, onTurn: (context: Context) => void, logIdleCustomTypes?: string[]) {
+async function openSession(dir: string, name: string, onTurn: (context: Context) => void, logIdleCustomTypes?: string[], extraExtensions: ExtensionFactory[] = []) {
   createProfile(name);
   const profile = profilePath(name);
   saveConfig(profile, { ...loadConfig(profile), compactor: model, ...(logIdleCustomTypes ? { logIdleCustomTypes } : {}) });
@@ -45,7 +45,7 @@ async function openSession(dir: string, name: string, onTurn: (context: Context)
   const eventBus = createEventBus();
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager, eventBus,
-    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
+    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [...extraExtensions, optchat] });
   await loader.reload();
   const manager = SessionManager.inMemory(dir);
   manager.appendCustomEntry('optchat.profile', { name });
@@ -186,6 +186,40 @@ test('idle custom messages deferred during a pending import stay eligible once t
     try {
       assert.equal(mem.root.length, 1);
       assert.equal(mem.text(0), '[ext-turn] Deferred during import');
+    } finally { await mem.close(); }
+  } finally {
+    if (cleanup) await cleanup();
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
+  }
+});
+
+test('idle custom message emitted by an earlier extension in agent_settled is logged once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-idle-settled-'));
+  const oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = dir;
+  const turns: Context[] = [];
+  let cleanup: (() => Promise<void>) | undefined;
+  let emitted = false;
+  const earlierExt: ExtensionFactory = pi => {
+    pi.on('agent_settled', () => {
+      if (emitted) return;
+      emitted = true;
+      pi.sendMessage({ customType: 'ext-turn', content: 'Posted during agent_settled', display: true }, { triggerTurn: false });
+    });
+  };
+  try {
+    const ctx = await openSession(dir, 'settled-ext', t => turns.push(t), ['ext-turn'], [earlierExt]);
+    cleanup = ctx.close;
+    await ctx.session.prompt('First turn');
+    assert.equal(turns.length, 1);
+    assert.equal(emitted, true);
+
+    await ctx.close(); cleanup = undefined;
+    const mem = await readMemory(ctx.profile);
+    try {
+      assert.equal(mem.root.length, 3, 'prompt + assistant reply + agent_settled idle custom message');
+      assert.equal(mem.text(2), '[ext-turn] Posted during agent_settled');
     } finally { await mem.close(); }
   } finally {
     if (cleanup) await cleanup();
