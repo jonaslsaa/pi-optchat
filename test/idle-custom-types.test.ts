@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
@@ -145,6 +145,48 @@ test('idle custom messages are ignored by default and logged only for configured
         assert.equal(mem.text(2), '[ext-turn] Synced before turn');
       } finally { await mem.close(); }
     }
+  } finally {
+    if (cleanup) await cleanup();
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
+  }
+});
+
+test('idle custom messages deferred during a pending import stay eligible once the import is cancelled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-idle-import-'));
+  const oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = dir;
+  const turns: Context[] = [];
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    const ctx = await openSession(dir, 'pending-import', t => turns.push(t), ['ext-turn']);
+    cleanup = ctx.close;
+    const importId = '00000000-0000-4000-8000-000000000001';
+    const pendingPath = join(ctx.profile, 'imports', 'pending.json');
+    mkdirSync(join(ctx.profile, 'imports'), { recursive: true });
+    writeFileSync(pendingPath, JSON.stringify({
+      id: importId, mode: 'append', previous: '.', target: `memories/${importId}`,
+      created: new Date().toISOString(), added: 1, skipped: 0, total: 1, inputBytes: 10,
+    }));
+
+    await ctx.session.sendCustomMessage({ customType: 'ext-turn', content: 'Deferred during import', display: true }, { triggerTurn: false });
+    ctx.eventBus.emit('pi:custom_message', { customType: 'ext-turn' });
+    await new Promise(r => setTimeout(r, 50));
+    assert.ok(!ctx.statuses.some(line => line.includes('1 messages')), 'must not log while import is pending');
+
+    // Cancel the pending import and trigger sync again.
+    rmSync(pendingPath);
+    ctx.eventBus.emit('pi:custom_message', { customType: 'ext-turn' });
+
+    await until(() => ctx.statuses.some(line => line.includes('1 messages')));
+    assert.equal(turns.length, 0);
+
+    await ctx.close(); cleanup = undefined;
+    const mem = await readMemory(ctx.profile);
+    try {
+      assert.equal(mem.root.length, 1);
+      assert.equal(mem.text(0), '[ext-turn] Deferred during import');
+    } finally { await mem.close(); }
   } finally {
     if (cleanup) await cleanup();
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;

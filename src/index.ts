@@ -226,13 +226,15 @@ export default function optchat(pi: ExtensionAPI) {
   };
   const syncIdleCustom = (ctx: ExtensionContext, shouldCheckpoint = true) => {
     const task = idleSync.then(async () => {
-      if (!active || runStarted || importing || pendingImport(active.dir)) return;
-      const types = active.config.logIdleCustomTypes;
-      if (!types.length) { markIdleCustomSeen(ctx); return; }
+      if (!active || fault || runStarted || importing || pendingImport(active.dir)) return;
+      if (!active.config.logIdleCustomTypes.length) { markIdleCustomSeen(ctx); return; }
       for (const entry of ctx.sessionManager.getBranch()) {
+        if (!active || fault || runStarted || importing || pendingImport(active.dir)) return;
         if (entry.type !== 'custom_message' || seenIdleCustom.has(entry.id)) continue;
-        seenIdleCustom.add(entry.id);
-        if (!entry.display || !types.includes(entry.customType)) continue;
+        if (!entry.display || !active.config.logIdleCustomTypes.includes(entry.customType)) {
+          seenIdleCustom.add(entry.id);
+          continue;
+        }
         const message = asUser(boundedMessage({
           role: 'custom', customType: entry.customType, content: entry.content,
           display: entry.display, details: entry.details, timestamp: Date.parse(entry.timestamp) || Date.now(),
@@ -241,14 +243,22 @@ export default function optchat(pi: ExtensionAPI) {
           try { await saveImages(active.memory.store, message.content); }
           catch (error) { ctx.ui.notify(`OptChat could not keep an image: ${errorText(error)}`, 'warning'); }
         }
-        if (!active || runStarted || importing || pendingImport(active.dir)) return;
+        if (!active || fault || runStarted || importing || pendingImport(active.dir)) return;
+        if (!active.config.logIdleCustomTypes.includes(entry.customType)) {
+          seenIdleCustom.add(entry.id);
+          continue;
+        }
         try {
-          logMessage(active.memory, message); status(ctx);
-          if (shouldCheckpoint) {
-            const dir = active.dir;
-            checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
-          }
-        } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+          logMessage(active.memory, message);
+        } catch (error) {
+          fault = errorText(error); ctx.ui.notify(fault, 'error');
+          return;
+        }
+        seenIdleCustom.add(entry.id);
+        if (shouldCheckpoint) {
+          const dir = active.dir;
+          checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
+        }
       }
     });
     idleSync = task.catch(() => {});
