@@ -229,9 +229,11 @@ export default function optchat(pi: ExtensionAPI) {
     if (stopping && !allowStopping) return idleSync;
     const task = idleSync.then(async () => {
       const a = active;
-      const blocked = () => !a || active !== a || Boolean(fault) || memoryClosed || runStarted || (!allowStopping && stopping) || (!allowImporting && importing) || Boolean(pendingImport(a.dir));
-      if (blocked() || !a) return;
+      const unavailable = () => !a || active !== a || Boolean(fault) || memoryClosed || runStarted || (!allowStopping && stopping) || (!allowImporting && importing);
+      if (unavailable() || !a) return;
       if (!a.config.logIdleCustomTypes.length) { markIdleCustomSeen(ctx); return; }
+      const blocked = () => unavailable() || Boolean(pendingImport(a.dir));
+      if (blocked()) return;
       for (const entry of ctx.sessionManager.getBranch()) {
         if (blocked()) return;
         if (entry.type !== 'custom_message' || seenIdleCustom.has(entry.id)) continue;
@@ -268,6 +270,8 @@ export default function optchat(pi: ExtensionAPI) {
     idleSync = task.catch(() => {});
     return task;
   };
+  // Pi's ExtensionAPI does not expose a hook for idle sendMessage({ triggerTurn: false }) appends;
+  // extensions may emit `pi:custom_message` for immediate idle sync, while lifecycle hooks catch plain callers.
   pi.events.on('pi:custom_message', () => { if (active && activeCtx && !runStarted && !stopping) void syncIdleCustom(activeCtx); });
   // Shown as a dark background box, not as the user's own message.
   const sendReport = (reports: PendingReports, report: Report) => {
@@ -296,7 +300,9 @@ export default function optchat(pi: ExtensionAPI) {
       await closeWindows?.(); closeWindows = undefined;
       await recovery;
       await old.children.close();
-      if (activeCtx && !runStarted) await syncIdleCustom(activeCtx, { checkpoint: false, allowStopping: true });
+      if (activeCtx && !runStarted && old.config.logIdleCustomTypes.length) {
+        await syncIdleCustom(activeCtx, { checkpoint: false, allowStopping: true }).catch(() => {});
+      }
       await idleSync;
       flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
@@ -714,7 +720,9 @@ export default function optchat(pi: ExtensionAPI) {
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
-    if (active && !stopping) await syncIdleCustom(ctx, { checkpoint: false });
+    if (active && !stopping && active.config.logIdleCustomTypes.length) {
+      await syncIdleCustom(ctx, { checkpoint: false }).catch(error => ctx.ui.notify(errorText(error), 'error'));
+    }
     if (active) {
       const dir = active.dir;
       checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));

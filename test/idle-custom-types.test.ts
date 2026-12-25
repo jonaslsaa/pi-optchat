@@ -214,6 +214,7 @@ test('idle custom message emitted by an earlier extension in agent_settled is lo
     await ctx.session.prompt('First turn');
     assert.equal(turns.length, 1);
     assert.equal(emitted, true);
+    assert.ok(ctx.statuses.at(-1)?.includes('3 messages'), `expected settlement-time sync before shutdown, got: ${ctx.statuses.at(-1)}`);
 
     await ctx.close(); cleanup = undefined;
     const mem = await readMemory(ctx.profile);
