@@ -14,26 +14,28 @@ export class Inbox {
   private readonly claimed = new Set<string>();
   /** Typed while a run was going: Pi holds these until a turn boundary, and Esc or dequeue hands them back to the editor without telling extensions. */
   private readonly queued = new Set<string>();
-  constructor(directory: string) {
+  constructor(directory: string, private readonly checkWrite?: () => void) {
     this.file = join(directory, 'pending-inputs.json');
     const saved: unknown = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : [];
     if (!Array.isArray(saved) || !saved.every(v => record(v) && typeof v.id === 'string' && typeof v.text === 'string' && typeof v.date === 'string'))
       throw new Error('Invalid pending input journal.');
     this.items = saved;
   }
-  private save() { atomicWrite(this.file, JSON.stringify(this.items)); }
+  private save(items: Arrival[]) {
+    atomicWrite(this.file, JSON.stringify(items), this.checkWrite);
+    this.items = items;
+  }
   record(text: string, queued = false) {
     const item = { id: randomUUID(), text, date: new Date().toISOString() };
-    this.items.push(item); this.save();
+    this.save([...this.items, item]);
     if (queued) this.queued.add(item.id);
     return item.id;
   }
   /** Call once a run settles: Pi has delivered everything it still held, so a queued input nobody claimed went back to the editor. */
   dropReturned() {
     const returned = new Set([...this.queued].filter(id => !this.claimed.has(id)));
+    if (returned.size) this.save(this.items.filter(i => !returned.has(i.id)));
     this.queued.clear();
-    if (!returned.size) return;
-    this.items = this.items.filter(i => !returned.has(i.id)); this.save();
   }
   claim(text: string) { return this.claimWhere(i => i.text === text); }
   /** Pi expands `/skill:name args` after the input is journaled, and OptChat expands mid-message or multi-skill `/skill:`
@@ -56,14 +58,15 @@ export class Inbox {
     this.claimed.add(item.id); return item.id;
   }
   acknowledge(id: string) {
-    this.items = this.items.filter(i => i.id !== id); this.claimed.delete(id); this.save();
+    this.save(this.items.filter(i => i.id !== id)); this.claimed.delete(id);
   }
   recover(memory: Memory) {
+    this.checkWrite?.();
     let count = 0;
     const receipts = new Set(memory.root.map(e => e.receipt));
     for (const item of this.items) {
       if (!receipts.has(item.id)) { memory.append('user', item.text, item.date, item.id); count++; }
     }
-    this.items = []; this.claimed.clear(); this.queued.clear(); this.save(); return count;
+    this.save([]); this.claimed.clear(); this.queued.clear(); return count;
   }
 }

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { record } from './core/cache.ts';
-import { atomicWrite } from './store.ts';
+import { atomicWrite, atomicWriteInDirectory } from './store.ts';
 
 /** The windows a subscription's use is counted in, as the provider names them: five hours, seven days, and extra-usage spend (`overage`). */
 export const LIMIT_WINDOWS = ['5h', '7d', 'overage'] as const;
@@ -40,21 +40,28 @@ export function readLimits(directory: string): Limits | undefined {
   } catch { return undefined; }
 }
 
+/** Project providers can answer after a worktree was moved. Resolve the guarded directory at write time. */
+export type LimitsTarget = string | (() => string);
+function saveLimits(target: LimitsTarget, limits: Limits) {
+  const text = JSON.stringify(limits);
+  if (typeof target === 'string') atomicWrite(file(target), text);
+  else atomicWriteInDirectory(file(target()), text);
+}
 /** Keeps the latest: `limits.json` in the profile's folder, replaced whole. Only the Pi that holds the profile calls these two,
  * and neither throws: a snapshot that cannot be saved must not fail the answer it came with. */
-export function noteLimits(directory: string, headers: Record<string, string>, now = Date.now()) {
+export function noteLimits(directory: LimitsTarget, headers: Record<string, string>, now = Date.now()) {
   try {
     const limits = limitsFrom(headers, now);
-    if (limits) atomicWrite(file(directory), JSON.stringify(limits));
+    if (limits) saveLimits(directory, limits);
   } catch { /* The next answer saves it. */ }
 }
 /** Notes on the saved limits that the provider turned a request away for a rate limit, if `error` is that: Anthropic's error
  * of the type `rate_limit_error`, which Pi gives as the answer's error text. The windows stay as they were last counted. With
  * no limits saved nothing is noted: an API key's rate limit is not a subscription's, and no later answer would clear it. */
-export function noteRefusal(directory: string, error: string | undefined, now = Date.now()) {
+export function noteRefusal(directory: LimitsTarget, error: string | undefined, now = Date.now()) {
   if (!error?.includes('rate_limit_error')) return;
   try {
-    const limits = readLimits(directory);
-    if (limits) atomicWrite(file(directory), JSON.stringify({ ...limits, refused: new Date(now).toISOString() } satisfies Limits));
+    const limits = readLimits(typeof directory === 'string' ? directory : directory());
+    if (limits) saveLimits(directory, { ...limits, refused: new Date(now).toISOString() });
   } catch { /* As above. */ }
 }

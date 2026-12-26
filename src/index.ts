@@ -34,7 +34,7 @@ import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
 import { parseSelection, stageSelection } from './import/plan.ts';
 import { chooseImport, showProgress } from './import/ui.ts';
-import { noteLimits, noteRefusal } from './limits.ts';
+import { noteLimits, noteRefusal, type LimitsTarget } from './limits.ts';
 import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
@@ -74,7 +74,7 @@ async function printReply(text: string) {
     catch (error) { if (!record(error) || error.code !== 'EAGAIN') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
   }
 }
-interface Active { profile: ProfileSelection; name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; reports: PendingReports; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
+interface Active { profile: ProfileSelection; name: string; session: string; dir: string; limits: LimitsTarget; config: ProfileConfig; memory: Memory; inbox: Inbox; reports: PendingReports; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
 export const version = ((): string | undefined => {
@@ -345,6 +345,8 @@ export default function optchat(pi: ExtensionAPI) {
     // A project may have moved while Pi held its lock. Check the original ID at
     // the time a command, model change or connected client uses the directory.
     const directory = () => { checkProjectIdentity(profile); return dir; };
+    const checkWrite = typeof profile === 'string' ? undefined : directory;
+    const limits = checkWrite ?? dir;
     const available = () => !stopping && !importing && !pendingImport(directory());
     let warned = false;
     const canPersist = () => {
@@ -364,29 +366,28 @@ export default function optchat(pi: ExtensionAPI) {
     try {
       const config = loadConfig(directory());
       const sessionId = ctx.sessionManager.getSessionId();
-      const usage = new UsageLedger(dir);
-      const account = (message: AssistantMessage) => { if (canPersist()) usage.compression(message, 'compactor', sessionId); };
+      const usage = new UsageLedger(dir, checkWrite && canPersist);
+      const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
-      const reports = new PendingReports(dir);
+      const reports = new PendingReports(dir, checkWrite);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
-        onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
-      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
+        onUsage: account, limits, accepted: () => config.summaryAcceptBytes,
+      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, checkWrite });
       openingMemory = memory;
-      const inbox = new Inbox(directory());
+      const inbox = new Inbox(directory(), checkWrite);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       // Older app owners recognize only the original handoff heading. TUI and other RPC hosts need no compatibility label.
       const legacy = ctx.mode === 'rpc' && pi.getFlag('optchat-connect') === 'off' && launch.appendSystemPrompt?.length
         && !launch.appendSystemPrompt.some(text => text.includes(WINDOW_TOOLS));
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(directory())}\n\n${IMPORT_GUIDANCE}`,
-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config,
-          canPersist: typeof profile === 'string' ? undefined : canPersist,
-          get usage() { return canPersist() ? usage : undefined; }, hold: (batch, texts) => { if (canPersist()) reports.hold(batch, texts); },
+        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, limits, usage, builtins: () => loadedBuiltins(pi), settings: () => config,
+          canPersist: checkWrite && canPersist, hold: (batch, texts) => { if (canPersist()) reports.hold(batch, texts); },
           completedLabel: legacy ? 'completed by user' : undefined,
-          summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, dir) });
+          summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, limits) });
       reports.recover(memory);
       if (typeof profile === 'string') rememberProfile(profile);
-      active = { profile, name, session: sessionId, get dir() { return directory(); }, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      active = { profile, name, session: sessionId, get dir() { return directory(); }, limits, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       restoreTools();
       syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
@@ -394,7 +395,7 @@ export default function optchat(pi: ExtensionAPI) {
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(directory(), children, available, deliverReport, {
         configure: patch => configure(ctx, patch),
-        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, dir),
+        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, limits),
         importer: (action, text) => { const reply = importFromApp(ctx, action, text); replying.add(reply); return reply; },
       });
       if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(directory(), children, available, text => ctx.ui.notify(text, 'error'));
@@ -756,10 +757,10 @@ export default function optchat(pi: ExtensionAPI) {
   // How much of the subscription's limits is used, as each answer's headers say it: the main chat's here, its agents' and the
   // compactor's where they are made. Kept for an app to show; only the Pi that holds the profile writes it. So a chat in a
   // connected window that runs in its own Pi saves nothing, and the snapshot is as old as this Pi's latest answer.
-  pi.on('after_provider_response', event => { if (active) noteLimits(active.dir, event.headers); });
+  pi.on('after_provider_response', event => { if (active) noteLimits(active.limits, event.headers); });
   pi.on('turn_end', (event, ctx) => {
     collectUsage(ctx);
-    if (active && event.message.role === 'assistant') noteRefusal(active.dir, event.message.errorMessage);
+    if (active && event.message.role === 'assistant') noteRefusal(active.limits, event.message.errorMessage);
   });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
@@ -922,7 +923,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (!closed) { await a.memory.close(); closed = true; }
       const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
-      }, limits: a.dir, accepted: () => a.config.summaryAcceptBytes });
+      }, limits: a.limits, accepted: () => a.config.summaryAcceptBytes });
       const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress), signal);
       ctx.ui.notify(completed ? `Imported ${job.added} messages into ${a.name}. Previous memory retained at ${job.previous === '.' ? a.dir : join(a.dir, job.previous)}.`
         : 'Import paused. Use /optchat import to resume. Other profiles remain available.', 'info');

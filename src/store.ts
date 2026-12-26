@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { isEntry, isSummary, type Entry, type Part, type Summary } from './core/memory.ts';
 import { EXTENSIONS, type Mime, type Saved, type Store } from './core/store.ts';
@@ -6,7 +6,7 @@ import { EXTENSIONS, type Mime, type Saved, type Store } from './core/store.ts';
 const MIMES = new Map<string, Mime>((Object.keys(EXTENSIONS) as Mime[]).map(mime => [EXTENSIONS[mime], mime]));
 
 /** The one place a profile's store is chosen. A `store` setting will plug in here; until then every profile keeps its memory in files. */
-export const storeFor = (directory: string, warn: (s: string) => void = console.error): Store => new FileStore(directory, warn);
+export const storeFor = (directory: string, warn: (s: string) => void = console.error, checkWrite?: () => void): Store => new FileStore(directory, warn, checkWrite);
 
 /** Pi's imports before #201 started each message's text with a "[Historical …]" line; its `[IMP <day>]` head says that now, so
  * loading drops it. Only the two shapes Pi wrote match, `<source> · <ISO time> · conversation <id> · <title>` and (from #64)
@@ -17,9 +17,19 @@ export const LEGACY_HEADER = /^\[Historical [a-z]+ · \d{4}-\d{2}-\d{2}(?:T[\d:.
 export function localDay(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
-export function atomicWrite(file: string, text: string | Uint8Array) {
-  mkdirSync(resolve(file, '..'), { recursive: true, mode: 0o700 });
+/** A guarded write uses an existing project. Never recreate the path after its last check. */
+export function atomicWrite(file: string, text: string | Uint8Array, checkWrite?: () => void) {
+  if (checkWrite) checkWrite();
+  else mkdirSync(resolve(file, '..'), { recursive: true, mode: 0o700 });
   atomicWriteInDirectory(file, text);
+}
+/** Create only the leaf, never an absent parent. Refuse symlinked storage. */
+export function ensureChildDirectory(child: string) {
+  if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) return;
+  try { mkdirSync(child, { mode: 0o700 }); }
+  catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST') || !lstatSync(child).isDirectory()) throw error;
+  }
 }
 /** Like atomicWrite, but fail if the containing directory went away. */
 export function atomicWriteInDirectory(file: string, text: string | Uint8Array) {
@@ -179,9 +189,12 @@ export class FileStore implements Store {
   /** Texts stay in RAM, as before lazy text: Pi has the room, and reads stay as fast. */
   protected readonly texts: string[] = [];
   protected readonly summaries = new Map<string, string>();
-  constructor(readonly directory: string, protected readonly warn: (s: string) => void = console.error) {}
+  constructor(readonly directory: string, protected readonly warn: (s: string) => void = console.error, private readonly checkWrite?: () => void) {}
   load(): Saved {
-    for (const sub of ['main', 'tree']) mkdirSync(join(this.directory, sub), { recursive: true, mode: 0o700 });
+    for (const sub of ['main', 'tree']) {
+      if (this.checkWrite) { this.checkWrite(); ensureChildDirectory(join(this.directory, sub)); }
+      else mkdirSync(join(this.directory, sub), { recursive: true, mode: 0o700 });
+    }
     return this.read();
   }
   /** Loads without creating anything. Another process may be writing meanwhile (FileReader): the view refers only to nodes and
@@ -206,6 +219,7 @@ export class FileStore implements Store {
   summary({ l, i }: Part) { return this.summaries.get(`${l}:${i}`)!; }
   append(entry: Entry): undefined {
     const file = join(this.directory, 'main', `${localDay()}.jsonl`);
+    this.checkWrite?.();
     if (!this.lastSeenBytes.has(file)) this.checkLog(file);
     this.lastSeenBytes.set(file, appendJson(file, entry, this.lastSeenBytes.get(file) ?? 0));
     this.texts[entry.i] = entry.text;
@@ -214,9 +228,16 @@ export class FileStore implements Store {
     const main = dirname(next), names = logs(main);
     if (names.length !== this.lastSeenBytes.size || names.some(n => statSync(join(main, n)).size !== this.lastSeenBytes.get(join(main, n)))) throw otherWriter(next);
   }
-  appendNode(node: Summary): undefined { appendJson(join(this.directory, 'tree', `${localDay()}.jsonl`), node); this.summaries.set(`${node.l}:${node.i}`, node.text); }
-  saveView(view: string): undefined { atomicWrite(join(this.directory, 'view.json'), view); }
-  putImage(name: string, mimeType: Mime, data: Uint8Array): undefined { atomicWrite(join(this.directory, 'images', `${name}.${EXTENSIONS[mimeType]}`), data); }
+  appendNode(node: Summary): undefined {
+    this.checkWrite?.();
+    appendJson(join(this.directory, 'tree', `${localDay()}.jsonl`), node);
+    this.summaries.set(`${node.l}:${node.i}`, node.text);
+  }
+  saveView(view: string): undefined { atomicWrite(join(this.directory, 'view.json'), view, this.checkWrite); }
+  putImage(name: string, mimeType: Mime, data: Uint8Array): undefined {
+    if (this.checkWrite) { this.checkWrite(); ensureChildDirectory(join(this.directory, 'images')); }
+    atomicWrite(join(this.directory, 'images', `${name}.${EXTENSIONS[mimeType]}`), data, this.checkWrite);
+  }
   image(name: string) {
     let file: string | undefined;
     try { file = readdirSync(join(this.directory, 'images')).find(f => f.startsWith(`${name}.`) && MIMES.has(f.slice(name.length + 1))); } catch { return undefined; }

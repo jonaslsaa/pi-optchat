@@ -7,7 +7,7 @@ import { record } from './core/cache.ts';
 import { isImage } from './core/images.ts';
 import { isView } from './core/memory.ts';
 import { splitChildTask, textContent, viewEnd } from './core/messages.ts';
-import { noteLimits, noteRefusal } from './limits.ts';
+import { noteLimits, noteRefusal, type LimitsTarget } from './limits.ts';
 import type { ModelChoice } from './profiles.ts';
 import { HANDOFF_REQUEST, windowTitlePrompt } from './prompts.ts';
 import { requireLocal, runMessages } from './runs.ts';
@@ -102,7 +102,7 @@ export function cleanTitle(raw: string) {
 
 /** One in-flight title per conversation, independent of the socket carrying the conversation itself. */
 export function createWindowTitler(children: Children, registry: ModelRegistry, choice: () => ModelChoice,
-  usage: (message: AssistantMessage) => void, directory: string) {
+  usage: (message: AssistantMessage) => void, directory: LimitsTarget) {
   const pending = new Set<string>();
   return async (id: string, { mode, previousTitle }: WindowTitleOptions, disconnected: AbortSignal) => {
     const run = children.history.records.get(id);

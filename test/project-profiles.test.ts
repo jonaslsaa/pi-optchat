@@ -7,14 +7,19 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
-import { AgentSessionRuntime, createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type CreateAgentSessionRuntimeFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
+import { AgentSessionRuntime, createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type CreateAgentSessionRuntimeFactory, type ExtensionAPI, type ExtensionCommandContext, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { createProfile, lastProfile, loadConfig, profilePath, profileOwner, saveConfig } from '../src/profiles.ts';
 import { checkProjectIdentity, createProjectProfile, discoverProjectProfile, parseProfileBinding, profileBinding, resolveProfile } from '../src/project-profiles.ts';
 import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts';
-import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
+import { openRemoteWindow, ROLE_STATUS, type Role } from '../src/rpc-window.ts';
+import { FileStore } from '../src/store.ts';
+import { Inbox } from '../src/inbox.ts';
+import { PendingReports } from '../src/pending-reports.ts';
+import { noteLimits } from '../src/limits.ts';
+import { WINDOW_TYPE } from '../src/transcript.ts';
 import { readRuns } from '../src/run-record.ts';
-import { queuedWindows, queueWindow } from '../src/runs.ts';
+import { queuedWindows, queueWindow, RunHistory } from '../src/runs.ts';
 import { joinHeadless } from '../src/window-bridge.ts';
 import { connectWindow } from '../src/window-client.ts';
 import { emptyUsage } from '../src/usage.ts';
@@ -40,7 +45,7 @@ function global(name: string) {
 }
 async function start(dir: string, options: {
   mode?: 'tui' | 'rpc' | 'print' | 'json'; bound?: unknown; flag?: string; disabled?: boolean; connect?: string; agent?: string;
-  persist?: boolean; worker?: string; workerWindow?: string; trusted?: boolean; onRequest?: () => void;
+  persist?: boolean; worker?: string; workerWindow?: string; trusted?: boolean; onRequest?: () => void; withTell?: boolean;
   ui?: Partial<ExtensionUIContext>; manager?: SessionManager; lifecycle?: boolean; fromFile?: boolean;
 } = {}) {
   const state = sandbox(), sent: Context[] = [], notes: string[] = [], errors: string[] = [], picks: string[][] = [], statuses: string[] = [];
@@ -63,7 +68,7 @@ async function start(dir: string, options: {
   assert.deepEqual(loader.getExtensions().errors, []);
   const manager = options.manager ?? SessionManager.create(dir, join(state, 'sessions'));
   if (options.bound !== undefined) manager.appendCustomEntry('optchat.profile', options.bound);
-  const { session } = await createAgentSession({ cwd: dir, modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom', 'date'] });
+  const { session } = await createAgentSession({ cwd: dir, modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager, tools: options.withTell ? ['zoom', 'date', 'tell'] : ['zoom', 'date'] });
   if (options.flag !== undefined) session.extensionRunner.setFlagValue('optchat-profile', options.flag);
   if (options.disabled !== undefined) session.extensionRunner.setFlagValue('no-optchat', options.disabled);
   if (options.connect !== undefined) session.extensionRunner.setFlagValue('optchat-connect', options.connect);
@@ -245,6 +250,35 @@ test('a refused context or settlement flush does not poison the restored owner',
     assert.equal(owner.sent.length, 1);
     assert.match(JSON.stringify(owner.sent[0]), /Back on the restored profile/);
   } finally { await owner.close(); }
+});
+
+test('delayed compactor and journal writes cannot recreate or overwrite a moved project', () => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  const directory = () => { checkProjectIdentity(ref); return ref.dir; };
+  const inbox = new Inbox(ref.dir, directory), reports = new PendingReports(ref.dir, directory);
+  const store = new FileStore(ref.dir, undefined, directory); store.load();
+  const headers = { 'anthropic-ratelimit-unified-5h-utilization': '0.5', 'anthropic-ratelimit-unified-5h-reset': '1900000000' };
+  inbox.record('Original backlog');
+  const history = new RunHistory(ref.dir, () => { try { directory(); return true; } catch { return false; } });
+  renameSync(ref.dir, backup);
+  for (const replace of [false, true]) {
+    if (replace) { project(dir); new Inbox(ref.dir).record('Other backlog'); }
+    noteLimits(directory, headers);
+    assert.throws(() => store.saveView('private view'), /project profile/i);
+    assert.throws(() => store.appendNode({ l: 0, i: 0, text: 'private summary', size: 15 }), /project profile/i);
+    assert.throws(() => inbox.record('Refused'), /project profile/i);
+    assert.throws(() => reports.hold('batch', ['Private report']), /project profile/i);
+    assert.equal(history.saveTranscript('private', 'Private window'), undefined);
+    if (!replace) assert.ok(!existsSync(ref.dir));
+    else {
+      assert.deepEqual(readdirSync(ref.dir).sort(), ['AGENTS.md', 'config.json', 'pending-inputs.json', 'project-id']);
+      assert.deepEqual(JSON.parse(readFileSync(join(ref.dir, 'pending-inputs.json'), 'utf8')).map((item: { text: string }) => item.text), ['Other backlog']);
+    }
+  }
+  renameSync(ref.dir, join(sandbox(), 'other')); renameSync(backup, ref.dir);
+  inbox.record('Restored'); noteLimits(directory, headers);
+  assert.ok(existsSync(join(ref.dir, 'limits.json')));
+  assert.doesNotMatch(readFileSync(join(ref.dir, 'pending-inputs.json'), 'utf8'), /Refused/);
 });
 
 for (const replace of [false, true]) test(`an owner stops a live child without writing outside its own project (replacement ${replace})`, async () => {
@@ -728,14 +762,14 @@ test('a project moved between the final check and queue creation stays absent', 
   assert.deepEqual(queuedWindows(backup), []);
 });
 
-for (const connected of [false, true]) test(`after the ${connected ? 'owner' : 'queue'} accepts completion, only the pending handoff can resume`, async () => {
+for (const state of ['queue', 'owner', 'fallback']) test(`a published ending retries only the pending handoff (${state})`, async () => {
   const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
   let owner: Awaited<ReturnType<typeof start>> | undefined = await start(dir);
   let move = false;
   const window = await start(dir, { persist: true, lifecycle: true, onRequest: () => { if (move) { move = false; renameSync(ref.dir, backup); } } });
   try {
     await window.session.prompt('Original request');
-    if (!connected) { await owner.close(); owner = undefined; await waitDisconnected(window); }
+    if (state === 'queue') { await owner.close(); owner = undefined; await waitDisconnected(window); }
     move = true;
     await window.session.prompt('/complete');
     assert.match(window.notes.join('\n'), /Retry \/complete/);
@@ -745,14 +779,63 @@ for (const connected of [false, true]) test(`after the ${connected ? 'owner' : '
     } else assert.ok(queuedWindows(backup)[0].completing);
     assert.ok(!existsSync(ref.dir));
     renameSync(backup, ref.dir);
+    if (state === 'fallback') {
+      const history = new RunHistory(ref.dir), [run] = history.records.values();
+      history.save({ ...run, state: 'interrupted', ended: Date.now(), handoff: { reason: 'disconnected', text: 'Earlier interruption', delivered: true } });
+    }
     await window.session.prompt('Do not revive a conversation already ending');
     assert.equal(window.sent.length, 2, 'only the request and its handoff turn ran');
     await window.session.prompt('/complete');
     assert.equal(queuedWindows(ref.dir)[0].reason, 'complete');
     assert.equal(window.sent.length, 2, 'retry delivers the original handoff');
     const role = window.role();
-    assert.ok(role?.role === 'window' && role.completed);
+    if (state === 'fallback') {
+      assert.ok(role?.role === 'window' && !role.completed);
+      assert.match(window.notes.join('\n'), /interrupted handoff.*manual recovery/);
+      assert.doesNotMatch(window.notes.join('\n'), /Completed\./);
+    } else assert.ok(role?.role === 'window' && role.completed);
   } finally { await window.close(); await owner?.close(); }
+  if (state === 'fallback') {
+    const restarted = await start(dir);
+    try { assert.match(restarted.notes.join('\n'), /interrupted handoff.*manual recovery/); }
+    finally { await restarted.close(); }
+    assert.equal(queuedWindows(ref.dir)[0].text, 'fixture reply');
+  }
+});
+
+test('a pending handoff retry keeps guidance still in the steering queue when completion failed', async () => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  const owner = await start(dir, { withTell: true }), id = 'pending-guidance';
+  const manager = SessionManager.create(dir, join(sandbox(), 'sessions'));
+  manager.appendCustomEntry(WINDOW_TYPE, { id, task: 'Original request' });
+  let connected = false;
+  const steered: string[] = [];
+  // Keep the host's steering queue unconsumed and move the project while the
+  // command waits for its busy turn to settle, before it can read that queue.
+  const pi = {
+    getActiveTools: () => [], setActiveTools() {}, getThinkingLevel: () => 'off',
+    appendEntry: manager.appendCustomEntry.bind(manager), sendMessage: (message: { content: string }) => steered.push(message.content),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    cwd: dir, mode: 'rpc', sessionManager: manager, isIdle: () => false, abort() {}, waitForIdle: async () => renameSync(ref.dir, backup),
+    ui: { notify() {}, setStatus(key: string, value: string) { if (key === ROLE_STATUS) connected = JSON.parse(value).connected; } },
+  } as unknown as ExtensionCommandContext;
+  const window = await openRemoteWindow(pi, ctx, ref, { persistent: true });
+  try {
+    try {
+      const tell = owner.session.agent.state.tools.find(tool => tool.name === 'tell')!;
+      await tell.execute('test', { id, message: 'Keep this guidance' });
+      for (let i = 0; i < 200 && !steered.length; i++) await sleep(10);
+      assert.match(steered.join('\n'), /Keep this guidance/);
+    } finally { await owner.close(); }
+    for (let i = 0; i < 200 && connected; i++) await sleep(10);
+    assert.equal(connected, false);
+    await assert.rejects(window.complete(ctx), /Retry \/complete/);
+    renameSync(backup, ref.dir);
+    await window.complete(ctx);
+    assert.deepEqual(queuedWindows(ref.dir)[0].undelivered, steered);
+    assert.equal(window.completed, true);
+  } finally { await window.close(); }
 });
 
 test('after a failed /complete, a persistent RPC window resumes normal delivery and suspends on close', async () => {

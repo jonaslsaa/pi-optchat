@@ -13,17 +13,17 @@ import { abortable, HOME_SPAWN, modelsTool, openSubagentSession, SPAWN, type Chi
 import { memoryTools } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
 import { parseSkillBlocks } from './skills.ts';
-import { noteRefusal } from './limits.ts';
+import { noteRefusal, type LimitsTarget } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { memoryGeneration } from './replica-sync.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { Report, ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { childInput, formatWindowOpened } from './core/messages.ts';
-import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { INTERRUPTED_HANDOFF, retainedHandoff, alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
-import { atomicWrite, publishFile } from './store.ts';
+import { publishFile } from './store.ts';
 import { UsageLedger } from './usage.ts';
 import { AGENT_OPENED_WINDOW, fullChat, runLabel, runTranscript, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
@@ -76,7 +76,7 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   desktopSignal?: AbortSignal;
   probeComputer?: typeof probeComputer;
   /** The profile's folder where the children's answers keep the subscription's limits (limits.ts): the headers of each, and the refusal one ends in. */
-  limits?: string;
+  limits?: LimitsTarget;
   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
   builtins?: () => Iterable<string>;
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
@@ -286,7 +286,7 @@ export class Children {
         live.streaming = undefined;
       }
       if (event.type === 'turn_end' || event.type === 'agent_settled') this.options.usage?.backfill(live.session.sessionManager.getEntries(), live.info.parentSession, 'subagent', live.info.id);
-      if (event.type === 'turn_end' && event.message.role === 'assistant' && this.options.limits && this.history.canPersist()) noteRefusal(this.options.limits, event.message.errorMessage);
+      if (event.type === 'turn_end' && event.message.role === 'assistant' && this.options.limits) noteRefusal(this.options.limits, event.message.errorMessage);
       if (event.type === 'message_start' && event.message.role === 'user') {
         const text = textContent(event.message.content);
         const guidance = live.prompting ?? live.info.guidance.find(g => g.state === 'queued' && sentText(g) === text);
@@ -504,7 +504,7 @@ export class Children {
       };
     }
     const context = { ...o, memory: this.memory, registry: this.registry, settings: () => this.settings, builtins: this.options.builtins?.() ?? [],
-      instructions: this.instructions, warn: this.warn, limits: this.options.limits, canPersist: this.options.canPersist, now: this.options.now,
+      instructions: this.instructions, warn: this.warn, limits: this.options.limits, now: this.options.now,
       createSession: this.options.createSession, cleanup: async (session: AgentSession) => { await this.shutdown(session); this.dispose(session); },
       tools: [...memoryTools(signal => this.memory.read(signal), (run, page, signal) => this.page(run, page, signal, id)), this.parentTool(id, connected)] };
     if (o.computer) {
@@ -1334,6 +1334,8 @@ export class Children {
   async endRemote(id: string, reason: FinishReason, written?: RemoteHandoff) {
     this.completingWindows.delete(id);
     const run = this.history.records.get(id);
+    if (this.options.canPersist && reason === 'complete' && run?.handoff && run.handoff.reason !== 'complete')
+      throw new Error(INTERRUPTED_HANDOFF);
     if (!run?.window || run.handoff) return;
     this.prepareRemoteEnd(run, reason, written);
     const work = this.deliverHandoff(run, undefined, written?.text);
@@ -1357,6 +1359,11 @@ export class Children {
       if (!window.reason && alive(window.pid)) continue;
       const known = this.history.records.get(window.id);
       if (known && placement(known) === 'machine') continue;
+      // The owner's fallback did not include the sender's final text or unread
+      // messages. Never discard a late project handoff as if it were the same one.
+      if (this.options.canPersist && window.reason === 'complete' && known?.handoff?.delivered && known.handoff.reason !== 'complete') {
+        this.warn(retainedHandoff(window.id)); continue;
+      }
       // A persistent window that closed or crashed without `/complete` or an explicit end is suspended, not ended.
       if (window.persistent && !window.reason && !window.completing) {
         try {
@@ -1460,11 +1467,12 @@ export class Children {
     if (!this.history.canPersist()) return;
     const from = run.window?.session;
     if (run.sessionFile || !from || !existsSync(from)) return;
-    const copy = join(this.profileDirectory, 'runs', `${run.id}.jsonl`);
+    let copy: string | undefined;
     try {
       const own = windowEntries(from, run.id, run.window?.after);
       if (!own.length) return;
-      atomicWrite(copy, own.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      copy = this.history.saveTranscript(run.id, own.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      if (!copy) return;
       run.sessionFile = copy; this.save(run);
     } catch (error) { this.warn(`Could not copy the transcript of window ${run.id}: ${String(error)}`); return; }
     // Its turns, the handoff's too, count as this profile's, as a subagent's do.

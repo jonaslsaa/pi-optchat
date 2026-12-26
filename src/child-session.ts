@@ -11,7 +11,7 @@ import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { result, searchTool } from './core/tools.ts';
 import { childView } from './child-view.ts';
 import { shrinkToolImages } from './images.ts';
-import { noteLimits } from './limits.ts';
+import { noteLimits, type LimitsTarget } from './limits.ts';
 import type { ChildMemory } from './memory-replica.ts';
 import { THINKING, type ModelChoice } from './profiles.ts';
 import { CONNECTED, delegation, machinesHint, NO_DELEGATION, NOT_CONNECTED, STEERABLE, SUBAGENT } from './prompts.ts';
@@ -109,7 +109,7 @@ export interface ChildSession {
 }
 export interface ChildContext extends ChildSession {
   memory: ChildMemory; registry: ModelRegistry; settings: () => Settings; tools: ToolDefinition[]; builtins: Iterable<string>;
-  instructions: () => string; warn: (message: string) => void; limits?: string; canPersist?: () => boolean; now?: () => number;
+  instructions: () => string; warn: (message: string) => void; limits?: LimitsTarget; now?: () => number;
   createSession?: typeof createAgentSession; cleanup: (session: AgentSession) => Promise<void>;
 }
 
@@ -132,7 +132,7 @@ export async function startChild(o: ChildContext, options: {
       const instructions = options.setup(pi);
       if (!connected) childView(pi, sessionManager, o.memory, o.now);
       pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
-      pi.on('after_provider_response', event => { if (o.limits && o.canPersist?.() !== false) noteLimits(o.limits, event.headers); });
+      pi.on('after_provider_response', event => { if (o.limits) noteLimits(o.limits, event.headers); });
       // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
       // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
       // On the first prompt, expand skills only in this child's task, not the memory view or sibling labels.

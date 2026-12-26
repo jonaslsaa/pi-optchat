@@ -17,7 +17,7 @@ import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
 import { connectWindow, isStringList } from './window-client.ts';
 import { HANDOFF_TIMEOUT, handoffText } from './handoff.ts';
-import { isActiveRun, queuedWindows, queueWindow, readRun, runMessages, unqueueWindow, type FinishReason, type QueuedWindow, type RemoteHandoff, type RemoteWindow } from './runs.ts';
+import { INTERRUPTED_HANDOFF, isActiveRun, queuedWindows, queueWindow, readRun, retainedHandoff, runMessages, unqueueWindow, type FinishReason, type QueuedWindow, type RemoteHandoff, type RemoteWindow } from './runs.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript, textContent, WINDOW_TYPE } from './transcript.ts';
 
 /**
@@ -28,6 +28,7 @@ export const ROLE_STATUS = 'optchat.role';
 export type Role = { role: 'owner'; profile: string }
   | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number };
 const RECONNECT_MS = 5000;
+class RetainedHandoffError extends Error {}
 
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
 async function windowMemory(dir: string, worker: boolean) {
@@ -138,6 +139,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   // Once a queue, owner or Pi session records the ending, reopening the same
   // conversation is no longer safe. A failed delivery can only retry that ending.
   let published = false, pendingEnd: { text?: string; missed: string[] } | undefined;
+  let retained: RetainedHandoffError | undefined;
   /** Messages handed to `pi.sendMessage(..., { deliverAs: 'steer' })` (main-agent guidance and child subagent reports); checked on `/complete` so any that never reached the session stay in the handoff as undelivered/unread. */
   const steered: string[] = [];
   /** Reports flushed immediately on reconnect wait until `openRemoteWindow` has returned and `index.ts` has bound `rpcWindow`. */
@@ -175,6 +177,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   };
   const checkConversation = () => {
     checkProfile();
+    if (retained) throw retained;
     if (pendingEnd && !completed) throw new Error('This conversation is ending. Retry /complete to deliver its handoff.');
   };
   const enqueue = (window: QueuedWindow) => {
@@ -238,7 +241,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/is already ending or ended/.test(message)) {
-            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
+            if (!completed && !(late && typeof selection !== 'string')) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
             permanentError = true; clearInterval(reconnect); connection?.close();
           } else if (/is already a run/.test(message)) {
             permanentError = true; clearInterval(reconnect);
@@ -267,6 +270,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     checkProfile();
     await register();
     const { text, undelivered, unread } = handoff ?? {};
+    let interrupted = false;
     if (connection && registered) {
       try {
         // A dropped connection is itself an ending without /complete, which the owner hands off from the transcript.
@@ -282,12 +286,40 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           }
         }
         connection.close(); return;
-      } catch {}
+      } catch (error) { interrupted = error instanceof Error && error.message.includes(INTERRUPTED_HANDOFF); }
     }
     enqueue({ ...self(), reason, ...(text ? { text } : {}), ...(undelivered?.length ? { undelivered } : {}), ...(unread?.length ? { unread } : {}) });
     connection?.close();
+    if (reason === 'complete' && typeof selection !== 'string') {
+      const location = checkProfile();
+      try {
+        const saved = readRun(location, id).handoff;
+        if (saved && saved.reason !== 'complete') interrupted = true;
+      } catch (error) { if (!record(error) || error.code !== 'ENOENT') throw error; }
+      if (interrupted || permanentError) {
+        clearInterval(reconnect);
+        retained = new RetainedHandoffError(retainedHandoff(id));
+        throw retained;
+      }
+    }
   };
   const handoff = (missed: string[], text?: string) => {
+    // Any guidance or subagent report steered into Pi's queue that never reached the session (aborted before the next tool
+    // boundary) joins whatever arrived on the wire after `/complete` started. Both go through the same undelivered/unread path.
+    if (steered.length) {
+      const read = new Map<string, number>();
+      for (const entry of ctx.sessionManager.getBranch()) {
+        if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (after === undefined || Date.parse(entry.timestamp) >= after)) {
+          const body = textContent(entry.content);
+          read.set(body, (read.get(body) ?? 0) + 1);
+        }
+      }
+      for (const item of steered.splice(0)) {
+        const seen = read.get(item) ?? 0;
+        if (seen > 0) read.set(item, seen - 1);
+        else missed.push(item);
+      }
+    }
     const all = [...missed, ...(late ?? [])];
     return { text, undelivered: all.filter(item => item.startsWith(MAIN_GUIDANCE)), unread: all.filter(item => !item.startsWith(MAIN_GUIDANCE)) };
   };
@@ -418,6 +450,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     delegate,
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
+      if (retained) throw retained;
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }
       if (pendingEnd) { checkProfile(); return finish(command, pendingEnd.missed, pendingEnd.text); }
       if (late) { command.ui.notify('This conversation is already completing.', 'info'); return; }
@@ -429,6 +462,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         if (completed) throw error;
         if (published) {
           pendingEnd = { text, missed };
+          if (error instanceof RetainedHandoffError) throw error;
           throw new Error(`${error instanceof Error ? error.message : String(error)} The conversation is ending. Retry /complete to deliver its handoff.`, { cause: error });
         }
         late = undefined; notifiedCompleting = false;
@@ -452,23 +486,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         cancel(error);
       }
       if (closed) return;
-      // Any guidance or subagent report steered into Pi's queue that never reached the session (aborted before the next tool
-      // boundary) joins whatever arrived on the wire after `/complete` started. Both go through the same undelivered/unread path.
       const missed: string[] = [];
-      if (steered.length) {
-        const read = new Map<string, number>();
-        for (const entry of command.sessionManager.getBranch()) {
-          if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && (after === undefined || Date.parse(entry.timestamp) >= after)) {
-            const body = textContent(entry.content);
-            read.set(body, (read.get(body) ?? 0) + 1);
-          }
-        }
-        for (const item of steered.splice(0)) {
-          const seen = read.get(item) ?? 0;
-          if (seen > 0) read.set(item, seen - 1);
-          else missed.push(item);
-        }
-      }
       const { undelivered, unread } = handoff(missed);
       if (task !== undefined) try { text = await writeHandoff(command, undelivered, unread); }
       catch (error) { command.ui.notify(`This window could not write its handoff, so the ${owner}'s compactor writes it: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
@@ -482,13 +500,15 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       closed = true; clearInterval(reconnect);
       pi.setActiveTools(pi.getActiveTools().filter(name => name !== 'tell_main')); // A host may reuse the session as the owner.
       try {
+        if (retained) return; // Leave the final handoff alone for manual recovery.
         if (pendingEnd && !completed) await end('complete', handoff(pendingEnd.missed, pendingEnd.text));
         else if (!completed && (!persistent || late)) await end('disconnected');
         else if (!completed && persistent && connection && registered && owns.includes('suspend')) {
           await connection.request('suspend', undefined, undefined, { timeout: 500 }).catch(() => {});
         }
       } catch (error) {
-        ctx.ui.notify(`OptChat could not save this window’s handoff. ${error instanceof Error ? error.message : String(error)} Keep the Pi session for manual recovery.`, 'error');
+        ctx.ui.notify(error instanceof RetainedHandoffError ? error.message
+          : `OptChat could not save this window’s handoff. ${error instanceof Error ? error.message : String(error)} Keep the Pi session for manual recovery.`, 'error');
       } finally { connection?.close(); }
     },
   };

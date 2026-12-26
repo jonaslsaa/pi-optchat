@@ -1,8 +1,8 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseSessionEntries, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { atomicWrite, atomicWriteInDirectory } from './store.ts';
+import { atomicWrite, atomicWriteInDirectory, ensureChildDirectory } from './store.ts';
 import { record } from './core/cache.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, textContent } from './transcript.ts';
 import { isFinishReason, readRuns, isActiveRun, placement, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
@@ -62,6 +62,8 @@ export function runMessages(run: RunInfo): AgentMessage[] {
 }
 /** What a window that ended with `/complete` sends the owner (or queues for the next one): its handoff text plus any unread guidance/reports. */
 export interface RemoteHandoff { text?: string; undelivered?: string[]; unread?: string[] }
+export const INTERRUPTED_HANDOFF = 'The owner already recorded an interrupted handoff.';
+export const retainedHandoff = (id: string) => `${INTERRUPTED_HANDOFF} The final handoff was kept in remote-windows/${id}.json for manual recovery.`;
 const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string');
 const isRemoteHandoff = (value: unknown): value is RemoteHandoff => record(value)
   && (value.text === undefined || typeof value.text === 'string')
@@ -77,14 +79,12 @@ const queue = (profileDirectory: string) => join(profileDirectory, 'remote-windo
  * recreate its root if the profile moved after the last identity check. */
 function writeRecord(dir: string, name: string, data: string, check?: () => boolean | void, remote = false) {
   const dirs = remote ? [dir, join(dir, 'remote')] : [dir], file = join(dirs.at(-1)!, name);
-  if (!check) return atomicWrite(file, data);
+  if (!check) { atomicWrite(file, data); return file; }
   if (check() === false) return;
-  for (const child of dirs) {
-    if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) continue;
-    try { mkdirSync(child, { mode: 0o700 }); }
-    catch (error) { if (!record(error) || error.code !== 'EEXIST' || !lstatSync(child).isDirectory()) throw error; }
-  }
-  if (check() !== false) atomicWriteInDirectory(file, data);
+  for (const child of dirs) ensureChildDirectory(child);
+  if (check() === false) return;
+  atomicWriteInDirectory(file, data);
+  return file;
 }
 export function queueWindow(profileDirectory: string, window: QueuedWindow, checkProject?: () => void) {
   writeRecord(queue(profileDirectory), `${window.id}.json`, JSON.stringify(window), checkProject);
@@ -213,6 +213,7 @@ export class RunHistory {
   onSave?: (run: RunInfo) => void;
   onRemove?: (id: string) => void;
   canPersist() { return this.writable?.() !== false; }
+  saveTranscript(id: string, text: string) { return writeRecord(this.directory, `${id}.jsonl`, text, this.writable); }
   private persist(run: RunInfo) {
     // Keep cancellation and in-memory cleanup running even when the owner has
     // lost its project. This also covers late child and window completions.

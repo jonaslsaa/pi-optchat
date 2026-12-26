@@ -13,16 +13,17 @@ export class UsageLedger {
   private readonly ids: Set<string>;
   private readonly cursors = new Map<string, number>();
   private readonly file: string;
-  constructor(directory: string) {
+  constructor(directory: string, private readonly canPersist?: () => boolean) {
     this.file = usageFile(directory);
     const { entries, ids, invalid, torn } = loadUsage(directory, true);
     this.entries = entries; this.ids = ids; this.invalid = invalid;
-    if (torn) appendFileSync(this.file, '\n');
+    if (torn && this.canPersist?.() !== false) appendFileSync(this.file, '\n');
   }
   get warnings() { return usageWarnings(this.invalid); }
   add(entry: UsageEntry) {
     if (!validEntry(entry)) { this.invalid++; return; }
     if (entry.id && this.ids.has(entry.id)) return;
+    if (this.canPersist?.() === false) return;
     appendJson(this.file, entry);
     this.entries.push(entry); if (entry.id) this.ids.add(entry.id);
   }
@@ -30,6 +31,7 @@ export class UsageLedger {
     this.add({ id: randomUUID(), date: new Date().toISOString(), role, session, provider: message.provider, model: message.model, usage: message.usage });
   }
   backfill(entries: SessionEntry[], session: string, role: 'main' | 'subagent' = 'main', runId?: string) {
+    if (this.canPersist?.() === false) return; // The cursor must still include these entries on retry.
     const cursorKey = `${session}:${runId ?? ''}`;
     const cursor = this.cursors.get(cursorKey) ?? 0;
     this.record(entries.slice(cursor <= entries.length ? cursor : 0), session, role, runId);
