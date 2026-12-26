@@ -1,7 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { checkpoint } from '../src/checkpoint.ts';
@@ -70,6 +70,38 @@ for (const name of ['info', 'refs/heads', 'objects', 'logs/refs/heads']) test(`c
   const before = [snapshot(cwd), snapshot(outside)];
   await assert.rejects(checkpoint(dir), /Invalid checkpoint repository/);
   assert.deepEqual([snapshot(cwd), snapshot(outside)], before, 'even an old lock in another repository is left alone');
+});
+
+test('checkpoint preserves newlines in the profile path', { skip: process.platform === 'win32' }, async () => {
+  const dir = profile(join(application(), 'line\nbreak'));
+  await checkpoint(dir);
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
+for (const layout of ['contained', 'outside', 'dangling'] as const) test(`checkpoint checks a ${layout} config link`, { skip: process.platform === 'win32' }, async () => {
+  const cwd = application(), dir = profile(cwd), config = join(dir, '.git', 'config');
+  git(dir, 'init', '-q', '-b', 'main');
+  renameSync(config, `${config}-local`);
+  symlinkSync(layout === 'outside' ? join(cwd, '.git', 'config') : layout === 'dangling' ? 'missing' : 'config-local', config);
+  if (layout === 'contained') {
+    await checkpoint(dir);
+    assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+  } else {
+    const before = snapshot(cwd);
+    await assert.rejects(checkpoint(dir), /Invalid checkpoint repository/);
+    assert.deepEqual(snapshot(cwd), before);
+  }
+});
+
+test('checkpoint refuses a linked loose object', { skip: process.platform === 'win32' }, async () => {
+  const cwd = application(), dir = profile(cwd), id = git(cwd, 'rev-parse', 'HEAD:application.txt').trim();
+  git(dir, 'init', '-q', '-b', 'main');
+  const object = join('.git', 'objects', id.slice(0, 2), id.slice(2));
+  mkdirSync(join(dir, dirname(object)), { recursive: true });
+  symlinkSync(join(cwd, object), join(dir, object));
+  const before = snapshot(cwd);
+  await assert.rejects(checkpoint(dir), /Invalid checkpoint repository/);
+  assert.deepEqual(snapshot(cwd), before);
 });
 
 for (const alias of [false, true]) test(`a nested profile gets its own checkpoint repository and resumes it (directory alias ${alias})`, async () => {

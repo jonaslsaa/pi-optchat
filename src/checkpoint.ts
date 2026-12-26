@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
 // Each checkpoint stores the whole day log again as a loose object. Git's own auto gc counts loose objects, not bytes, and waits for about 6,700 of them (some 1,000 checkpoints), so the checkpoint packs them itself once they pass this size.
@@ -23,28 +24,43 @@ async function validateCheckpointRepository(directory: string, env: NodeJS.Proce
   const metadata = join(directory, '.git');
   const invalid = (reason: string) => new Error(`Invalid checkpoint repository at ${metadata}: ${reason}`);
   if (!lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
-  // Let Git report its configured worktree before pinning the writes to this profile.
-  const probe = await exec('git', ['-C', directory, '--git-dir=.git', 'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir', '--show-toplevel', '--is-bare-repository'], { env })
-    .catch(error => { throw invalid(error.message); });
-  const paths = probe.stdout.split('\n');
-  if (paths.length !== 5 || paths[3] !== 'false' || paths[4] !== '') throw invalid('Expected a non-bare profile-local repository.');
-  // Windows can name the same directory with different casing or an 8.3 alias (RUNNER~1). Normalize both sides natively.
-  const expected = [metadata, metadata, directory].map(path => realpathSync.native(path));
-  if (!paths.slice(0, 3).every((path, index) => realpathSync.native(path) === expected[index]))
-    throw invalid('Git directory, common directory and worktree must match the selected profile.');
+  const repository = realpathSync.native(metadata);
   // Git reports a local .git even when a nested link sends locks, excludes, objects or refs elsewhere.
-  // Check write destinations, skipping the contents of the loose object buckets on every turn.
+  // Read in bounded batches so checking the loose object buckets doesn't block Pi's event loop.
   const pending = [metadata];
-  while (pending.length) {
-    const dir = pending.pop()!;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) throw invalid(`Linked Git metadata: ${join(dir, entry.name)}`);
+  const checkLinks = async (dir: string) => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
+      if (dir !== metadata && error.code === 'ENOENT') return []; // Git can remove emptied directories.
+      throw invalid(error.message);
+    });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        const path = join(dir, entry.name);
+        // Checkpoints only read config. Allow a regular file kept inside this same repository.
+        if (dir === metadata && entry.name === 'config' && statSync(path, { throwIfNoEntry: false })?.isFile()
+          && realpathSync.native(path).startsWith(repository + sep)) continue;
+        throw invalid(`Linked Git metadata: ${path}`);
+      }
       if (!entry.isDirectory()) continue;
       if (dir === metadata && !['info', 'objects', 'refs', 'logs', 'reftable'].includes(entry.name.toLowerCase())) continue;
-      if (dir === join(metadata, 'objects') && /^[0-9a-f]{2}$/i.test(entry.name)) continue;
       pending.push(join(dir, entry.name));
     }
-  }
+  };
+  while (pending.length) await Promise.all(pending.splice(-16).map(checkLinks));
+
+  // Probe last, in case the repository itself disappeared during the walk.
+  // Paths may contain newlines. Git before 2.31 also reports the common directory relative to -C.
+  const probe = async (option: string) => {
+    const { stdout } = await exec('git', ['-C', directory, '--git-dir=.git', 'rev-parse', option], { env });
+    return stdout.replace(/\n$/, '');
+  };
+  const [gitDir, common, worktree, bare] = await Promise.all(['--absolute-git-dir', '--git-common-dir', '--show-toplevel', '--is-bare-repository'].map(probe))
+    .catch(error => { throw invalid(error.message); });
+  if (!gitDir || !common || !worktree || bare !== 'false') throw invalid('Expected a non-bare profile-local repository.');
+  // Windows can name the same directory with different casing or an 8.3 alias (RUNNER~1). Normalize both sides natively.
+  const physical = (path: string) => realpathSync.native(resolve(directory, path));
+  if (physical(gitDir) !== repository || physical(common) !== repository || physical(worktree) !== realpathSync.native(directory))
+    throw invalid('Git directory, common directory and worktree must match the selected profile.');
 }
 
 export async function checkpoint(directory: string) {
