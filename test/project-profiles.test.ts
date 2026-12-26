@@ -83,7 +83,8 @@ async function start(dir: string, options: {
         if (key === ROLE_STATUS) role = text ? JSON.parse(text) : undefined;
         if (text) statuses.push(text);
       }, select: async (_title, choices) => { picks.push(choices); return undefined; }, ...options.ui, custom: options.ui?.custom ?? profilePickerUI(options.ui?.select ?? (async (_title, choices) => { picks.push(choices); return undefined; })) },
-    ...host && { commandContextActions: { waitForIdle: () => current.agent.waitForIdle(), newSession: host.newSession.bind(host), fork: host.fork.bind(host),
+    // Match Pi RPC. The session can start a handoff before the underlying agent has a run to wait on.
+    ...host && { commandContextActions: { waitForIdle: () => current.waitForIdle(), newSession: host.newSession.bind(host), fork: host.fork.bind(host),
       switchSession: host.switchSession.bind(host), navigateTree: () => { throw new Error('Unused fixture action'); }, reload: () => { throw new Error('Unused fixture action'); } } } });
   host?.setRebindSession(bind);
   await bind(session);
@@ -462,6 +463,7 @@ test('a persistent project window resumes and starts another conversation after 
       await resumed.session.prompt('/complete');
       const completed = resumed.role();
       assert.ok(completed?.role === 'window' && completed.completed);
+      assert.ok(resumed.session.isIdle, 'the handoff turn finished before the next prompt');
       await resumed.session.prompt('Start a new topic');
       const next = resumed.role();
       assert.ok(next?.role === 'window' && next.connected && next.id !== original.id);
