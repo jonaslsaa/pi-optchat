@@ -16,12 +16,17 @@ You can reach a profile through a directory alias, but the profile needs its own
 
 ### Recovering an interrupted Git template installation
 
-If the profile’s `.git` directory contains `optchat-template.pending` or lacks `HEAD` after setup, close Pi and stop Git operations on this profile. Back up the entire profile, including `.git`, outside any Git worktree. **Recover before rolling back.** Older versions ignore the marker and can commit private files. Restoring rules later cannot remove content already recorded in Git history.
+If `.git` contains `optchat-template.pending` or lacks `HEAD` after setup, close Pi and stop Git operations on the profile. Keep an untouched recovery copy, including `.git`, outside all worktrees. **Recover before rollback.** Older versions ignore the marker and can commit private files. Restoring exclusions cannot undo those commits.
 
-- **Interrupted first initialization.** If you have verified that the profile’s own `.git` directory has no history or staged work to preserve, move that entire directory, including any marker, locks and partial config, outside all worktrees. Restore the original template and launcher settings, then restart the current version to initialize afresh.
-- **Existing history.** Before running Git, restore the profile’s own metadata, including a valid `.git/config`, from a verified backup that predates the interruption. The copy made during recovery may contain a broken config. Keep any pending marker in place. If `.git/config.lock` or `.git/HEAD.lock` remains, check for active Git processes and open file handles. Remove only a confirmed stale lock.
+- **Interrupted first initialization.** Only after confirming there is no history or staged work to preserve, move the entire incomplete `.git` outside all worktrees. Restore the original template and launcher settings, then restart the current version to initialize afresh.
+- **Existing history.** Before running Git, restore the profile’s metadata and valid `.git/config` from a verified pre-interruption backup. The recovery copy may contain a broken config. Check for active Git processes and open handles before removing any confirmed stale `.git/config.lock` or `.git/HEAD.lock`.
 
-For restored history, run `git rev-parse --absolute-git-dir --git-common-dir --show-toplevel --is-bare-repository` in the profile without inherited Git routing. Expect paths resolving to the profile’s `.git`, the same `.git`, the profile itself, then `false`. Restore the template’s applicable rules in `.git/info/exclude`, `.git/info/attributes`, `.git/info/sparse-checkout` and `.git/config`. Verify exclusions, filters and sparse settings before removing the marker and restarting Pi. If you cannot verify the history or protections, keep Pi closed.
+With restored history, keep Pi closed and any marker in place until all checks pass.
+
+1. Require a real `.git` directory. Reject symlinks and junctions directly inside it and recursively under `info`, `objects`, `refs`, `logs` and `reftable`. Only `.git/config` may link to a regular file inside that same `.git`.
+2. Run `git rev-parse --absolute-git-dir --git-common-dir --show-toplevel --is-bare-repository` in the profile without inherited Git routing. Expect paths resolving to the profile’s `.git`, the same `.git`, the profile itself, then `false`.
+3. Compare against the recovery copy. Recover any newer refs, objects and index state needed to preserve all history and staged changes. Verify nothing is missing.
+4. Restore the template’s staging rules in `.git/info/exclude`, `.git/info/attributes`, `.git/info/sparse-checkout` and `.git/config`. Verify exclusions, filters and sparse settings before removing the marker and restarting Pi.
 
 ## Import generations
 
