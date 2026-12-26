@@ -24,13 +24,26 @@ function checkpointGit(directory: string) {
   const overrides = !!process.env.GIT_CONFIG_PARAMETERS || Number(process.env.GIT_CONFIG_COUNT) > 0;
   const global = overrides || process.env.GIT_CONFIG_GLOBAL !== undefined;
   const system = overrides || process.env.GIT_CONFIG_SYSTEM !== undefined;
-  if (global) env.GIT_CONFIG_GLOBAL = '/dev/null';
+  const launcher = global || system ? Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^GIT_/i.test(key) || /^GIT_CONFIG_/i.test(key))) : undefined;
+  // Git before 2.32 ignores GIT_CONFIG_GLOBAL and looks in HOME and XDG_CONFIG_HOME.
+  if (global) env.GIT_CONFIG_GLOBAL = env.HOME = env.XDG_CONFIG_HOME = '/dev/null';
   env.GIT_CONFIG_NOSYSTEM = system ? '1' : process.env.GIT_CONFIG_NOSYSTEM;
-  if (global || system) prefix.push('-c', 'core.hooksPath=/dev/null');
-  return (args: string[]) => exec('git', [...prefix, ...args], { maxBuffer: 1_000_000, env });
+  if (launcher) prefix.push('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=');
+  const run = (args: string[]) => exec('git', [...prefix, ...args], { maxBuffer: 1_000_000, env });
+  // Let Git resolve only the effective ignore file with the launcher's config. Passing arbitrary
+  // config on to add or commit could redirect them. Dropping the ignore file could stage private data.
+  const exclusions = async () => {
+    if (!launcher) return [];
+    const fallback = `${launcher.XDG_CONFIG_HOME || '~/.config'}/git/ignore`;
+    const { stdout } = await exec('git', [...prefix, '--work-tree=.', 'config', '--null', '--path',
+      `--default=${fallback}`, '--get', 'core.excludesFile'], { env: launcher });
+    return ['-c', `core.excludesFile=${stdout.slice(0, -1)}`];
+  };
+  return { run, exclusions };
 }
 
-async function validateCheckpointRepository(directory: string, run: ReturnType<typeof checkpointGit>) {
+async function validateCheckpointRepository(directory: string, run: ReturnType<typeof checkpointGit>['run']) {
   const metadata = join(directory, '.git');
   const invalid = (reason: string) => new Error(`Invalid checkpoint repository at ${metadata}: ${reason}`);
   if (!lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
@@ -74,10 +87,11 @@ async function validateCheckpointRepository(directory: string, run: ReturnType<t
 }
 
 export async function checkpoint(directory: string) {
-  const run = checkpointGit(directory);
-  const git = (args: string[]) => run(['--work-tree=.', ...args]);
-  if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await git(['init', '-q', '-b', 'main']);
+  const { run, exclusions } = checkpointGit(directory);
+  if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await run(['--work-tree=.', 'init', '-q', '-b', 'main']);
   await validateCheckpointRepository(directory, run);
+  const excludeConfig = await exclusions();
+  const git = (args: string[]) => run(['--work-tree=.', ...excludeConfig, ...args]);
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';

@@ -1,7 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { checkpoint } from '../src/checkpoint.ts';
@@ -146,21 +146,45 @@ for (const policy of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_PARAMETERS'] as const)
     else git(dir, 'config', 'core.hooksPath', hooks);
     const before = snapshot(join(cwd, '.git'));
     await withEnvironment({ HOME: home, GIT_DIR: join(cwd, '.git'),
-      [policy]: policy === 'GIT_CONFIG_GLOBAL' ? devNull : "'core.hooksPath'='/dev/null'" }, () => checkpoint(dir));
+      [policy]: policy === 'GIT_CONFIG_GLOBAL' ? devNull : "'core.hooksPath=/dev/null'" }, () => checkpoint(dir));
     assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
     assert.deepEqual(snapshot(join(cwd, '.git')), before);
   });
 
-test('checkpoint respects ordinary Git excludes without restoring a global config the launcher excluded', async t => {
-  const dir = profile(application()), home = sandbox(), ignore = join(home, 'ignore'), empty = join(home, 'empty');
-  writeFileSync(ignore, '/notes.txt\n'); writeFileSync(empty, '');
+test('checkpoint keeps the launcher’s file monitor disabled', async () => {
+  const dir = profile(application()), marker = join(dir, '.git', 'monitor-ran');
+  await checkpoint(dir);
+  writeFileSync(join(dir, '.git', 'monitor'), '#!/bin/sh\n: >.git/monitor-ran\nexit 1\n', { mode: 0o755 });
+  git(dir, 'config', 'core.fsmonitor', './.git/monitor');
+  appendFileSync(join(dir, 'notes.txt'), '\nsecond checkpoint');
+  await withEnvironment({ GIT_CONFIG_PARAMETERS: "'core.fsmonitor='" }, () => checkpoint(dir));
+  assert.equal(existsSync(marker), false);
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint\nsecond checkpoint');
+});
+
+test('checkpoint keeps launch exclusions and drops overridden host exclusions even on older Git', async () => {
+  const dir = profile(application()), home = sandbox(), ignore = join(home, 'ignore');
+  writeFileSync(ignore, '/notes.txt\n');
   git(home, 'config', '--file', join(home, '.gitconfig'), 'core.excludesFile', ignore);
-  const launcher = { HOME: home, GIT_CONFIG_GLOBAL: empty };
-  const listed = execFileSync('git', ['config', '--global', '--list'], { cwd: home, encoding: 'utf8', env: { ...env, ...launcher } });
-  if (listed) return t.skip('This Git predates GIT_CONFIG_GLOBAL.');
   await withEnvironment({ HOME: home }, () => checkpoint(dir));
   assert.equal(git(dir, 'ls-files', 'notes.txt'), '');
-  await withEnvironment(launcher, () => checkpoint(dir));
+  // Neither the global nor the command-line worktree should redirect checkpoint validation.
+  git(home, 'config', '--file', join(home, '.gitconfig'), 'core.worktree', dirname(dir));
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  writeFileSync(join(dir, '.git', 'private excludes'), '/private.txt\n');
+  // Use Git's pre-2.31 quoting, understood by both old and new Git.
+  await withEnvironment({ HOME: home, GIT_CONFIG_PARAMETERS: "'core.excludesFile=.git/private excludes' 'core.worktree=..'" }, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+});
+
+test('checkpoint keeps the default excludes file when discarding unrelated Git configuration', async () => {
+  const dir = profile(application()), xdg = sandbox();
+  mkdirSync(join(xdg, 'git')); writeFileSync(join(xdg, 'git', 'ignore'), '/private.txt\n');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  await withEnvironment({ XDG_CONFIG_HOME: xdg, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.worktree', GIT_CONFIG_VALUE_0: '..' },
+    () => checkpoint(dir));
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
   assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
 });
 
@@ -171,7 +195,7 @@ for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_
       GIT_DIR: join(outside, '.git'), GIT_WORK_TREE: outside, GIT_COMMON_DIR: join(outside, '.git'),
       GIT_INDEX_FILE: join(outside, '.git', 'index'), GIT_OBJECT_DIRECTORY: join(outside, '.git', 'objects'),
       GIT_ALTERNATE_OBJECT_DIRECTORIES: join(outside, '.git', 'objects'), GIT_CONFIG_COUNT: '1',
-      GIT_CONFIG_PARAMETERS: `'core.worktree'='${outside.replaceAll('\\', '/')}'`,
+      GIT_CONFIG_PARAMETERS: `'core.worktree=${outside.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`,
     };
     const overrides = { [routing]: values[routing], ...routing === 'GIT_CONFIG_COUNT' && { GIT_CONFIG_KEY_0: 'core.worktree', GIT_CONFIG_VALUE_0: outside } };
     const before = [snapshot(join(cwd, '.git')), snapshot(outside)];
