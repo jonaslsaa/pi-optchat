@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
+import { devNull } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
@@ -35,6 +36,8 @@ function checkpointGit(directory: string) {
   // config on to add or commit could redirect them. Dropping the ignore file could stage private data.
   const exclusions = async () => {
     if (!launcher) return [];
+    // Git for Windows accepts /dev/null but rejects Node's native null device as a config path.
+    for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) if (launcher[key] === devNull) launcher[key] = '/dev/null';
     const fallback = `${launcher.XDG_CONFIG_HOME || '~/.config'}/git/ignore`;
     const { stdout } = await exec('git', [...prefix, '--work-tree=.', 'config', '--null', '--path',
       `--default=${fallback}`, '--get', 'core.excludesFile'], { env: launcher });
