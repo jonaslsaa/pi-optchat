@@ -10,7 +10,7 @@ Checkpoints ignore inherited Git routing such as `GIT_DIR`, `GIT_INDEX_FILE` and
 
 If a launcher replaces Git's global or system configuration or supplies per-command overrides, OptChat preserves the effective excludes, sparse checkout rules, attributes, staging filters, line-ending policy and encoding checks. It also disables hooks and the file monitor for these checkpoints. Pi's environment stays unchanged.
 
-When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `init.templateDir`), OptChat copies regular `info/exclude`, `info/attributes` and `info/sparse-checkout` files and retains the template’s staging settings, including sparse checkout activation. This keeps private files excluded from the first checkpoint without installing hooks or repository redirects.
+When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `init.templateDir`), OptChat copies regular `info/exclude`, `info/attributes` and `info/sparse-checkout` files and retains the template’s staging settings, including sparse checkout activation. Git resolves branch-specific template rules after creating `main`. OptChat leaves out hooks and repository redirects. If installation is interrupted, `.git/optchat-template.pending` blocks checkpoints. Verify and restore the template’s staging rules before removing that marker.
 
 You can reach a profile through a directory alias, but the profile needs its own non-bare repository with a real `.git` directory. If Git points to another worktree, shares a common directory with another repository, or redirects checkpoint writes through linked metadata, OptChat reports a checkpoint error. Check the profile’s Git layout before retrying.
 

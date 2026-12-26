@@ -406,6 +406,52 @@ test('an unresolved attribute source names the selection and stops the first che
   assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
 });
 
+test('template excludes selected on main are resolved after profile initialization', async () => {
+  const template = sandbox(), dir = profile(application()), config = join(template, 'config');
+  const fallback = join(template, 'fallback-ignore'), selected = join(template, 'main-ignore');
+  writeFileSync(fallback, '/notes.txt\n');
+  writeFileSync(selected, '/private.txt\n');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  git(template, 'config', '--file', config, 'core.excludesFile', fallback);
+  git(template, 'config', '--file', config, 'includeIf.onbranch:main.path', 'main-config');
+  git(template, 'config', '--file', join(template, 'main-config'), 'core.excludesFile', selected);
+  await withEnvironment({ GIT_TEMPLATE_DIR: template, TMPDIR: dir, TMP: dir, TEMP: dir }, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+  appendFileSync(join(dir, 'notes.txt'), '\nsecond checkpoint');
+  await checkpoint(dir);
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint\nsecond checkpoint');
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+});
+
+test('template includes see the launcher without copying its unrelated settings', async t => {
+  const template = sandbox(), cwd = application(), dir = profile(cwd), config = join(template, 'config');
+  const remote = 'remote.launch.url=https://example.invalid/profile', ignore = join(template, 'ignore');
+  writeFileSync(ignore, '/private.txt\n');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  git(template, 'config', '--file', config, 'includeIf.hasconfig:remote.*.url:https://example.invalid/**.path', 'selected');
+  git(template, 'config', '--file', join(template, 'selected'), 'core.excludesFile', ignore);
+  if (!git(cwd, '-c', remote, '-c', 'include.path=' + config, 'config', '--list').includes('core.excludesfile=' + ignore))
+    return t.skip('Git lacks includeIf.hasconfig');
+  await withEnvironment({ GIT_TEMPLATE_DIR: template, GIT_CONFIG_PARAMETERS: "'" + remote + "' 'core.eol=lf'" }, () => checkpoint(dir));
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+  assert.doesNotMatch(git(dir, 'config', '--local', '--list'), /core\.eol=|remote\.launch\.url=|include\.path=/);
+});
+
+test('a failed template installation cannot become an unprotected checkpoint on retry', async () => {
+  const template = sandbox(), dir = profile(application());
+  writeFileSync(join(template, 'config'), '[incomplete');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  await withEnvironment({ GIT_TEMPLATE_DIR: template, TMPDIR: dir, TMP: dir, TEMP: dir },
+    () => assert.rejects(checkpoint(dir)));
+  const before = snapshot(dir);
+  await assert.rejects(checkpoint(dir), /template installation did not finish/i);
+  assert.deepEqual(snapshot(dir), before);
+  assert.equal(git(dir, 'ls-files'), '');
+  assert.equal(readdirSync(dir).some(name => name.startsWith('optchat-template-')), false);
+});
+
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
     const cwd = application(), outside = application(), dir = profile(cwd);

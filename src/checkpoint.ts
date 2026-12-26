@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
+import { devNull } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
@@ -46,22 +46,33 @@ function checkpointGit(directory: string) {
     const { stdout } = await exec('git', [...prefix, 'rev-parse', option], { env: launcher });
     return stdout.replace(/\n$/, '');
   };
-  const config = async (...args: string[]) => {
-    const { stdout } = await exec('git', [...fixed, 'config', '--null', ...args], { env: launcher })
+  const config = async (args: string[], template?: string) => {
+    const include = template ? ['-c', 'include.path=' + template] : [];
+    const { stdout } = await exec('git', [...fixed, ...include, 'config', '--null', ...args], { env: launcher })
       .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
     return stdout;
   };
 
   // Use only settings that determine which content Git stages, even for conditional includes.
-  const stagingPolicy = async (...source: string[]) => {
-    const values = await config(...source, '--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
+  const stagingPolicy = async (template?: string) => {
+    const values = await config(['--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
       + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$');
-    const policy = new Map<string, string>();
-    for (const pair of values.split('\0')) if (pair) policy.set(pair.split('\n', 1)[0], pair);
+      + '|^include\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
+    const pairs = values.split('\0'), policy = new Map<string, string>();
+    // Include the template last so its conditions see the actual repository and launcher.
+    // Only the entries following that include belong in the new repository's config.
+    if (template) {
+      const start = pairs.lastIndexOf('include.path\n' + template);
+      if (start < 0) throw new Error('Git did not read the template config at ' + template);
+      pairs.splice(0, start + 1);
+    }
+    for (const pair of pairs) {
+      const key = pair.split('\n', 1)[0];
+      if (key && key !== 'include.path') policy.set(key, pair);
+    }
     return policy;
   };
-  const writePolicy = (path: string, policy: Map<string, string>) => {
+  const appendPolicy = (path: string, policy: Map<string, string>) => {
     const quote = (s: string) => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n') + '"';
     const lines: string[] = [];
     for (const [key, pair] of policy) {
@@ -69,36 +80,42 @@ function checkpointGit(directory: string) {
       lines.push('[' + section + (parts.length ? ' ' + quote(parts.join('.')) : '') + ']');
       lines.push('\t' + name + (pair === key ? '' : ' = ' + quote(pair.slice(key.length + 1))));
     }
-    if (lines.length) writeFileSync(path, lines.join('\n') + '\n', { mode: 0o600 });
+    if (lines.length) appendFileSync(path, '\n' + lines.join('\n') + '\n', { mode: 0o600 });
   };
 
-  const initialize = async () => {
-    const args = ['init', '-q', '-b', 'main'];
-    let source = process.env.GIT_TEMPLATE_DIR;
-    if (source === undefined) {
-      const configured = await config('--path', '--get', 'init.templateDir');
-      if (configured) source = configured.slice(0, -1);
+  const prepare = async () => {
+    const metadata = join(directory, '.git'), pending = join(metadata, 'optchat-template.pending');
+    let source: string | undefined;
+    if (!lstatSync(metadata, { throwIfNoEntry: false })) {
+      source = process.env.GIT_TEMPLATE_DIR;
+      if (source === undefined) {
+        const configured = await config(['--path', '--get', 'init.templateDir']);
+        if (configured) source = configured.slice(0, -1);
+      }
+      // Never let init install a custom hook or redirect. An interrupted install must not
+      // turn into an ordinary checkpoint without its exclusions on the next turn.
+      mkdirSync(metadata, { mode: 0o700 });
+      if (source) writeFileSync(pending, '', { flag: 'wx', mode: 0o600 });
+      const args = ['init', '-q', '-b', 'main'];
+      if (source !== undefined) args.push('--template=');
+      await git(args);
     }
-    if (source === undefined) return git(args);
-    if (!source) return git([...args, '--template=']);
-    // Give init just the template's staging rules. It must not import hooks or redirects
-    // such as commondir, even before we get a chance to check the new repository.
-    const template = mkdtempSync(resolve(tmpdir(), 'optchat-template-'));
-    try {
-      mkdirSync(join(template, 'info'));
-      for (const file of ['exclude', 'attributes', 'sparse-checkout']) {
-        const path = resolve(directory, source, 'info', file), stat = lstatSync(path, { throwIfNoEntry: false });
-        if (!stat) continue;
-        if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
-        copyFileSync(path, join(template, 'info', file));
-      }
-      const path = resolve(directory, source, 'config'), stat = lstatSync(path, { throwIfNoEntry: false });
-      if (stat) {
-        if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
-        writePolicy(join(template, 'config'), await stagingPolicy('--file', path, '--includes'));
-      }
-      await git([...args, '--template=' + template]);
-    } finally { rmSync(template, { recursive: true, force: true }); }
+    await validateCheckpointRepository(directory, probe);
+    if (!source) {
+      if (existsSync(pending)) throw new Error('Git template installation did not finish. Check staging rules before removing ' + pending);
+      return;
+    }
+    // Git needs the initialized HEAD to resolve includeIf.onbranch. Install the selected
+    // rules directly in the validated metadata, with no scratch copies in the worktree.
+    mkdirSync(join(metadata, 'info'), { recursive: true });
+    for (const file of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'config']) {
+      const path = resolve(directory, source, file), stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
+      if (file === 'config') appendPolicy(join(metadata, file), await stagingPolicy(path));
+      else copyFileSync(path, join(metadata, file), constants.COPYFILE_EXCL);
+    }
+    rmSync(pending);
   };
 
   const withPolicy = async (save: () => Promise<void>) => {
@@ -114,15 +131,15 @@ function checkpointGit(directory: string) {
     // such driver names without exposing the file to git add, even if TMPDIR is in the profile.
     const temp = mkdtempSync(resolve(directory, '.git', 'optchat-')), path = join(temp, 'config');
     try {
-      writePolicy(path, policy);
+      appendPolicy(path, policy);
       fixed.push('-c', 'include.path=' + path);
       await save();
     } finally { rmSync(temp, { recursive: true, force: true }); }
   };
-  return { git, initialize, probe, withPolicy };
+  return { git, prepare, withPolicy };
 }
 
-async function validateCheckpointRepository(directory: string, probe: ReturnType<typeof checkpointGit>['probe']) {
+async function validateCheckpointRepository(directory: string, probe: (option: string) => Promise<string>) {
   const metadata = join(directory, '.git');
   const invalid = (reason: string) => new Error(`Invalid checkpoint repository at ${metadata}: ${reason}`);
   if (!lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
@@ -138,7 +155,7 @@ async function validateCheckpointRepository(directory: string, probe: ReturnType
     for (const entry of entries) {
       if (entry.isSymbolicLink()) {
         const path = join(dir, entry.name);
-        // Checkpoints only read config. Allow a regular file kept inside this same repository.
+        // Allow an existing config link only to a regular file kept inside this same repository.
         if (dir === metadata && entry.name === 'config' && statSync(path, { throwIfNoEntry: false })?.isFile()
           && realpathSync.native(path).startsWith(repository + sep)) continue;
         throw invalid(`Linked Git metadata: ${path}`);
@@ -162,9 +179,8 @@ async function validateCheckpointRepository(directory: string, probe: ReturnType
 }
 
 export async function checkpoint(directory: string) {
-  const { git, initialize, probe, withPolicy } = checkpointGit(directory);
-  if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await initialize();
-  await validateCheckpointRepository(directory, probe);
+  const { git, prepare, withPolicy } = checkpointGit(directory);
+  await prepare();
   await withPolicy(() => saveCheckpoint(directory, git));
 }
 
