@@ -364,6 +364,48 @@ test('checkpoint respects files excluded by a launcher’s sparse checkout', asy
   assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
 });
 
+test('checkpoint preserves a launcher-only required filter with an equals sign in its name', async () => {
+  const dir = profile(application()), config = join(sandbox(), 'filter');
+  writeFileSync(join(dir, '.gitattributes'), 'notes.txt filter=save=local\n');
+  git(dir, 'config', '--file', config, 'filter.save=local.clean', "sed 's/first/saved/'");
+  git(dir, 'config', '--file', config, 'filter.save=local.required', 'true');
+  const include = "'include.path=" + config.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
+  await withEnvironment({ GIT_CONFIG_PARAMETERS: include }, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'saved checkpoint');
+  assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), 'first checkpoint');
+});
+
+test('a sparse-only template keeps its activation settings without importing repository routing', async t => {
+  const template = sandbox(), probeDir = sandbox(), dir = profile(application()), config = join(template, 'config');
+  mkdirSync(join(template, 'info'));
+  writeFileSync(join(template, 'info', 'sparse-checkout'), '/*\n!/private.txt\n');
+  git(template, 'config', '--file', config, 'core.sparseCheckout', 'true');
+  git(template, 'config', '--file', config, 'core.sparseCheckoutCone', 'false');
+  git(probeDir, 'init', '-q', '-b', 'main', '--template=' + template);
+  writeFileSync(join(probeDir, 'private.txt'), 'keep local');
+  const probe = spawnSync('git', ['add', '--dry-run', '-A', '--', '.'], { cwd: probeDir, env: { ...env, LC_ALL: 'C' } });
+  if (probe.status === 0) return t.skip('Git does not enforce sparse checkout on add');
+  assert.match(probe.stderr.toString(), /sparse-checkout/);
+  git(template, 'config', '--file', config, 'core.worktree', probeDir);
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  await withEnvironment({ LC_ALL: 'C', GIT_TEMPLATE_DIR: template }, () => assert.rejects(checkpoint(dir), /sparse-checkout/));
+  assert.equal(git(dir, 'config', '--local', '--get', 'core.sparseCheckout').trim(), 'true');
+  assert.equal(git(dir, 'config', '--local', '--get', 'core.sparseCheckoutCone').trim(), 'false');
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+  assert.equal(realpathSync.native(git(dir, 'rev-parse', '--show-toplevel').trim()), realpathSync.native(dir));
+});
+
+test('an unresolved attribute source names the selection and stops the first checkpoint', async t => {
+  const dir = profile(application());
+  git(dir, 'init', '-q', '-b', 'main');
+  const policy = { GIT_ATTR_SOURCE: 'HEAD' };
+  const probe = spawnSync('git', ['check-attr', 'filter', '--', 'notes.txt'], { cwd: dir, env: { ...env, ...policy } });
+  if (probe.status === 0) return t.skip('Git lacks GIT_ATTR_SOURCE');
+  assert.match(probe.stderr.toString(), /GIT_ATTR_SOURCE/);
+  await withEnvironment(policy, () => assert.rejects(checkpoint(dir), /GIT_ATTR_SOURCE="HEAD"/));
+  assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
+});
+
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
     const cwd = application(), outside = application(), dir = profile(cwd);

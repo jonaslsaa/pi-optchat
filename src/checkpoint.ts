@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -29,7 +29,11 @@ function checkpointGit(directory: string) {
   const prefix = ['-C', directory];
   if (overridden) prefix.push('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=');
   const fixed = [...prefix, '--git-dir=.git', '--work-tree=.'];
-  const git = (args: string[]) => exec('git', [...fixed, ...args], { maxBuffer: 1_000_000, env });
+  const git = (args: string[]) => exec('git', [...fixed, ...args], { maxBuffer: 1_000_000, env }).catch(error => {
+    if (env.GIT_ATTR_SOURCE && error.stderr?.includes('GIT_ATTR_SOURCE'))
+      throw new Error('Cannot resolve GIT_ATTR_SOURCE=' + JSON.stringify(env.GIT_ATTR_SOURCE) + ' in the checkpoint repository.', { cause: error });
+    throw error;
+  });
 
   // --git-dir bypasses Git's ownership check. For rev-parse, allow discovery up to the profile
   // with the launcher's safe.directory policy, but without inherited repository paths.
@@ -46,6 +50,26 @@ function checkpointGit(directory: string) {
     const { stdout } = await exec('git', [...fixed, 'config', '--null', ...args], { env: launcher })
       .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
     return stdout;
+  };
+
+  // Use only settings that determine which content Git stages, even for conditional includes.
+  const stagingPolicy = async (...source: string[]) => {
+    const values = await config(...source, '--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
+      + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
+      + '|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$');
+    const policy = new Map<string, string>();
+    for (const pair of values.split('\0')) if (pair) policy.set(pair.split('\n', 1)[0], pair);
+    return policy;
+  };
+  const writePolicy = (path: string, policy: Map<string, string>) => {
+    const quote = (s: string) => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n') + '"';
+    const lines: string[] = [];
+    for (const [key, pair] of policy) {
+      const parts = key.split('.'), section = parts.shift(), name = parts.pop();
+      lines.push('[' + section + (parts.length ? ' ' + quote(parts.join('.')) : '') + ']');
+      lines.push('\t' + name + (pair === key ? '' : ' = ' + quote(pair.slice(key.length + 1))));
+    }
+    if (lines.length) writeFileSync(path, lines.join('\n') + '\n', { mode: 0o600 });
   };
 
   const initialize = async () => {
@@ -68,23 +92,34 @@ function checkpointGit(directory: string) {
         if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
         copyFileSync(path, join(template, 'info', file));
       }
+      const path = resolve(directory, source, 'config'), stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat) {
+        if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
+        writePolicy(join(template, 'config'), await stagingPolicy('--file', path, '--includes'));
+      }
       await git([...args, '--template=' + template]);
     } finally { rmSync(template, { recursive: true, force: true }); }
   };
 
-  // Even a local include can depend on launcher config. Preserve the final staging policy
-  // without passing unrelated config, such as a worktree override, on to add and commit.
-  const configure = async () => {
-    if (!overridden) return;
-    const values = await config('--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
-      + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^attr\\.tree$|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$');
-    const policy = new Map<string, string>();
-    for (const pair of values.split('\0')) if (pair) policy.set(pair.split('\n', 1)[0], pair.replace('\n', '='));
-    // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
-    if (policy.size) env.GIT_CONFIG_PARAMETERS = [...policy.values()].map(pair => "'" + pair.replaceAll("'", "'\\''") + "'").join(' ');
+  const withPolicy = async (save: () => Promise<void>) => {
+    if (!overridden) return save();
+    const policy = await stagingPolicy();
+    if (![...policy.keys()].some(key => key.includes('='))) {
+      // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
+      if (policy.size) env.GIT_CONFIG_PARAMETERS = [...policy.values()]
+        .map(pair => "'" + pair.replace('\n', '=').replaceAll("'", "'\\''") + "'").join(' ');
+      return save();
+    }
+    // Older Git splits key=value at the first equals sign. A private config include preserves
+    // such driver names without exposing the file to git add, even if TMPDIR is in the profile.
+    const temp = mkdtempSync(resolve(directory, '.git', 'optchat-')), path = join(temp, 'config');
+    try {
+      writePolicy(path, policy);
+      fixed.push('-c', 'include.path=' + path);
+      await save();
+    } finally { rmSync(temp, { recursive: true, force: true }); }
   };
-  return { git, initialize, probe, configure };
+  return { git, initialize, probe, withPolicy };
 }
 
 async function validateCheckpointRepository(directory: string, probe: ReturnType<typeof checkpointGit>['probe']) {
@@ -127,10 +162,13 @@ async function validateCheckpointRepository(directory: string, probe: ReturnType
 }
 
 export async function checkpoint(directory: string) {
-  const { git, initialize, probe, configure } = checkpointGit(directory);
+  const { git, initialize, probe, withPolicy } = checkpointGit(directory);
   if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await initialize();
   await validateCheckpointRepository(directory, probe);
-  await configure();
+  await withPolicy(() => saveCheckpoint(directory, git));
+}
+
+async function saveCheckpoint(directory: string, git: ReturnType<typeof checkpointGit>['git']) {
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';
