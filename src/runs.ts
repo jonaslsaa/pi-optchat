@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseSessionEntries, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { atomicWrite } from './store.ts';
+import { atomicWrite, atomicWriteInDirectory } from './store.ts';
 import { record } from './core/cache.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, textContent } from './transcript.ts';
 import { isFinishReason, readRuns, isActiveRun, placement, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
@@ -73,7 +73,22 @@ export type QueuedWindow = RemoteWindow & RemoteHandoff & { reason?: FinishReaso
 const isQueuedWindow = (value: unknown): value is QueuedWindow => record(value)
   && (value.reason === undefined || isFinishReason(value.reason)) && isRemoteHandoff(value) && isRemoteWindow(value);
 const queue = (profileDirectory: string) => join(profileDirectory, 'remote-windows');
-export const queueWindow = (profileDirectory: string, window: QueuedWindow) => atomicWrite(join(queue(profileDirectory), `${window.id}.json`), JSON.stringify(window));
+/** Only create subdirectories of an existing project. Recursive mkdir could
+ * recreate its root if the profile moved after the last identity check. */
+function writeRecord(dir: string, name: string, data: string, check?: () => boolean | void, remote = false) {
+  const dirs = remote ? [dir, join(dir, 'remote')] : [dir], file = join(dirs.at(-1)!, name);
+  if (!check) return atomicWrite(file, data);
+  if (check() === false) return;
+  for (const child of dirs) {
+    if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) continue;
+    try { mkdirSync(child, { mode: 0o700 }); }
+    catch (error) { if (!record(error) || error.code !== 'EEXIST' || !lstatSync(child).isDirectory()) throw error; }
+  }
+  if (check() !== false) atomicWriteInDirectory(file, data);
+}
+export function queueWindow(profileDirectory: string, window: QueuedWindow, checkProject?: () => void) {
+  writeRecord(queue(profileDirectory), `${window.id}.json`, JSON.stringify(window), checkProject);
+}
 export const unqueueWindow = (profileDirectory: string, id: string) => rmSync(join(queue(profileDirectory), `${id}.json`), { force: true });
 export function queuedWindows(profileDirectory: string): QueuedWindow[] {
   const dir = queue(profileDirectory);
@@ -152,7 +167,7 @@ export class RunHistory {
   readonly records = new Map<string, RunInfo>();
   readonly warnings: string[] = [];
   private readonly directory: string;
-  constructor(profileDirectory: string) {
+  constructor(profileDirectory: string, private readonly writable?: () => boolean) {
     this.directory = join(profileDirectory, 'runs');
     // Home owns the profile and no links are open yet. A crash can leave interrupted downloads behind.
     const remote = join(this.directory, 'remote');
@@ -197,8 +212,11 @@ export class RunHistory {
   }
   onSave?: (run: RunInfo) => void;
   onRemove?: (id: string) => void;
+  canPersist() { return this.writable?.() !== false; }
   private persist(run: RunInfo) {
-    atomicWrite(join(this.directory, run.machine ? 'remote' : '.', `${run.id}.optchat.json`), JSON.stringify(run));
+    // Keep cancellation and in-memory cleanup running even when the owner has
+    // lost its project. This also covers late child and window completions.
+    writeRecord(this.directory, `${run.id}.optchat.json`, JSON.stringify(run), this.writable, !!run.machine);
   }
   save(run: RunInfo) {
     // Pi reserves the filename at launch for crash recovery but writes nothing until the first turn.
@@ -213,6 +231,7 @@ export class RunHistory {
   }
   /** The transcript goes first: left behind, it would come back at the next start as a historical child. */
   remove(id: string) {
+    if (!this.canPersist()) throw new Error('Cannot remove a run while its profile is unavailable.');
     const run = this.records.get(id);
     if (run) requireLocal(run);
     const file = run?.sessionFile;
@@ -221,6 +240,7 @@ export class RunHistory {
     this.records.delete(id); this.onRemove?.(id);
   }
   forget(machine: string, id: string) {
+    if (!this.canPersist()) return;
     if (this.records.get(id)?.machine !== machine) return;
     rmSync(join(this.directory, 'remote', `${id}.jsonl`), { force: true });
     rmSync(join(this.directory, 'remote', `${id}.optchat.json`), { force: true });

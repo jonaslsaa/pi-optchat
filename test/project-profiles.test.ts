@@ -10,12 +10,13 @@ import { createAssistantMessageEventStream, type AssistantMessage, type Context 
 import { AgentSessionRuntime, createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type CreateAgentSessionRuntimeFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { createProfile, lastProfile, loadConfig, profilePath, profileOwner, saveConfig } from '../src/profiles.ts';
-import { createProjectProfile, discoverProjectProfile, parseProfileBinding, profileBinding, resolveProfile } from '../src/project-profiles.ts';
+import { checkProjectIdentity, createProjectProfile, discoverProjectProfile, parseProfileBinding, profileBinding, resolveProfile } from '../src/project-profiles.ts';
 import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { readRuns } from '../src/run-record.ts';
-import { queuedWindows } from '../src/runs.ts';
+import { queuedWindows, queueWindow } from '../src/runs.ts';
 import { joinHeadless } from '../src/window-bridge.ts';
+import { connectWindow } from '../src/window-client.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { profilePickerUI, removeDir } from './support.ts';
 
@@ -39,7 +40,7 @@ function global(name: string) {
 }
 async function start(dir: string, options: {
   mode?: 'tui' | 'rpc' | 'print' | 'json'; bound?: unknown; flag?: string; disabled?: boolean; connect?: string; agent?: string;
-  persist?: boolean; worker?: string; workerWindow?: string; trusted?: boolean;
+  persist?: boolean; worker?: string; workerWindow?: string; trusted?: boolean; onRequest?: () => void;
   ui?: Partial<ExtensionUIContext>; manager?: SessionManager; lifecycle?: boolean; fromFile?: boolean;
 } = {}) {
   const state = sandbox(), sent: Context[] = [], notes: string[] = [], errors: string[] = [], picks: string[][] = [], statuses: string[] = [];
@@ -49,6 +50,7 @@ async function start(dir: string, options: {
     baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
     models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
     streamSimple(model, context) {
+      options.onRequest?.();
       sent.push(structuredClone(context));
       const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'fixture reply' }], api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
       const stream = createAssistantMessageEventStream();
@@ -227,6 +229,62 @@ test('a live owner rejects prompts, forwarded requests and settings changes afte
   } finally { client.close(); await owner.close(); }
   assert.deepEqual(owner.errors, []);
   assert.deepEqual(readdirSync(ref.dir), files, 'shutdown also leaves the new profile untouched');
+});
+
+test('a refused context or settlement flush does not poison the restored owner', async () => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  const owner = await start(dir);
+  try {
+    renameSync(ref.dir, backup);
+    await owner.session.extensionRunner.emitContext([]);
+    await owner.session.extensionRunner.emit({ type: 'agent_settled', aborted: true });
+    assert.match(owner.notes.join('\n'), /Project profile does not exist/);
+    assert.ok(!existsSync(ref.dir));
+    renameSync(backup, ref.dir);
+    await owner.session.prompt('Back on the restored profile');
+    assert.equal(owner.sent.length, 1);
+    assert.match(JSON.stringify(owner.sent[0]), /Back on the restored profile/);
+  } finally { await owner.close(); }
+});
+
+for (const replace of [false, true]) test(`an owner stops a live child without writing outside its own project (replacement ${replace})`, async () => {
+  const dir = repository(), ref = project(dir), owner = await start(dir);
+  const client = await connectWindow(ref.dir, () => {}, () => {});
+  const task = 'Private child task';
+  try {
+    await client.request('start', task, dir);
+    const waiting = () => readRuns(ref.dir).some(run => run.task === task && run.state === 'waiting');
+    for (let i = 0; i < 500 && !waiting(); i++) await sleep(10);
+    assert.ok(waiting());
+    if (replace) {
+      renameSync(ref.dir, join(sandbox(), 'original'));
+      project(dir);
+    }
+  } finally { await owner.close(); client.close(); }
+  assert.deepEqual(owner.errors, []);
+  if (replace) {
+    assert.deepEqual(readRuns(ref.dir), []);
+    assert.ok(!existsSync(join(ref.dir, 'runs')));
+    assert.ok(!existsSync(join(ref.dir, 'usage.jsonl')));
+  } else assert.ok(readRuns(ref.dir).some(run => run.task === task && run.state === 'interrupted'));
+});
+
+test('a late child reply cannot create an orphan transcript inside another project’s runs', async () => {
+  const dir = repository(), ref = project(dir), runs = join(ref.dir, 'runs');
+  let moved = false;
+  const owner = await start(dir, { onRequest: () => {
+    if (moved) return;
+    renameSync(ref.dir, join(sandbox(), 'original'));
+    project(dir); mkdirSync(runs); moved = true;
+  } });
+  const client = await connectWindow(ref.dir, () => {}, () => {});
+  try {
+    await client.request('start', 'Do not leave a private reply here', dir);
+    for (let i = 0; i < 500 && !moved; i++) await sleep(10);
+    assert.ok(moved);
+  } finally { await owner.close(); client.close(); }
+  assert.deepEqual(owner.errors, []);
+  assert.deepEqual(readdirSync(runs), []);
 });
 
 test('path-only sessions still work with unmarked profiles, never with new ones, and an invalid ID is refused', async () => {
@@ -657,6 +715,44 @@ test('closing a disconnected RPC window does not recreate a removed project for 
   assert.ok(!existsSync(ref.dir));
   assert.deepEqual(window.errors, []);
   assert.match(window.notes.join('\n'), /could not save this window’s handoff.*manual recovery/);
+});
+
+test('a project moved between the final check and queue creation stays absent', () => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  const window = { id: 'moved', task: 'Private task', cwd: dir, model: 'fixture', thinking: 'off', pid: process.pid };
+  assert.throws(() => queueWindow(ref.dir, window, () => {
+    checkProjectIdentity(ref);
+    renameSync(ref.dir, backup);
+  }), /ENOENT/);
+  assert.ok(!existsSync(ref.dir));
+  assert.deepEqual(queuedWindows(backup), []);
+});
+
+for (const connected of [false, true]) test(`after the ${connected ? 'owner' : 'queue'} accepts completion, only the pending handoff can resume`, async () => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  let owner: Awaited<ReturnType<typeof start>> | undefined = await start(dir);
+  let move = false;
+  const window = await start(dir, { persist: true, lifecycle: true, onRequest: () => { if (move) { move = false; renameSync(ref.dir, backup); } } });
+  try {
+    await window.session.prompt('Original request');
+    if (!connected) { await owner.close(); owner = undefined; await waitDisconnected(window); }
+    move = true;
+    await window.session.prompt('/complete');
+    assert.match(window.notes.join('\n'), /Retry \/complete/);
+    if (owner) {
+      assert.ok(readRuns(backup).some(run => run.window?.completing));
+      await owner.close(); owner = undefined;
+    } else assert.ok(queuedWindows(backup)[0].completing);
+    assert.ok(!existsSync(ref.dir));
+    renameSync(backup, ref.dir);
+    await window.session.prompt('Do not revive a conversation already ending');
+    assert.equal(window.sent.length, 2, 'only the request and its handoff turn ran');
+    await window.session.prompt('/complete');
+    assert.equal(queuedWindows(ref.dir)[0].reason, 'complete');
+    assert.equal(window.sent.length, 2, 'retry delivers the original handoff');
+    const role = window.role();
+    assert.ok(role?.role === 'window' && role.completed);
+  } finally { await window.close(); await owner?.close(); }
 });
 
 test('after a failed /complete, a persistent RPC window resumes normal delivery and suspends on close', async () => {

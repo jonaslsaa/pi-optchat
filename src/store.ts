@@ -19,6 +19,10 @@ export function localDay(date = new Date()) {
 }
 export function atomicWrite(file: string, text: string | Uint8Array) {
   mkdirSync(resolve(file, '..'), { recursive: true, mode: 0o700 });
+  atomicWriteInDirectory(file, text);
+}
+/** Like atomicWrite, but fail if the containing directory went away. */
+export function atomicWriteInDirectory(file: string, text: string | Uint8Array) {
   const temporary = `${file}.${process.pid}.tmp`;
   // One read-write handle: Windows refuses fsync on a read-only one, and it cannot open a directory at all, so there the file flush is the whole guarantee.
   const fd = openSync(temporary, 'w+', 0o600);

@@ -49,7 +49,7 @@ import { mainTitle, TabTitle } from './title.ts';
 import { pickProfile, preferredProfile, type ProfileOption } from './profile-picker.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
-import { checkProjectIdentity, createProjectProfile, discoverProjectProfile, parseProfileBinding, prepareProfile, profileBinding, projectLocation, projectProfileAt, resolveProfile, sameProfile, type ProfileChoice, type ProfileSelection } from './project-profiles.ts';
+import { checkProjectIdentity, createProjectProfile, discoverProjectProfile, parseProfileBinding, prepareProfile, profileBinding, ProjectIdentityError, projectLocation, projectProfileAt, resolveProfile, sameProfile, type ProfileChoice, type ProfileSelection } from './project-profiles.ts';
 
 const binding = 'optchat.profile', workerBinding = 'optchat.worker-workspace';
 // Worker session bindings identify a workspace, not the symlink used to reach it.
@@ -124,6 +124,13 @@ export default function optchat(pi: ExtensionAPI) {
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
   let fault: string | undefined;
+  // A failed write must block further work. A refused write can be retried
+  // after the original project returns, without clearing an earlier failure.
+  const persistenceFailure = (error: unknown) => {
+    const message = errorText(error);
+    if (!(error instanceof ProjectIdentityError)) fault = message;
+    return message;
+  };
   let idle = () => true;
   const receipts = new Map<AgentMessage, string>();
   let checkpoints = Promise.resolve();
@@ -339,6 +346,14 @@ export default function optchat(pi: ExtensionAPI) {
     // the time a command, model change or connected client uses the directory.
     const directory = () => { checkProjectIdentity(profile); return dir; };
     const available = () => !stopping && !importing && !pendingImport(directory());
+    let warned = false;
+    const canPersist = () => {
+      try { directory(); warned = false; return true; }
+      catch (error) {
+        if (!warned) ctx.ui.notify(`OptChat cannot save background work. ${errorText(error)}`, 'error');
+        warned = true; return false;
+      }
+    };
     if (!existsSync(dir)) throw new Error(`Profile ${name} does not exist. Use /optchat profile to create it.`);
     // Pi's RPC mode binds extensions twice after new_session/switch_session/fork/clone (setRebindSession, then rebindSession()),
     // so session_start can arrive again for the session this profile already serves. Taking the lock again would meet our own socket.
@@ -350,21 +365,23 @@ export default function optchat(pi: ExtensionAPI) {
       const config = loadConfig(directory());
       const sessionId = ctx.sessionManager.getSessionId();
       const usage = new UsageLedger(dir);
-      const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
+      const account = (message: AssistantMessage) => { if (canPersist()) usage.compression(message, 'compactor', sessionId); };
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
       const reports = new PendingReports(dir);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
         onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
       }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
       openingMemory = memory;
-      const inbox = new Inbox(dir);
+      const inbox = new Inbox(directory());
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       // Older app owners recognize only the original handoff heading. TUI and other RPC hosts need no compatibility label.
       const legacy = ctx.mode === 'rpc' && pi.getFlag('optchat-connect') === 'off' && launch.appendSystemPrompt?.length
         && !launch.appendSystemPrompt.some(text => text.includes(WINDOW_TOOLS));
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(directory())}\n\n${IMPORT_GUIDANCE}`,
-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: (batch, texts) => reports.hold(batch, texts),
+        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config,
+          canPersist: typeof profile === 'string' ? undefined : canPersist,
+          get usage() { return canPersist() ? usage : undefined; }, hold: (batch, texts) => { if (canPersist()) reports.hold(batch, texts); },
           completedLabel: legacy ? 'completed by user' : undefined,
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, dir) });
       reports.recover(memory);
@@ -375,19 +392,19 @@ export default function optchat(pi: ExtensionAPI) {
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
-      if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, available, deliverReport, {
+      if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(directory(), children, available, deliverReport, {
         configure: patch => configure(ctx, patch),
         generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, dir),
         importer: (action, text) => { const reply = importFromApp(ctx, action, text); replying.add(reply); return reply; },
       });
-      if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(dir, children, available, text => ctx.ui.notify(text, 'error'));
+      if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(directory(), children, available, text => ctx.ui.notify(text, 'error'));
       untitle = children.subscribe(() => { showTitle(ctx); status(ctx); }); showTitle(ctx);
       unstatus = memory.onChange(() => status(ctx));
       status(ctx);
       // An RPC host (the OptChat app) shows the profile itself; the banner would sit over its first prompt every start.
       if (ctx.mode !== 'rpc') ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
       const queuedReports = reports.ready;
-      if (!pendingImport(dir)) {
+      if (!pendingImport(directory())) {
         // Queued before handoff recovery can start a turn, so a saved window start goes in ahead of that window's handoff.
         for (const r of queuedReports) if (r.quiet) sendReport(reports, r);
         const recover = (work: Promise<void>, what: string) => work.catch(error => ctx.ui.notify(`${what}: ${errorText(error)}`, 'error'));
@@ -395,7 +412,7 @@ export default function optchat(pi: ExtensionAPI) {
         // and an RPC host (the OptChat app) asks its user first, then sends `resume-cut-off` (pi-optchat/files' resumeCutOff).
         recovery = Promise.all([recover(children.recoverHandoffs(), 'Handoff recovery'), ...ctx.mode === 'tui' ? [recover(children.resumeCutOff(), 'Resuming subagents')] : []]).then(() => {});
       }
-      setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
+      setImmediate(() => { if (active?.memory === memory && canPersist() && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
     } catch (error) {
       await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
@@ -674,11 +691,11 @@ export default function optchat(pi: ExtensionAPI) {
           if (!receipt) { active.inbox.record(text); receipt = active.inbox.claim(text); }
           if (receipt) receipts.set(message, receipt);
         }
-      } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+      } catch (error) { ctx.abort(); ctx.ui.notify(persistenceFailure(error), 'error'); }
     }
     if (ahead >= 0) run.splice(ahead, 0, message); else run.push(message);
     if (view !== undefined) {
-      try { flush(); } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+      try { flush(); } catch (error) { ctx.abort(); ctx.ui.notify(persistenceFailure(error), 'error'); }
     }
     if (bounded !== event.message) return { message: bounded };
   });
@@ -717,7 +734,7 @@ export default function optchat(pi: ExtensionAPI) {
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
-      try { flush(); } catch (persistenceError) { fault = errorText(persistenceError); }
+      try { flush(); } catch (persistenceError) { persistenceFailure(persistenceError); }
       ctx.ui.notify(errorText(error), 'error');
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
@@ -746,7 +763,7 @@ export default function optchat(pi: ExtensionAPI) {
   });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
-    try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+    try { flush(); active?.inbox.dropReturned(); } catch (error) { ctx.ui.notify(persistenceFailure(error), 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of active.reports.steered) sendReport(active.reports, r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
