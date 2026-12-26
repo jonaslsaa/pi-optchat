@@ -85,8 +85,14 @@ function checkpointGit(directory: string) {
 
   const prepare = async () => {
     const metadata = join(directory, '.git'), pending = join(metadata, 'optchat-template.pending');
+    const existing = lstatSync(metadata, { throwIfNoEntry: false });
+    // The marker can predate HEAD, so explain recovery even if Git cannot open the repository.
+    if (existing?.isDirectory() && lstatSync(pending, { throwIfNoEntry: false }))
+      throw new Error('Git template installation did not finish. Close Pi and verify the profile repository. '
+        + 'Restore the applicable template rules in .git/info/exclude, .git/info/attributes, .git/info/sparse-checkout and .git/config. '
+        + 'Follow docs/storage.md before rolling back or removing ' + pending);
     let source: string | undefined;
-    if (!lstatSync(metadata, { throwIfNoEntry: false })) {
+    if (!existing) {
       source = process.env.GIT_TEMPLATE_DIR;
       if (source === undefined) {
         const configured = await config(['--path', '--get', 'init.templateDir']);
@@ -101,10 +107,7 @@ function checkpointGit(directory: string) {
       await git(args);
     }
     await validateCheckpointRepository(directory, probe);
-    if (!source) {
-      if (existsSync(pending)) throw new Error('Git template installation did not finish. Check staging rules before removing ' + pending);
-      return;
-    }
+    if (!source) return;
     // Git needs the initialized HEAD to resolve includeIf.onbranch. Install the selected
     // rules directly in the validated metadata, with no scratch copies in the worktree.
     mkdirSync(join(metadata, 'info'), { recursive: true });

@@ -452,6 +452,25 @@ test('a failed template installation cannot become an unprotected checkpoint on 
   assert.equal(readdirSync(dir).some(name => name.startsWith('optchat-template-')), false);
 });
 
+test('an interruption before git init requires both a valid repository and restored template rules', async () => {
+  const dir = profile(application()), metadata = join(dir, '.git'), pending = join(metadata, 'optchat-template.pending');
+  mkdirSync(metadata);
+  writeFileSync(pending, '');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  const before = snapshot(dir);
+  await assert.rejects(checkpoint(dir), /template installation did not finish/i);
+  assert.deepEqual(snapshot(dir), before);
+  git(dir, '--git-dir=.git', '--work-tree=.', 'init', '--template=', '-b', 'main', '-q');
+  await assert.rejects(checkpoint(dir), /info\/exclude.*info\/attributes.*info\/sparse-checkout.*\.git\/config/);
+  mkdirSync(join(metadata, 'info'), { recursive: true });
+  writeFileSync(join(metadata, 'info', 'exclude'), '/private.txt\n');
+  assert.match(git(dir, 'check-ignore', '-v', '--', 'private.txt'), /private\.txt/);
+  rmSync(pending);
+  await checkpoint(dir);
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
     const cwd = application(), outside = application(), dir = profile(cwd);

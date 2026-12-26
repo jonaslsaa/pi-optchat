@@ -10,9 +10,18 @@ Checkpoints ignore inherited Git routing such as `GIT_DIR`, `GIT_INDEX_FILE` and
 
 If a launcher replaces Git's global or system configuration or supplies per-command overrides, OptChat preserves the effective excludes, sparse checkout rules, attributes, staging filters, line-ending policy and encoding checks. It also disables hooks and the file monitor for these checkpoints. Pi's environment stays unchanged.
 
-When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `init.templateDir`), OptChat copies regular `info/exclude`, `info/attributes` and `info/sparse-checkout` files and retains the template’s staging settings, including sparse checkout activation. Git resolves branch-specific template rules after creating `main`. OptChat leaves out hooks and repository redirects. If installation is interrupted, `.git/optchat-template.pending` blocks checkpoints. Verify and restore the template’s staging rules before removing that marker.
+When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `init.templateDir`), OptChat copies regular `info/exclude`, `info/attributes` and `info/sparse-checkout` files and retains the template’s staging settings, including sparse checkout activation. Git resolves branch-specific template rules after creating `main`. OptChat leaves out hooks and repository redirects.
 
 You can reach a profile through a directory alias, but the profile needs its own non-bare repository with a real `.git` directory. If Git points to another worktree, shares a common directory with another repository, or redirects checkpoint writes through linked metadata, OptChat reports a checkpoint error. Check the profile’s Git layout before retrying.
+
+### Recovering an interrupted Git template installation
+
+If `.git/optchat-template.pending` exists, close Pi and back up the entire profile, including `.git`, outside any Git worktree. **Complete recovery before restarting Pi or rolling back.** Older versions ignore the marker and can commit private files or unfiltered content. Restoring rules later cannot remove content already recorded in Git history.
+
+1. Work from the profile folder in a shell without inherited Git routing. Check that `.git` is a real directory with no redirected worktree, common directory or linked metadata. If the first initialization stopped before creating a valid repository and you have verified there is no history to preserve, complete it with `git --git-dir=.git --work-tree=. init --template= -b main`. For damaged existing history, restore the profile's own Git metadata from a known-good backup. Keep the marker in place.
+2. Run `git rev-parse --absolute-git-dir --git-common-dir --show-toplevel --is-bare-repository`. The first two paths must resolve to the profile’s `.git`, the third to the profile, and the last result must be `false`. Stop if Git reports an error or the layout differs.
+3. Restore the original template’s applicable rules under `.git/info/exclude`, `.git/info/attributes` and `.git/info/sparse-checkout`. Merge its effective staging settings into `.git/config`, preserving Git’s own settings. Check the active filters and sparse settings. Check representative paths with `git check-ignore -v -- private.txt` for untracked exclusions and `git check-attr -a -- notes.txt` for attributes, substituting your own filenames.
+4. Only after verifying these protections, remove `.git/optchat-template.pending` and restart Pi.
 
 ## Import generations
 
