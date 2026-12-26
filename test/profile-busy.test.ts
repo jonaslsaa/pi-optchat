@@ -347,13 +347,16 @@ test('the profile hint starts after the picker closes and stops on shutdown even
   assert.deepEqual(view.render(), []);
 });
 
-test('the reminder stays dismissed when returning to a session after opening another one', () => withHome('oc-resume-', async (dir, sessions) => {
+for (const draft of ['', 'existing draft']) test(`the hint stays hidden on resume after ${draft ? 'opening with a draft' : 'typing'}`, () => withHome('oc-resume-', async (dir, sessions) => {
   createProfile('work');
-  const first = hintUI(), second = hintUI(), resumed = hintUI();
+  const first = hintUI(draft), second = hintUI(), resumed = hintUI();
   const a = await start(dir, first.ui, 'work', true);
   try {
-    assert.ok(first.visible());
-    first.input('a');
+    assert.equal(first.visible(), !draft);
+    if (!draft) first.input('a');
+    assert.ok(!first.visible());
+    first.input('\r');
+    assert.equal(first.ui.getEditorText(), '');
     assert.ok(!first.visible());
   } finally { await a.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'new' }); a.session.dispose(); }
 
