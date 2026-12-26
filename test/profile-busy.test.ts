@@ -16,7 +16,7 @@ const agentDir = process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'o
 after(() => removeDir(agentDir));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent) {
+async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent, options: { sessionFile?: string } = {}) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
@@ -28,7 +28,7 @@ async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: strin
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
-  const manager = SessionManager.create(dir, join(dir, 'sessions'));
+  const manager = options.sessionFile ? SessionManager.open(options.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
   if (bound) manager.appendCustomEntry('optchat.profile', { name: bound });
   if (talked) manager.appendMessage({ role: 'user', content: 'earlier turn', timestamp: Date.now() });
   const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
@@ -252,8 +252,10 @@ test('the hint moves below the editor when it would truncate handoff counts or i
   const hint = new ProfileHint(), view = hintUI();
   const label = 'OptChat: work', counts = ' · 0 messages · 0 pending · 0 agents';
   const inline = label + ' · to switch: /optchat profile' + counts;
-  hint.start(view.ui, () => {});
+  const redraw = () => {};
+  hint.start(view.ui, 'narrow', redraw);
   try {
+    assert.ok(process.stdout.listeners('resize').includes(redraw));
     assert.equal(hint.format(label, counts, 80), inline);
     for (const note of [' · 2 handing off', ' · import paused: /optchat import']) {
       assert.equal(hint.format(label, counts + note, 80), label + counts + note);
@@ -263,6 +265,7 @@ test('the hint moves below the editor when it would truncate handoff counts or i
     }
     assert.equal(hint.format(label, counts, 60), label + counts);
     for (const listener of view.listeners) listener('a');
+    assert.ok(!process.stdout.listeners('resize').includes(redraw));
     assert.equal(view.widget, '');
     assert.equal(hint.format(label, counts, 120), label + counts);
   } finally { hint.dispose(); }
@@ -276,7 +279,9 @@ test('the footer hint works inside and outside Git, passes input through, and st
     for (const repository of [true, false]) {
       const cwd = mkdtempSync(join(dir, 'run-'));
       if (repository) execFileSync('git', ['init', '-q', cwd]);
-      for (const [draft, input] of [['', 'a'], ['', '\x1b[200~hello\x1b[201~'], ['', '\x1b[233;1u'], ['existing draft', 'a']]) {
+      for (const [draft, input] of [
+        ['', 'a'], ['', '\x1b[200~hello\x1b[201~'], ['', '\x1b[233;1u'], ['', '\x1b[233u'], ['', '\x1b[27;2;233~'], ['existing draft', 'a'],
+      ]) {
         const view = hintUI(draft);
         const { session } = await start(cwd, view.ui, 'personal');
         try {
@@ -284,7 +289,7 @@ test('the footer hint works inside and outside Git, passes input through, and st
           assert.match(view.footer, /^OptChat: personal/);
           assert.equal(view.listeners.size, draft ? 0 : 1);
           for (const listener of view.listeners) {
-            for (const event of ['\x1b[I', '\x1b[B', '\x1b[97;1:3u']) assert.equal(listener(event), undefined);
+            for (const event of ['\x1b[I', '\x1b[B', '\r', '\x1b[27;5;233~', '\x1b[97;1:3u']) assert.equal(listener(event), undefined);
             assert.ok(view.visible(), 'focus, navigation and key releases leave the hint visible');
             assert.equal(listener(input), undefined, 'the editor receives the original input');
           }
@@ -313,7 +318,7 @@ async function withHome(prefix: string, body: (dir: string, sessions: Session[])
 }
 
 test('the profile hint starts after the picker closes and stops on shutdown even without typing', async () => {
-  const view = hintUI();
+  const view = hintUI(), before = process.stdout.listenerCount('resize');
   await withHome('oc-picker-', async (dir, sessions) => {
     createProfile('work'); createProfile('personal');
     const { session, errors } = await start(dir, { ...view.ui, select: async () => {
@@ -327,8 +332,32 @@ test('the profile hint starts after the picker closes and stops on shutdown even
     assert.equal(view.listeners.size, 1);
   });
   assert.equal(view.listeners.size, 0);
+  assert.equal(process.stdout.listenerCount('resize'), before);
   assert.equal(view.widget, '');
 });
+
+test('the reminder stays dismissed when returning to a session after opening another one', () => withHome('oc-resume-', async (dir, sessions) => {
+  createProfile('work');
+  const first = hintUI(), second = hintUI(), resumed = hintUI();
+  const a = await start(dir, first.ui, 'work', true);
+  try {
+    assert.ok(first.visible());
+    for (const listener of first.listeners) listener('a');
+    assert.ok(!first.visible());
+  } finally { await a.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'new' }); a.session.dispose(); }
+
+  const b = await start(dir, second.ui, 'work');
+  try { assert.ok(second.visible(), 'a new session has its own hint'); }
+  finally { await b.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'resume' }); b.session.dispose(); }
+
+  const copy = await start(dir, resumed.ui, undefined, false, { type: 'session_start', reason: 'resume' }, { sessionFile: a.manager.getSessionFile() });
+  sessions.push(copy.session);
+  assert.deepEqual(copy.errors, []);
+  assert.equal(copy.manager.getSessionId(), a.manager.getSessionId());
+  assert.match(resumed.footer, /^OptChat: work/);
+  assert.ok(!resumed.visible());
+  assert.equal(resumed.listeners.size, 0);
+}));
 
 test('a lone profile opens without the picker', () => withHome('optchat-solo-', async (dir, sessions) => {
   createProfile('solo');

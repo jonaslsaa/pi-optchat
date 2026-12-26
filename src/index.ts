@@ -324,7 +324,7 @@ export default function optchat(pi: ExtensionAPI) {
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') {
         unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
-        profileHint.start(ctx.ui, () => status(ctx));
+        profileHint.start(ctx.ui, sessionId, () => status(ctx));
       }
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {

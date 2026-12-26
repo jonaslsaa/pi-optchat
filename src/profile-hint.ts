@@ -5,10 +5,21 @@ type HintUI = Pick<ExtensionUIContext, 'getEditorText' | 'onTerminalInput' | 'se
 const command = '/optchat profile';
 const widget = 'optchat-profile-hint';
 
+// Pi recreates the extension on a session switch and can reload the module in another directory.
+// Remember only dismissed session IDs for this Pi process, without writing to the transcript.
+const dismissed = Symbol.for('pi-optchat.profile-hint.dismissed');
+function dismissedSessions() {
+  return (globalThis as { [dismissed]?: Set<string> })[dismissed] ??= new Set<string>();
+}
+
 function editsInput(data: string): boolean {
   if (isKeyRelease(data)) return false;
-  if (data.startsWith('\x1b[200~') || /^[^\x00-\x1f\x7f]+$/u.test(data) || decodeKittyPrintable(data)) return true;
-  const key = parseKey(data)?.replace(/^shift\+/, '');
+  if (data.startsWith('\x1b[200~') || /^[^\x00-\x1f\x7f]+$/u.test(data)) return true;
+  // Pi 1.6's editor accepts xterm modifyOtherKeys too, but only exports the Kitty decoder.
+  if (decodeKittyPrintable(data.replace(/^\x1b\[27;(\d+);(\d+)~$/, '\x1b[$2;$1u'))) return true;
+  const parsed = parseKey(data);
+  if (parsed === 'enter') return false; // Down, Enter opens the inspector without editing.
+  const key = parsed?.replace(/^shift\+/, '');
   return !!key && ([...key].length === 1 || ['space', 'enter', 'ctrl+v', 'ctrl+y'].includes(key));
 }
 
@@ -28,10 +39,11 @@ export class ProfileHint {
     return separate ? label + details : inline;
   }
 
-  start(ui: HintUI, redraw: () => void) {
-    if (this.active || ui.getEditorText()) return;
+  start(ui: HintUI, session: string, redraw: () => void) {
+    if (this.active || ui.getEditorText() || dismissedSessions().has(session)) return;
     const unlisten = ui.onTerminalInput(data => {
       if (!editsInput(data)) return;
+      dismissedSessions().add(session);
       this.dispose();
       redraw();
     });
