@@ -15,12 +15,22 @@ const LOCKS = ['index.lock', 'HEAD.lock', 'refs/heads/main.lock'];
 // The subscription's limits as last counted (limits.ts): a new one with nearly every answer, and nothing to keep.
 const LOCAL = '/limits.json';
 
-/** Checkpoints own their repository; inherited Git routing must not redirect a write into the caller's repository. */
-function checkpointEnvironment() {
-  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
+/** Checkpoint Git must never discover the parent repository or inherit routing to a different one. */
+function checkpointGit(directory: string) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
+  const prefix = ['-C', directory, '--git-dir=.git'];
+  // Dropping a config override could restore a hook or config file the launcher disabled.
+  // Ignore replacement files and per-command config without falling back to those defaults.
+  const overrides = !!process.env.GIT_CONFIG_PARAMETERS || Number(process.env.GIT_CONFIG_COUNT) > 0;
+  const global = overrides || process.env.GIT_CONFIG_GLOBAL !== undefined;
+  const system = overrides || process.env.GIT_CONFIG_SYSTEM !== undefined;
+  if (global) env.GIT_CONFIG_GLOBAL = '/dev/null';
+  env.GIT_CONFIG_NOSYSTEM = system ? '1' : process.env.GIT_CONFIG_NOSYSTEM;
+  if (global || system) prefix.push('-c', 'core.hooksPath=/dev/null');
+  return (args: string[]) => exec('git', [...prefix, ...args], { maxBuffer: 1_000_000, env });
 }
 
-async function validateCheckpointRepository(directory: string, env: NodeJS.ProcessEnv) {
+async function validateCheckpointRepository(directory: string, run: ReturnType<typeof checkpointGit>) {
   const metadata = join(directory, '.git');
   const invalid = (reason: string) => new Error(`Invalid checkpoint repository at ${metadata}: ${reason}`);
   if (!lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
@@ -51,7 +61,7 @@ async function validateCheckpointRepository(directory: string, env: NodeJS.Proce
   // Probe last, in case the repository itself disappeared during the walk.
   // Paths may contain newlines. Git before 2.31 also reports the common directory relative to -C.
   const probe = async (option: string) => {
-    const { stdout } = await exec('git', ['-C', directory, '--git-dir=.git', 'rev-parse', option], { env });
+    const { stdout } = await run(['rev-parse', option]);
     return stdout.replace(/\n$/, '');
   };
   const [gitDir, common, worktree, bare] = await Promise.all(['--absolute-git-dir', '--git-common-dir', '--show-toplevel', '--is-bare-repository'].map(probe))
@@ -64,11 +74,10 @@ async function validateCheckpointRepository(directory: string, env: NodeJS.Proce
 }
 
 export async function checkpoint(directory: string) {
-  const env = checkpointEnvironment();
-  // Never fall back to a surrounding worktree, even if the repository disappears between commands.
-  const git = (args: string[]) => exec('git', ['-C', directory, '--git-dir=.git', '--work-tree=.', ...args], { maxBuffer: 1_000_000, env });
+  const run = checkpointGit(directory);
+  const git = (args: string[]) => run(['--work-tree=.', ...args]);
   if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await git(['init', '-q', '-b', 'main']);
-  await validateCheckpointRepository(directory, env);
+  await validateCheckpointRepository(directory, run);
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';

@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { checkpoint } from '../src/checkpoint.ts';
 import { removeDir } from './support.ts';
@@ -34,6 +34,16 @@ function profile(cwd: string) {
   const dir = join(cwd, 'profiles', 'work'); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'notes.txt'), 'first checkpoint');
   return dir;
+}
+async function withEnvironment(overrides: Record<string, string>, run: () => Promise<void>) {
+  const inherited = Object.keys(process.env).filter(key => key.toUpperCase().startsWith('GIT_'));
+  const saved = new Map([...inherited, ...Object.keys(overrides)].map(key => [key, process.env[key]]));
+  try {
+    for (const key of inherited) delete process.env[key];
+    Object.assign(process.env, overrides);
+    await run();
+    for (const [key, value] of Object.entries(overrides)) assert.equal(process.env[key], value, `keep the caller's ${key}`);
+  } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
 }
 
 for (const routing of ['application symlink', 'external symlink', 'gitfile', 'file', 'dangling symlink', 'external worktree', 'external commondir', 'bare', 'incomplete', 'malformed'] as const)
@@ -126,6 +136,34 @@ test('a Windows profile can be checkpointed through a differently cased path', {
   assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint\nsecond checkpoint');
 });
 
+for (const policy of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_PARAMETERS'] as const)
+  test(`checkpoint ignores Git routing without re-enabling hooks disabled by ${policy}`, async () => {
+    const cwd = application(), dir = profile(cwd), home = sandbox(), hooks = join(home, 'hooks');
+    git(dir, 'init', '-q', '-b', 'main');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    if (policy === 'GIT_CONFIG_GLOBAL') git(home, 'config', '--file', join(home, '.gitconfig'), 'core.hooksPath', hooks);
+    else git(dir, 'config', 'core.hooksPath', hooks);
+    const before = snapshot(join(cwd, '.git'));
+    await withEnvironment({ HOME: home, GIT_DIR: join(cwd, '.git'),
+      [policy]: policy === 'GIT_CONFIG_GLOBAL' ? devNull : "'core.hooksPath'='/dev/null'" }, () => checkpoint(dir));
+    assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+    assert.deepEqual(snapshot(join(cwd, '.git')), before);
+  });
+
+test('checkpoint respects ordinary Git excludes without restoring a global config the launcher excluded', async t => {
+  const dir = profile(application()), home = sandbox(), ignore = join(home, 'ignore'), empty = join(home, 'empty');
+  writeFileSync(ignore, '/notes.txt\n'); writeFileSync(empty, '');
+  git(home, 'config', '--file', join(home, '.gitconfig'), 'core.excludesFile', ignore);
+  const launcher = { HOME: home, GIT_CONFIG_GLOBAL: empty };
+  const listed = execFileSync('git', ['config', '--global', '--list'], { cwd: home, encoding: 'utf8', env: { ...env, ...launcher } });
+  if (listed) return t.skip('This Git predates GIT_CONFIG_GLOBAL.');
+  await withEnvironment({ HOME: home }, () => checkpoint(dir));
+  assert.equal(git(dir, 'ls-files', 'notes.txt'), '');
+  await withEnvironment(launcher, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
     const cwd = application(), outside = application(), dir = profile(cwd);
@@ -136,14 +174,11 @@ for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_
       GIT_CONFIG_PARAMETERS: `'core.worktree'='${outside.replaceAll('\\', '/')}'`,
     };
     const overrides = { [routing]: values[routing], ...routing === 'GIT_CONFIG_COUNT' && { GIT_CONFIG_KEY_0: 'core.worktree', GIT_CONFIG_VALUE_0: outside } };
-    const saved = Object.keys(overrides).map(key => [key, process.env[key]] as const);
     const before = [snapshot(join(cwd, '.git')), snapshot(outside)];
-    try {
-      Object.assign(process.env, overrides);
+    await withEnvironment(overrides, async () => {
       await checkpoint(dir);
       appendFileSync(join(dir, 'notes.txt'), '\nsecond checkpoint'); await checkpoint(dir);
-      for (const [key, value] of Object.entries(overrides)) assert.equal(process.env[key], value, `keep the caller's ${key}`);
-    } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+    });
     assert.equal(realpathSync.native(git(dir, 'rev-parse', '--show-toplevel').trim()), realpathSync.native(dir));
     assert.equal(git(dir, 'rev-list', '--count', 'HEAD').trim(), '2');
     assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint\nsecond checkpoint');
