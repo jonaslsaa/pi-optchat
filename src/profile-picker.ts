@@ -33,10 +33,10 @@ export function saveDefaultProfile(profile: string | null | undefined) {
     atomicWrite(path, `${profile}\n`);
   }
 }
-export function preferredProfile(ctx: ExtensionContext): string | null {
+export function preferredProfile(ctx: ExtensionContext, names: string[]): string | null {
   try {
     const profile = readDefaultProfile();
-    return profile && listProfiles().includes(profile) ? profile : null;
+    return profile && names.includes(profile) ? profile : null;
   } catch (error) {
     ctx.ui.notify(`Could not read the default profile: ${error instanceof Error ? error.message : String(error)}`, 'warning');
     return null;
@@ -79,7 +79,7 @@ export function profilePicker(theme: Theme, choices: ProfileOption[], current: s
     redraw();
   } });
 }
-export function pickProfile(ctx: ExtensionContext, choices: ProfileOption[], plainOnCancel = false) {
+export function pickProfile(ctx: ExtensionContext, choices: ProfileOption[], current: string | null, plainOnCancel: boolean) {
   return ctx.ui.custom<ProfileOption | undefined>((tui, theme, _keys, done) =>
-    profilePicker(theme, choices, preferredProfile(ctx), done, saveDefaultProfile, () => tui.requestRender(), plainOnCancel));
+    profilePicker(theme, choices, current, done, saveDefaultProfile, () => tui.requestRender(), plainOnCancel));
 }

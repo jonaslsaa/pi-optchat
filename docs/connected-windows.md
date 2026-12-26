@@ -45,8 +45,9 @@ This opens that **same agent's session** as a normal Pi chat: its task, previous
 
 ## Headless and RPC runs
 
-Headless Pi (`pi -p`, `--mode rpc`, other extensions' runners) loads the project profile for its working directory when one exists. `--optchat-profile work` explicitly selects a global profile, and resumed sessions retain their saved binding. Print and RPC modes do not show profile pickers, but they do not disable OptChat.
+Headless Pi (`pi -p`, `--mode rpc`, other extensions' runners) loads the project profile for its working directory when one exists and Pi trusts the project. `--optchat-profile work` explicitly selects a global profile, and resumed sessions retain their saved binding. Print and RPC modes do not show profile pickers, but they do not disable OptChat.
 
+- Pi can skip project-local files in unattended sessions. Check the project's trust settings if an expected project profile doesn't open. A saved project binding requires project trust.
 - Without a project, explicit profile or saved binding, a headless run is plain Pi with no OptChat memory. Saved defaults and `OPTCHAT_PROFILE` apply only to interactive Pi.
 - `--no-optchat` explicitly runs plain Pi, bypassing profile discovery, bindings and connections for that process.
 - If the requested profile can't open (misspelled, deleted, or busy and not joinable, see below), the run reports the error and doesn't answer.

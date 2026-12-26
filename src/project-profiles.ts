@@ -42,7 +42,7 @@ export function parseProfileBinding(value: unknown): ProfileChoice | undefined {
     if (typeof value.dir !== 'string') throw new Error('Invalid project profile binding.');
     const profile: ProjectProfile = { kind: 'project', dir: value.dir }; projectRoot(profile); return profile;
   }
-  return typeof value.name === 'string' ? value.name : undefined;
+  return (value.kind === undefined || value.kind === 'global') && typeof value.name === 'string' ? value.name : undefined;
 }
 export const sameProfile = (a: ProfileChoice | undefined, b: ProfileChoice) => a !== undefined
   && (a === null || b === null || typeof a === 'string' || typeof b === 'string' ? a === b : a.dir === b.dir);
@@ -66,7 +66,10 @@ export function discoverProjectProfile(cwd: string) {
 function protectProjectProfile(profile: ProjectProfile) {
   for (const purpose of ['lock', 'windows', 'remote'] as const) checkSocketPath(profileSocket(profile.dir, purpose));
   const root = projectRoot(profile), current = projectLocation(root);
-  if (!current || current.dir !== profile.dir) return; // A saved session may outlive its source repository.
+  // A saved session can outlive its repository, but it must never move into another worktree.
+  if (realpathSync(root) !== root || current && current.dir !== profile.dir)
+    throw new Error(`The project profile no longer belongs to its original worktree: ${root}`);
+  if (!current) return;
   const tracked = git(root, ['ls-files', '--', relative]);
   if (tracked.status !== 0 || tracked.stdout) throw new Error('Project profile files are tracked by Git. Remove them from the index before opening this profile.');
   const ignored = () => {

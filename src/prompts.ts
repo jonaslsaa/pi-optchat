@@ -6,7 +6,7 @@ import type { WindowTitleOptions } from './window-client.ts';
 // These are Pi's: the main agent, subagents and connected windows. Memory's own are in core/prompts.ts.
 const PI_CHILDREN = `For unattended Pi children, \`-p\` and \`--mode rpc\` skip interactive pickers but still load OptChat.
 Use \`pi --no-optchat ...\` for an independent child.
-Otherwise, launch in the Git worktree whose project profile the child should use (shared across subdirectories), or pass \`--optchat-profile <name>\` for a global profile.
+Otherwise, launch in the trusted Git worktree whose project profile the child should use (shared across subdirectories), or pass \`--optchat-profile <name>\` for a global profile.
 By default a child joins a busy profile in a separate conversation, reads shared memory and sends a handoff to the owner, who alone writes memory.
 A joined \`-p\` task runs as the owner's configured subagent, while RPC runs its connected agent in the child process.`;
 

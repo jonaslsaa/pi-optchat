@@ -35,7 +35,7 @@ To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data 
 2. In the startup picker, choose **+ Create profile** and name it, for example `work`. Inside a Git worktree you can also choose **+ Create project profile**.
 3. Chat normally. The footer shows the active profile.
 
-Run `/optchat profile` to open the picker at any time. Switching starts a fresh session. Resumed sessions restore their original choice, and `/new` keeps the window's choice once its session has a message.
+Run `/optchat profile` to open the picker at any time. Switching starts a fresh session, even if you launched Pi with `--optchat-profile`. Resumed sessions restore their original choice. Once the current session has a message, `/new` keeps the window's choice.
 
 A fresh interactive launch uses `--optchat-profile work` if supplied, then the current worktree's project profile, then `OPTCHAT_PROFILE`, then your saved default. If none applies, Pi opens the picker, even if you have only one global profile.
 
@@ -57,9 +57,11 @@ See [headless and RPC runs](docs/connected-windows.md#headless-and-rpc-runs) for
 
 ### Project profiles
 
-Inside a Git worktree, `/optchat profile` offers **+ Create project profile**. It creates memory in `.pi/optchat/` at the worktree root and switches to it in a fresh session. The footer uses the worktree directory's name. The picker adds **(this project)** to distinguish it from a same-named global profile.
+Inside a Git worktree trusted by Pi, `/optchat profile` offers **+ Create project profile**. It creates memory in `.pi/optchat/` at the worktree root and switches to it in a fresh session. The footer uses the worktree directory's name. The picker adds **(this project)** to distinguish it from a same-named global profile.
 
-A fresh launch anywhere in that worktree automatically opens its existing project profile. Ordinary subdirectories share the same memory. Nested repositories and linked worktrees each have their own. Discovery never creates a profile. Project profiles cannot be saved as global defaults, and project defaults from earlier builds are ignored.
+A fresh launch anywhere in a trusted worktree automatically opens its existing project profile. Ordinary subdirectories share the same memory. Nested repositories and linked worktrees each have their own. Discovery never creates a profile. Project profiles cannot be saved as global defaults, and project defaults from earlier builds are ignored.
+
+When Pi disables project-local files (for example with `--no-approve`), OptChat skips project discovery and creation. Resuming a session already bound to a project reports an error in that mode.
 
 You can switch to a global profile or **none** for a session. The next fresh launch in the project loads its project profile again. A resumed project session keeps its original directory even when launched elsewhere. If its profile is busy and the session already has messages, use `/optchat profile` to start another session. Missing or invalid project data raises an error.
 

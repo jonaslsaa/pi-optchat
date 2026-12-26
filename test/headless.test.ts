@@ -2,6 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
+import { Type } from 'typebox';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
@@ -102,6 +103,21 @@ test('plain Pi keeps native tools and hides explicitly enabled OptChat tools, in
   } finally { await pi.close(); }
 });
 
+test('plain Pi leaves another extension’s search tool active when that extension registered it first', async () => {
+  const pi = await headless('rpc', { tools: ['search', 'zoom'], earlier: ext => {
+    // Pi gives this command its unsuffixed name and disambiguates ours as optchat:2.
+    ext.registerCommand('optchat', { description: 'Earlier extension', handler: async () => {} });
+    ext.registerTool({ name: 'search', label: 'Find files', description: 'Find files', parameters: Type.Object({}),
+      execute: async () => ({ content: [], details: {} }) });
+  } });
+  try {
+    assert.deepEqual(pi.session.getActiveToolNames(), ['search']);
+    await pi.ask('Which tools are available?');
+    assert.deepEqual(getCurrentTools(JSON.parse(pi.sent[0])).map(tool => tool.name), ['search']);
+    assert.deepEqual(pi.errors, []);
+  } finally { await pi.close(); }
+});
+
 test('--optchat-profile still opens that profile headlessly', async () => {
   const pi = await headless('print', { flag: 'work' });
   try {
@@ -112,30 +128,42 @@ test('--optchat-profile still opens that profile headlessly', async () => {
   } finally { await pi.close(); }
 });
 
-for (const mode of ['print', 'rpc'] as const) for (const flag of [undefined, 'work'])
+for (const [mode, role] of [['print', 'plain'], ['rpc', 'plain'], ['print', 'owner'], ['rpc', 'owner'], ['rpc', 'window']] as const)
   for (const api of ['anthropic-messages', 'openai-completions'] as const)
-    test(`${mode} ${api} caching is managed only with an active OptChat profile (${flag ?? 'plain Pi'})`, async () => {
-      const pi = await headless(mode, { flag, api });
+    test(`${mode} ${api} caching follows the session's role (${role})`, async t => {
+      if (role === 'window') {
+        const owner = await headless('rpc', { flag: 'work' });
+        t.after(owner.close);
+        assert.deepEqual(owner.errors, []);
+      }
+      const pi = await headless(mode, { api, flag: role === 'plain' ? undefined : 'work', connect: role === 'window' ? 'join' : undefined });
       try {
+        assert.deepEqual(pi.errors, []);
         const runner = pi.session.extensionRunner;
         const warming = await runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action: 'warm',
           warmCost: 0.01, missCost: 0.1, continuationProbability: 0.5 });
-        // A pasted OptChat view is ordinary input in plain Pi, even though it matches OptChat's cache format.
+        // A user can paste a view into plain Pi. Keep Pi's original blocks and one-hour TTLs in that case.
+        const prefix = '<chat>\n0+1|user: Earlier request\n1+1|talk: Earlier answer\n2+1|user: Continue\n';
+        const native = { type: 'ephemeral', ttl: '1h' };
         const payload = {
-          system: [{ type: 'text', text: 'Instructions', cache_control: { type: 'ephemeral', ttl: '1h' } }],
-          messages: [{ role: 'user', content: [{ type: 'text', text: '<chat>\n0+1|user: Earlier request\n1+1|talk: Earlier answer\n2+1|user: Continue\n</chat>',
-            cache_control: { type: 'ephemeral', ttl: '1h' } }] }],
+          system: [{ type: 'text', text: 'Instructions', cache_control: native }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: prefix + '</chat>', cache_control: native }] }],
         };
-        const original = structuredClone(payload), output = await runner.emitBeforeProviderRequest(payload);
-        if (flag && api === 'anthropic-messages') {
-          assert.notDeepEqual(output, original, 'an active profile still applies OptChat cache marks');
-          assert.equal('cache_control' in payload.system[0], false);
-          assert.ok(payload.messages[0].content.length > 1, 'the memory view is split into cache blocks');
-        } else assert.deepEqual(output, original, 'native cache marks, TTLs and blocks stay intact');
-        assert.equal(warming, flag ? 'stop' : 'warm', 'plain Pi keeps its own warming decision');
+        const output = await runner.emitBeforeProviderRequest(structuredClone(payload));
+        if (role !== 'plain' && api === 'anthropic-messages') {
+          assert.deepEqual(output, {
+            system: [{ type: 'text', text: 'Instructions' }],
+            messages: [{ role: 'user', content: [
+              { type: 'text', text: prefix, cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: '</chat>', cache_control: { type: 'ephemeral' } },
+            ] }],
+          }, 'OptChat marks the last whole view block and the end of the request');
+        } else assert.deepEqual(output, payload, 'native cache marks, TTLs and blocks stay intact');
+        assert.equal(warming, role === 'plain' ? 'warm' : 'stop', 'only OptChat sessions stop warming');
         assert.deepEqual(pi.errors, []);
       } finally { await pi.close(); }
     });
+
 test('Pi compaction runs without an OptChat profile and remains blocked with an active profile', async () => {
   for (const mode of ['print', 'rpc'] as const) for (const flag of [undefined, 'work']) {
     const pi = await headless(mode, { flag });

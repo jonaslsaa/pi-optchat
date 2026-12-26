@@ -344,3 +344,17 @@ test('an unavailable saved default opens the picker and invalid choices preserve
   assert.throws(() => saveDefaultProfile('missing'), /No profile/);
   assert.equal(readDefaultProfile(), 'removed-profile', 'a failed selection does not replace the preference');
 }));
+
+test('startup warns once about a malformed preference and the picker can repair it', () => withHome('oc-default-', async (dir, sessions) => {
+  createProfile('work');
+  writeFileSync(join(process.env.OPTCHAT_HOME!, 'default-profile'), 'not a profile\n');
+  const warnings: string[] = [], picks = ['D:work', 'none'];
+  const opened = await start(dir, {
+    notify: (text, type) => { if (type === 'warning') warnings.push(text); },
+    select: async () => picks.shift(),
+  }); sessions.push(opened.session);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Could not read the default profile/);
+  assert.equal(readDefaultProfile(), 'work');
+  assert.deepEqual(opened.titles, []);
+}));
