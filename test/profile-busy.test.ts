@@ -5,10 +5,10 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFi
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext, type SessionStartEvent, type TerminalInputHandler } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext, type SessionStartEvent, type TerminalInputHandler, type Theme } from '@earendil-works/pi-coding-agent';
+import { Editor, visibleWidth, type Component, type TUI } from '@earendil-works/pi-tui';
 import optchat from '../src/index.ts';
 import { Memory } from '../src/memory.ts';
-import { ProfileHint } from '../src/profile-hint.ts';
 import { checkSocketPath, createProfile, isWindows, loadConfig, lockProfile, profilePath, profileSocket, saveConfig, SOCKET_PATH_LIMIT } from '../src/profiles.ts';
 import { removeDir } from './support.ts';
 
@@ -231,47 +231,36 @@ test('a second writer that got past the lock is refused on its next turn, with t
   finally { await reopened.close(); removeDir(dir); }
 });
 
-function hintUI(draft = '') {
+function hintUI(draft = '', custom = false) {
   const listeners = new Set<TerminalInputHandler>();
-  let footer = '', widget = '';
+  const tui = { requestRender() {} } as TUI, theme = { fg: (_tone: string, text: string) => text } as Theme;
+  const editor = new Editor(tui, { borderColor: t => t, selectList: { selectedPrefix: t => t, selectedText: t => t, description: t => t, scrollInfo: t => t, noMatch: t => t } });
+  editor.setText(draft);
+  let footer = '', bar: (Component & { dispose?(): void }) | undefined;
   const ui = {
-    getEditorText: () => draft,
+    getEditorText: () => editor.getExpandedText(),
+    getEditorComponent: () => custom ? () => editor : undefined,
+    setEditorComponent: () => assert.ok(!custom, 'an existing editor must keep its input rules'),
     onTerminalInput: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     setStatus: (key, text) => { if (key === 'optchat') footer = text ?? ''; },
     setWidget: (key, content, options) => {
-      if (key !== 'optchat-profile-hint') return;
+      if (key !== 'optchat-agents') return;
       if (content) assert.equal(options?.placement, 'belowEditor');
-      widget = Array.isArray(content) ? content.join(' ') : '';
+      bar?.dispose?.();
+      bar = typeof content === 'function' ? content(tui, theme) : undefined;
     },
   } satisfies Partial<ExtensionUIContext>;
-  return { ui, listeners, get footer() { return footer; }, get widget() { return widget; },
-    visible: () => (footer + widget).includes('/optchat profile') };
+  const render = (width = 120) => bar?.render(width) ?? [];
+  const input = (data: string, toEditor = true) => {
+    // Pi notifies raw listeners before dispatch to the focused component.
+    for (const listener of listeners) assert.equal(listener(data), undefined, 'input passes through unchanged');
+    if (toEditor) editor.handleInput(data);
+  };
+  return { ui, listeners, input, render, get footer() { return footer; },
+    visible: () => render().join(' ').includes('/optchat profile') };
 }
 
-test('the hint moves below the editor when it would truncate handoff counts or import notices', () => {
-  const hint = new ProfileHint(), view = hintUI();
-  const label = 'OptChat: work', counts = ' · 0 messages · 0 pending · 0 agents';
-  const inline = label + ' · to switch: /optchat profile' + counts;
-  const redraw = () => {};
-  hint.start(view.ui, 'narrow', redraw);
-  try {
-    assert.ok(process.stdout.listeners('resize').includes(redraw));
-    assert.equal(hint.format(label, counts, 80), inline);
-    for (const note of [' · 2 handing off', ' · import paused: /optchat import']) {
-      assert.equal(hint.format(label, counts + note, 80), label + counts + note);
-      assert.match(view.widget, /\/optchat profile/);
-      assert.equal(hint.format(label, counts + note, 120), inline + note);
-      assert.equal(view.widget, '');
-    }
-    assert.equal(hint.format(label, counts, 60), label + counts);
-    for (const listener of view.listeners) listener('a');
-    assert.ok(!process.stdout.listeners('resize').includes(redraw));
-    assert.equal(view.widget, '');
-    assert.equal(hint.format(label, counts, 120), label + counts);
-  } finally { hint.dispose(); }
-});
-
-test('the footer hint works inside and outside Git, passes input through, and stays dismissed without covering a draft', async () => {
+test('the profile hint works inside and outside Git, passes input through, and stays dismissed without covering a draft', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oc-hint-')), oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = join(dir, 'home');
   try {
@@ -279,8 +268,9 @@ test('the footer hint works inside and outside Git, passes input through, and st
     for (const repository of [true, false]) {
       const cwd = mkdtempSync(join(dir, 'run-'));
       if (repository) execFileSync('git', ['init', '-q', cwd]);
-      for (const [draft, input] of [
-        ['', 'a'], ['', '\x1b[200~hello\x1b[201~'], ['', '\x1b[233;1u'], ['', '\x1b[233u'], ['', '\x1b[27;2;233~'], ['existing draft', 'a'],
+      for (const [draft, input, expected] of [
+        ['', 'a', 'a'], ['', '\x1b[200~hello\x1b[201~', 'hello'], ['', '\x1b[233;1u', 'é'], ['', '\x1b[233u', 'é'],
+        ['', '\x1b[27;2;233~', 'é'], ['', '\x1b[27;1;57344~', '\uE000'], ['existing draft', 'a', 'existing draft'],
       ]) {
         const view = hintUI(draft);
         const { session } = await start(cwd, view.ui, 'personal');
@@ -288,11 +278,12 @@ test('the footer hint works inside and outside Git, passes input through, and st
           assert.equal(view.visible(), !draft);
           assert.match(view.footer, /^OptChat: personal/);
           assert.equal(view.listeners.size, draft ? 0 : 1);
-          for (const listener of view.listeners) {
-            for (const event of ['\x1b[I', '\x1b[B', '\r', '\x1b[27;5;233~', '\x1b[97;1:3u']) assert.equal(listener(event), undefined);
-            assert.ok(view.visible(), 'focus, navigation and key releases leave the hint visible');
-            assert.equal(listener(input), undefined, 'the editor receives the original input');
+          if (!draft) {
+            for (const event of ['\x1b[I', '\x1b[B', '\r', '\x1b[27;5;233~', '\x1b[97;1:3u', 'm', 'd']) view.input(event, false);
+            assert.ok(view.visible(), 'focus, navigation, releases and inspector shortcuts leave the editor unchanged');
+            view.input(input);
           }
+          assert.equal(view.ui.getEditorText(), expected);
           assert.ok(!view.visible());
           assert.equal(view.listeners.size, 0, 'no observer remains after dismissal');
           await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), ...view.ui }, mode: 'tui' });
@@ -317,8 +308,29 @@ async function withHome(prefix: string, body: (dir: string, sessions: Session[])
   }
 }
 
+test('the hint fits the navigation bar without taking room from other footer statuses', () => withHome('oc-hint-', async (dir, sessions) => {
+  createProfile('work');
+  const view = hintUI('', true);
+  const { session } = await start(dir, view.ui, 'work');
+  sessions.push(session);
+  const status = 'OptChat: work · 0 messages · 0 pending · 0 agents';
+  assert.equal(view.footer, status);
+  assert.match(view.render(120)[0], /work · to switch: \/optchat profile +f6 inspect/);
+  const [bar, extra] = view.render(80);
+  assert.match(bar, /Activity +f6 inspect/);
+  assert.match(extra, /work · to switch: \/optchat profile/);
+  assert.equal(view.render(16)[1], '/optchat profile');
+  assert.equal(view.render(8).slice(1).join(' '), '/optchat profile');
+  for (const width of [7, 8, 10, 16, 40, 80, 120]) assert.ok(view.render(width).every(line => visibleWidth(line) <= width));
+  view.input('\x1b[200~hello\x1b[201~');
+  view.input('\r'); // A paste and submit can arrive before the first redraw.
+  assert.deepEqual(view.render(80), [bar]);
+  assert.equal(view.listeners.size, 0);
+  assert.equal(view.footer, status);
+}));
+
 test('the profile hint starts after the picker closes and stops on shutdown even without typing', async () => {
-  const view = hintUI(), before = process.stdout.listenerCount('resize');
+  const view = hintUI();
   await withHome('oc-picker-', async (dir, sessions) => {
     createProfile('work'); createProfile('personal');
     const { session, errors } = await start(dir, { ...view.ui, select: async () => {
@@ -332,8 +344,7 @@ test('the profile hint starts after the picker closes and stops on shutdown even
     assert.equal(view.listeners.size, 1);
   });
   assert.equal(view.listeners.size, 0);
-  assert.equal(process.stdout.listenerCount('resize'), before);
-  assert.equal(view.widget, '');
+  assert.deepEqual(view.render(), []);
 });
 
 test('the reminder stays dismissed when returning to a session after opening another one', () => withHome('oc-resume-', async (dir, sessions) => {
@@ -342,7 +353,7 @@ test('the reminder stays dismissed when returning to a session after opening ano
   const a = await start(dir, first.ui, 'work', true);
   try {
     assert.ok(first.visible());
-    for (const listener of first.listeners) listener('a');
+    first.input('a');
     assert.ok(!first.visible());
   } finally { await a.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'new' }); a.session.dispose(); }
 

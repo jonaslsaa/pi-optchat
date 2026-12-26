@@ -39,7 +39,6 @@ import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
 import { inspectorShortcut, mountNavigation } from './navigation.ts';
-import { ProfileHint } from './profile-hint.ts';
 import { createWindowTitler } from './window-title.ts';
 import { joinHeadless, serveWindows } from './window-bridge.ts';
 import { listAttachableAgents, type ImportAction } from './window-client.ts';
@@ -126,7 +125,6 @@ export default function optchat(pi: ExtensionAPI) {
   let unmountNavigation: (() => void) | undefined;
   let inspectorController: AbortController | undefined;
   const shortcut = inspectorShortcut();
-  const profileHint = new ProfileHint();
   const title = new TabTitle();
   let working = false;
   let untitle: (() => void) | undefined;
@@ -205,9 +203,7 @@ export default function optchat(pi: ExtensionAPI) {
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
     catch { note = ' · import journal invalid'; }
     const handingOff = [...a.children.history.records.values()].filter(isHandingOff).length;
-    const label = `OptChat: ${a.name}`;
-    const details = ` · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`;
-    ctx.ui.setStatus('optchat', profileHint.format(label, details));
+    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`);
   };
   const flush = () => {
     if (!active) return;
@@ -233,7 +229,6 @@ export default function optchat(pi: ExtensionAPI) {
     if (report && !stopping) sendReport(reports, report);
   };
   const stop = async () => {
-    profileHint.dispose();
     const satellite = worker; worker = undefined; await satellite?.close();
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     const window = rpcWindow; rpcWindow = undefined; await window?.close();
@@ -322,10 +317,7 @@ export default function optchat(pi: ExtensionAPI) {
       active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
-      if (ctx.mode === 'tui') {
-        unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
-        profileHint.start(ctx.ui, sessionId, () => status(ctx));
-      }
+      if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, name, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {
         configure: patch => configure(ctx, patch),
@@ -354,7 +346,6 @@ export default function optchat(pi: ExtensionAPI) {
       untitle?.(); untitle = undefined; title.clear();
       unstatus?.(); unstatus = undefined;
       if (active && active.memory === openingMemory) {
-        profileHint.dispose();
         unmountNavigation?.(); unmountNavigation = undefined;
         await active.children.close(); active = undefined;
       }

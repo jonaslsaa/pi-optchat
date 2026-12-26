@@ -57,7 +57,7 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 
 ## Commands
 
-When a profile opens with an empty editor, the terminal shows `/optchat profile` beside the profile name. If the OptChat status would be too wide, the hint appears below the editor. Typing or pasting dismisses the hint for that session, even if you switch away and resume it in the same Pi process.
+When a profile opens with an empty editor, the bar below it shows `/optchat profile` and the profile name if space permits. Typing or pasting dismisses the hint for that session, even if you switch away and resume it in the same Pi process.
 
 | Command | Action |
 | --- | --- |
