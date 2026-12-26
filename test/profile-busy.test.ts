@@ -1,10 +1,12 @@
 import { after, test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext, type SessionStartEvent, type TerminalInputHandler, type Theme } from '@earendil-works/pi-coding-agent';
+import { Editor, visibleWidth, type Component, type TUI } from '@earendil-works/pi-tui';
 import optchat from '../src/index.ts';
 import { Memory } from '../src/memory.ts';
 import { checkSocketPath, createProfile, isWindows, loadConfig, lockProfile, profilePath, profileSocket, saveConfig, SOCKET_PATH_LIMIT } from '../src/profiles.ts';
@@ -14,7 +16,7 @@ const agentDir = process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'o
 after(() => removeDir(agentDir));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent) {
+async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent, options: { sessionFile?: string } = {}) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
@@ -26,7 +28,7 @@ async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: strin
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
-  const manager = SessionManager.create(dir, join(dir, 'sessions'));
+  const manager = options.sessionFile ? SessionManager.open(options.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
   if (bound) manager.appendCustomEntry('optchat.profile', { name: bound });
   if (talked) manager.appendMessage({ role: 'user', content: 'earlier turn', timestamp: Date.now() });
   const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
@@ -229,6 +231,69 @@ test('a second writer that got past the lock is refused on its next turn, with t
   finally { await reopened.close(); removeDir(dir); }
 });
 
+function hintUI(draft = '', custom = false) {
+  const listeners = new Set<TerminalInputHandler>();
+  const tui = { requestRender() {} } as TUI, theme = { fg: (_tone: string, text: string) => text } as Theme;
+  const editor = new Editor(tui, { borderColor: t => t, selectList: { selectedPrefix: t => t, selectedText: t => t, description: t => t, scrollInfo: t => t, noMatch: t => t } });
+  editor.setText(draft);
+  let footer = '', bar: (Component & { dispose?(): void }) | undefined;
+  const ui = {
+    getEditorText: () => editor.getExpandedText(),
+    getEditorComponent: () => custom ? () => editor : undefined,
+    setEditorComponent: () => assert.ok(!custom, 'an existing editor must keep its input rules'),
+    onTerminalInput: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    setStatus: (key, text) => { if (key === 'optchat') footer = text ?? ''; },
+    setWidget: (key, content, options) => {
+      if (key !== 'optchat-agents') return;
+      if (content) assert.equal(options?.placement, 'belowEditor');
+      bar?.dispose?.();
+      bar = typeof content === 'function' ? content(tui, theme) : undefined;
+    },
+  } satisfies Partial<ExtensionUIContext>;
+  const render = (width = 120) => bar?.render(width) ?? [];
+  const input = (data: string, toEditor = true) => {
+    // Pi notifies raw listeners before dispatch to the focused component.
+    for (const listener of listeners) assert.equal(listener(data), undefined, 'input passes through unchanged');
+    if (toEditor) editor.handleInput(data);
+  };
+  return { ui, listeners, input, render, get footer() { return footer; },
+    visible: () => render().join(' ').includes('/optchat profile') };
+}
+
+test('the profile hint works inside and outside Git, passes input through, and stays dismissed without covering a draft', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-hint-')), oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = join(dir, 'home');
+  try {
+    createProfile('personal');
+    for (const repository of [true, false]) {
+      const cwd = mkdtempSync(join(dir, 'run-'));
+      if (repository) execFileSync('git', ['init', '-q', cwd]);
+      for (const [draft, input, expected] of [
+        ['', 'a', 'a'], ['', '\x1b[200~hello\x1b[201~', 'hello'], ['', '\x1b[233;1u', 'é'], ['', '\x1b[233u', 'é'],
+        ['', '\x1b[27;2;233~', 'é'], ['', '\x1b[27;1;57344~', '\uE000'], ['existing draft', 'a', 'existing draft'],
+      ]) {
+        const view = hintUI(draft);
+        const { session } = await start(cwd, view.ui, 'personal');
+        try {
+          assert.equal(view.visible(), !draft);
+          assert.match(view.footer, /^OptChat: personal/);
+          assert.equal(view.listeners.size, draft ? 0 : 1);
+          if (!draft) {
+            for (const event of ['\x1b[I', '\x1b[B', '\r', '\x1b[27;5;233~', '\x1b[97;1:3u', 'm', 'd']) view.input(event, false);
+            assert.ok(view.visible(), 'focus, navigation, releases and inspector shortcuts leave the editor unchanged');
+            view.input(input);
+          }
+          assert.equal(view.ui.getEditorText(), expected);
+          assert.ok(!view.visible());
+          assert.equal(view.listeners.size, 0, 'no observer remains after dismissal');
+          await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), ...view.ui }, mode: 'tui' });
+          assert.ok(!view.visible(), 'rebinding the same session does not rearm it');
+        } finally { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
+      }
+    }
+  } finally { if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome; removeDir(dir); }
+});
+
 // #238: an unbound session skips the picker when the choice is clear.
 const noPicker: Partial<ExtensionUIContext> = { select: async title => assert.fail(`picker shown: ${title}`) };
 async function withHome(prefix: string, body: (dir: string, sessions: Session[]) => Promise<void>) {
@@ -242,6 +307,71 @@ async function withHome(prefix: string, body: (dir: string, sessions: Session[])
     removeDir(dir);
   }
 }
+
+test('the hint fits the navigation bar without taking room from other footer statuses', () => withHome('oc-hint-', async (dir, sessions) => {
+  createProfile('work');
+  const view = hintUI('', true);
+  const { session } = await start(dir, view.ui, 'work');
+  sessions.push(session);
+  const status = 'OptChat: work · 0 messages · 0 pending · 0 agents';
+  assert.equal(view.footer, status);
+  assert.match(view.render(120)[0], /work · to switch: \/optchat profile +f6 inspect/);
+  const [bar, extra] = view.render(80);
+  assert.match(bar, /Activity +f6 inspect/);
+  assert.match(extra, /work · to switch: \/optchat profile/);
+  assert.equal(view.render(16)[1], '/optchat profile');
+  assert.equal(view.render(8).slice(1).join(' '), '/optchat profile');
+  for (const width of [7, 8, 10, 16, 40, 80, 120]) assert.ok(view.render(width).every(line => visibleWidth(line) <= width));
+  view.input('\x1b[200~hello\x1b[201~');
+  view.input('\r'); // A paste and submit can arrive before the first redraw.
+  assert.deepEqual(view.render(80), [bar]);
+  assert.equal(view.listeners.size, 0);
+  assert.equal(view.footer, status);
+}));
+
+test('the profile hint starts after the picker closes and stops on shutdown even without typing', async () => {
+  const view = hintUI();
+  await withHome('oc-picker-', async (dir, sessions) => {
+    createProfile('work'); createProfile('personal');
+    const { session, errors } = await start(dir, { ...view.ui, select: async () => {
+      assert.equal(view.listeners.size, 0, 'choosing a profile cannot dismiss the hint');
+      return 'work';
+    } });
+    sessions.push(session);
+    assert.deepEqual(errors, []);
+    assert.match(view.footer, /^OptChat: work/);
+    assert.ok(view.visible());
+    assert.equal(view.listeners.size, 1);
+  });
+  assert.equal(view.listeners.size, 0);
+  assert.deepEqual(view.render(), []);
+});
+
+for (const draft of ['', 'existing draft']) test(`the hint stays hidden on resume after ${draft ? 'opening with a draft' : 'typing'}`, () => withHome('oc-resume-', async (dir, sessions) => {
+  createProfile('work');
+  const first = hintUI(draft), second = hintUI(), resumed = hintUI();
+  const a = await start(dir, first.ui, 'work', true);
+  try {
+    assert.equal(first.visible(), !draft);
+    if (!draft) first.input('a');
+    assert.ok(!first.visible());
+    first.input('\r');
+    assert.equal(first.ui.getEditorText(), '');
+    assert.ok(!first.visible());
+  } finally { await a.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'new' }); a.session.dispose(); }
+
+  const b = await start(dir, second.ui, 'work');
+  try { assert.ok(second.visible(), 'a new session has its own hint'); }
+  finally { await b.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'resume' }); b.session.dispose(); }
+
+  const copy = await start(dir, resumed.ui, undefined, false, { type: 'session_start', reason: 'resume' }, { sessionFile: a.manager.getSessionFile() });
+  sessions.push(copy.session);
+  assert.deepEqual(copy.errors, []);
+  assert.equal(copy.manager.getSessionId(), a.manager.getSessionId());
+  assert.match(resumed.footer, /^OptChat: work/);
+  assert.ok(!resumed.visible());
+  assert.equal(resumed.listeners.size, 0);
+}));
 
 test('a lone profile opens without the picker', () => withHome('optchat-solo-', async (dir, sessions) => {
   createProfile('solo');
