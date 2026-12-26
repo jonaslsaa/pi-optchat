@@ -1,9 +1,9 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { checkpoint } from '../src/checkpoint.ts';
 import { removeDir } from './support.ts';
 
@@ -57,6 +57,20 @@ for (const routing of ['application symlink', 'external symlink', 'gitfile', 'fi
     assert.deepEqual([snapshot(cwd), snapshot(outside)], before, 'contents, index, refs and objects stay unchanged');
   });
 
+for (const name of ['info', 'refs/heads', 'objects', 'logs/refs/heads']) test(`checkpoint refuses redirected .git/${name} before any write`, async () => {
+  const cwd = application(), outside = application(), dir = profile(cwd);
+  git(dir, 'init', '-q', '-b', 'main');
+  const redirected = join(dir, '.git', name), target = join(outside, '.git', name);
+  rmSync(redirected, { force: true, recursive: true });
+  mkdirSync(dirname(redirected), { recursive: true });
+  symlinkSync(target, redirected, process.platform === 'win32' ? 'junction' : 'dir');
+  const lock = join(outside, '.git', 'refs', 'heads', 'main.lock');
+  writeFileSync(lock, 'unrelated lock'); utimesSync(lock, 1, 1);
+  const before = [snapshot(cwd), snapshot(outside)];
+  await assert.rejects(checkpoint(dir), /Invalid checkpoint repository/);
+  assert.deepEqual([snapshot(cwd), snapshot(outside)], before, 'even an old lock in another repository is left alone');
+});
+
 for (const alias of [false, true]) test(`a nested profile gets its own checkpoint repository and resumes it (directory alias ${alias})`, async () => {
   const cwd = application(), before = snapshot(join(cwd, '.git')), physical = profile(cwd), dir = alias ? join(sandbox(), 'alias') : physical;
   if (alias) symlinkSync(physical, dir, process.platform === 'win32' ? 'junction' : 'dir');
@@ -95,6 +109,7 @@ for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_
       Object.assign(process.env, overrides);
       await checkpoint(dir);
       appendFileSync(join(dir, 'notes.txt'), '\nsecond checkpoint'); await checkpoint(dir);
+      for (const [key, value] of Object.entries(overrides)) assert.equal(process.env[key], value, `keep the caller's ${key}`);
     } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
     assert.equal(realpathSync.native(git(dir, 'rev-parse', '--show-toplevel').trim()), realpathSync.native(dir));
     assert.equal(git(dir, 'rev-list', '--count', 'HEAD').trim(), '2');

@@ -1,6 +1,6 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
@@ -19,29 +19,40 @@ function checkpointEnvironment() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
 }
 
-function validateCheckpointRepository(directory: string, env: NodeJS.ProcessEnv) {
-  const metadata = join(directory, '.git'), entry = lstatSync(metadata, { throwIfNoEntry: false });
-  if (!entry) return;
+async function validateCheckpointRepository(directory: string, env: NodeJS.ProcessEnv) {
+  const metadata = join(directory, '.git');
   const invalid = (reason: string) => new Error(`Invalid checkpoint repository at ${metadata}: ${reason}`);
-  if (!entry.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
-  const probe = spawnSync('git', ['-C', directory, 'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir', '--show-toplevel', '--is-bare-repository'], { encoding: 'utf8', env });
-  if (probe.status !== 0) throw invalid(probe.error?.message ?? probe.stderr.trim());
+  if (!lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
+  // Let Git report its configured worktree before pinning the writes to this profile.
+  const probe = await exec('git', ['-C', directory, '--git-dir=.git', 'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir', '--show-toplevel', '--is-bare-repository'], { env })
+    .catch(error => { throw invalid(error.message); });
   const paths = probe.stdout.split('\n');
   if (paths.length !== 5 || paths[3] !== 'false' || paths[4] !== '') throw invalid('Expected a non-bare profile-local repository.');
   // Windows can name the same directory with different casing or an 8.3 alias (RUNNER~1). Normalize both sides natively.
   const expected = [metadata, metadata, directory].map(path => realpathSync.native(path));
   if (!paths.slice(0, 3).every((path, index) => realpathSync.native(path) === expected[index]))
     throw invalid('Git directory, common directory and worktree must match the selected profile.');
+  // Git reports a local .git even when a nested link sends locks, excludes, objects or refs elsewhere.
+  // Check write destinations, skipping the contents of the loose object buckets on every turn.
+  const pending = [metadata];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) throw invalid(`Linked Git metadata: ${join(dir, entry.name)}`);
+      if (!entry.isDirectory()) continue;
+      if (dir === metadata && !['info', 'objects', 'refs', 'logs', 'reftable'].includes(entry.name.toLowerCase())) continue;
+      if (dir === join(metadata, 'objects') && /^[0-9a-f]{2}$/i.test(entry.name)) continue;
+      pending.push(join(dir, entry.name));
+    }
+  }
 }
 
 export async function checkpoint(directory: string) {
   const env = checkpointEnvironment();
-  const git = (args: string[]) => exec('git', ['-C', directory, ...args], { maxBuffer: 1_000_000, env });
-  validateCheckpointRepository(directory, env);
-  if (!existsSync(join(directory, '.git'))) {
-    await git(['init', '-q', '-b', 'main']);
-    validateCheckpointRepository(directory, env);
-  }
+  // Never fall back to a surrounding worktree, even if the repository disappears between commands.
+  const git = (args: string[]) => exec('git', ['-C', directory, '--git-dir=.git', '--work-tree=.', ...args], { maxBuffer: 1_000_000, env });
+  if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await git(['init', '-q', '-b', 'main']);
+  await validateCheckpointRepository(directory, env);
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';
