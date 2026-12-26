@@ -283,6 +283,41 @@ for (const source of ['GIT_TEMPLATE_DIR', 'init.templateDir', 'user template'] a
     assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first\ncheckpoint\n');
   });
 
+test('checkpoint preserves a launcher’s line-ending conversion guard and target EOL', async () => {
+  const dir = profile(application()), contents = 'first\r\ncheckpoint\r\n';
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  git(dir, 'config', 'core.eol', 'crlf');
+  writeFileSync(join(dir, '.gitattributes'), 'notes.txt text\n');
+  writeFileSync(join(dir, 'notes.txt'), contents);
+  await withEnvironment({ LC_ALL: 'C', GIT_CONFIG_PARAMETERS: "'core.eol=lf' 'core.safecrlf=true'" },
+    () => assert.rejects(checkpoint(dir), /CRLF would be replaced by LF in notes\.txt/));
+  assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
+  assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), contents);
+});
+
+test('checkpoint honors a launcher’s automatic conversion to LF', async () => {
+  const dir = profile(application()), contents = 'first\r\ncheckpoint\r\n';
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  writeFileSync(join(dir, 'notes.txt'), contents);
+  await withEnvironment({ GIT_CONFIG_PARAMETERS: "'core.autocrlf=input' 'core.safecrlf=false'" }, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first\ncheckpoint\n');
+  assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), contents);
+});
+
+test('checkpoint respects the launcher’s encoding round-trip check', async () => {
+  const dir = profile(application());
+  git(dir, 'init', '-q', '-b', 'main');
+  writeFileSync(join(dir, '.gitattributes'), '*.utf16 working-tree-encoding=UTF-16\n');
+  // Both byte orders encode the same text. Converting back from UTF-8 cannot reproduce both.
+  writeFileSync(join(dir, 'big.utf16'), Buffer.from([0xfe, 0xff, 0, 65]));
+  writeFileSync(join(dir, 'little.utf16'), Buffer.from([0xff, 0xfe, 65, 0]));
+  await withEnvironment({ LC_ALL: 'C', GIT_CONFIG_PARAMETERS: "'core.checkRoundtripEncoding=UTF-16'" },
+    () => assert.rejects(checkpoint(dir), /from UTF-16 to UTF-8 and back is not the same/));
+  assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
+});
+
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
     const cwd = application(), outside = application(), dir = profile(cwd);

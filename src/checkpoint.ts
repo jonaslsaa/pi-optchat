@@ -75,7 +75,8 @@ function checkpointGit(directory: string) {
   // without passing unrelated config, such as a worktree override, on to add and commit.
   const configure = async () => {
     if (!overridden) return;
-    const values = await config('--get-regexp', '^core\\.(attributesfile|excludesfile)$|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$');
+    const values = await config('--get-regexp', '^core\\.(attributesfile|excludesfile|autocrlf|eol|safecrlf|checkroundtripencoding)$'
+      + '|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$');
     const policy = new Map<string, string>();
     for (const pair of values.split('\0')) if (pair) policy.set(pair.split('\n', 1)[0], pair.replace('\n', '='));
     // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
