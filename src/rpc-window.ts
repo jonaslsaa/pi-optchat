@@ -11,7 +11,7 @@ import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
 import { MemoryReader } from './memory.ts';
 import { defaults, loadConfig, memoryDirectory, readInstructions } from './profiles.ts';
-import { prepareProfile, type ProfileSelection } from './project-profiles.ts';
+import { checkProjectIdentity, prepareProfile, type ProfileSelection } from './project-profiles.ts';
 import { allowSearch, IMPORT_GUIDANCE, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
@@ -159,9 +159,20 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
     show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
+  // A disconnected window must neither follow a replacement at this path nor
+  // recreate a deleted profile by writing to the offline queue.
+  const checkProfile = () => {
+    try { checkProjectIdentity(selection); }
+    catch (error) {
+      connection?.close(); connection = undefined; registered = false; publish();
+      throw error;
+    }
+    return dir;
+  };
   /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
     if (connection) return;
+    checkProfile();
     let opened: Connection | undefined;
     try {
       // Its subagents' reports and messages, which its agent takes as the main agent takes reports.
@@ -202,13 +213,14 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     try {
       await connect();
       if (closed || task === undefined || completed || permanentError) return;
+      if (connection) checkProfile();
       if (connection && !registered) {
         try {
           const withCompleting = !!late;
           owns = (await connection.request('register', JSON.stringify(self())))?.split(' ') ?? [];
           registered = true;
           notifiedCompleting = withCompleting;
-          if (queued) { unqueueWindow(dir, id); queued = false; }
+          if (queued) { unqueueWindow(checkProfile(), id); queued = false; }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/is already ending or ended/.test(message)) {
@@ -220,11 +232,20 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           if (!quiet) ctx.ui.notify(`OptChat could not register this window with the ${owner}: ${message}`, 'warning');
         }
       }
-      if (!registered && !queued && !closed && !permanentError) { queueWindow(dir, self()); queued = true; }
+      if (!registered && !queued && !closed && !permanentError) { queueWindow(checkProfile(), self()); queued = true; }
     } finally { syncing = undefined; publish(); }
   })();
   // An owner that opens or restarts later gets this window too, so its socket can tell it when the window dies.
-  const reconnect = setInterval(() => { if (!connection || task !== undefined && !registered) void register({ quiet: true }); }, RECONNECT_MS);
+  let reconnectError: string | undefined;
+  const reconnect = setInterval(async () => {
+    if (connection && (task === undefined || registered)) return;
+    try { await register({ quiet: true }); reconnectError = undefined; }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!closed && message !== reconnectError) ctx.ui.notify(message, 'error');
+      reconnectError = message;
+    }
+  }, RECONNECT_MS);
   reconnect.unref();
   /** Hands the conversation to the owner, or queues it ended. `handoff`: the handoff the window wrote and any unread guidance/reports; without `text` the owner's compactor writes it. */
   const end = async (reason: FinishReason, handoff?: RemoteHandoff) => {
@@ -248,7 +269,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         connection.close(); return;
       } catch {}
     }
-    queueWindow(dir, { ...self(), reason, ...(text ? { text } : {}), ...(undelivered?.length ? { undelivered } : {}), ...(unread?.length ? { unread } : {}) }); queued = true;
+    queueWindow(checkProfile(), { ...self(), reason, ...(text ? { text } : {}), ...(undelivered?.length ? { undelivered } : {}), ...(unread?.length ? { unread } : {}) }); queued = true;
     connection?.close();
   };
   const syncTools = (search: boolean) => {
@@ -280,12 +301,13 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   };
 
   return {
-    id, profile: selection, workspace, session: ctx.sessionManager.getSessionId(),
+    id, profile: selection, workspace, session: ctx.sessionManager.getSessionId(), checkProfile,
     get completed() { return completed; },
     memory: memory.read,
     /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
     async page(run: string, page: PageRequest, signal?: AbortSignal) {
       signal?.throwIfAborted();
+      checkProfile();
       if (!/^[\w-]+$/.test(run)) return undefined;
       try {
         const info = readRun(dir, run);
@@ -295,7 +317,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (!connection || !registered) throw new Error('No main window is reachable for remote zoom');
       if (!owns.includes('zoom')) throw new Error('Update and restart the main window to zoom remote agents');
       // A short-lived socket lets cancellation abort the owner's lookup without ending this conversation.
-      const lookup = await connectWindow(dir, () => {}, () => {});
+      const lookup = await connectWindow(checkProfile(), () => {}, () => {});
       signal?.addEventListener('abort', lookup.close, { once: true });
       try {
         signal?.throwIfAborted();
@@ -308,6 +330,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     },
     async beforeRun(event: BeforeAgentStartEvent, syncSpawn: ReturnType<typeof registerSpawn>, syncComputer: (local: boolean, machines?: string[]) => string) {
+      checkProfile();
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
       if (persistent && !recorded) { pi.appendEntry(WINDOW_TYPE, { id, task, ...(after !== undefined ? { after } : {}) }); recorded = true; }
       if (!handingOff) {
@@ -368,6 +391,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }
+      checkProfile();
       let text: string | undefined;
       late = [];
       // Wait for an in-flight registration before notifying `completing`, so a reply landing now can't leave the owner writable.
@@ -376,7 +400,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         notifiedCompleting = true;
         await connection.request('completing').catch(() => {});
       } else if (task !== undefined && !registered) {
-        queueWindow(dir, self()); queued = true;
+        queueWindow(checkProfile(), self()); queued = true;
       }
       if (!command.isIdle()) { command.abort(); await command.waitForIdle(); }
       if (closed) return;

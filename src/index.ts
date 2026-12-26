@@ -63,7 +63,7 @@ function boundProfile(entries: readonly FileEntry[]) {
   if (!saved) return undefined;
   const profile = parseProfileBinding(saved.data);
   if (profile === undefined) throw new Error('Invalid OptChat profile binding.');
-  return profile;
+  return { profile, guarded: record(saved.data) && saved.data.name === profileBinding(profile).name };
 }
 const CONNECT_MODES = ['auto', 'join', 'off'] as const;
 /** Print mode routes `process.stdout` to stderr so only the answer reaches stdout; the joined reply goes to fd 1 itself. */
@@ -310,7 +310,7 @@ export default function optchat(pi: ExtensionAPI) {
   // the window's choice, including an explicit switch away from the original launch flag.
   const previousProfile = (event: SessionStartEvent) => {
     if (event.reason !== 'new' || !event.previousSessionFile) return undefined;
-    try { return boundProfile(parseSessionEntries(readFileSync(event.previousSessionFile, 'utf8'))); }
+    try { return boundProfile(parseSessionEntries(readFileSync(event.previousSessionFile, 'utf8')))?.profile; }
     catch (error) { if (!record(error) || error.code !== 'ENOENT') throw error; }
   };
   const defaultProfile = (ctx: ExtensionContext): ProfileChoice | undefined => {
@@ -453,7 +453,11 @@ export default function optchat(pi: ExtensionAPI) {
         });
         return;
       }
-      const bound = boundProfile(entries);
+      const saved = boundProfile(entries), bound = saved?.profile;
+      // Upgrade older project and plain bindings only after a successful selection.
+      const bind = (profile: ProfileChoice) => {
+        if (!saved?.guarded || !sameProfile(bound, profile)) pi.appendEntry(binding, profileBinding(profile));
+      };
       const settled = bound !== undefined && populated;
       // A replacement session can be the result of a deliberate picker choice. The CLI
       // reapplies its flags to that new runtime as well as to a normal resume.
@@ -487,7 +491,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (connectFor(ctx) === 'join' && !profile) { process.exitCode = 1; throw new Error('--optchat-connect join needs a profile: pass --optchat-profile'); }
       for (;;) {
         if (profile == null) {
-          if (profile === null && bound !== null) pi.appendEntry(binding, profileBinding(null));
+          if (profile === null) bind(profile);
           plainPi(ctx); return;
         }
         try { await openOrJoin(profile, ctx); break; }
@@ -525,7 +529,7 @@ export default function optchat(pi: ExtensionAPI) {
           profile = await chooseProfile(ctx);
         }
       }
-      if (!sameProfile(bound, profile)) pi.appendEntry(binding, profileBinding(profile));
+      bind(profile);
     } catch (error) {
       if (active) await stop().catch(() => {});
       if (ctx.mode === 'rpc') status(ctx); // The host learns no profile is open; the TUI keeps its line next to the error.
@@ -575,10 +579,10 @@ export default function optchat(pi: ExtensionAPI) {
     }
     if (rpcWindow) {
       // A prompt after /complete starts the next connected conversation, as new_session would, without the one before in its context.
-      if (rpcWindow.completed) {
-        try { await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace }); }
-        catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
-      }
+      try {
+        rpcWindow.checkProfile();
+        if (rpcWindow.completed) await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace });
+      } catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       if (event.source === 'extension') return { action: 'continue' };
       const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
       return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
@@ -936,7 +940,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (!ctx.isIdle() || active?.children.active) throw new Error('Finish or stop active work before switching profiles.');
       const selected = await chooseProfile(ctx);
       // Escape in a plain session selects none again. Keep its existing conversation.
-      const current = !active && !fault && boundProfile(ctx.sessionManager.getEntries()) === null ? null : active?.profile;
+      const current = !active && !fault && boundProfile(ctx.sessionManager.getEntries())?.profile === null ? null : active?.profile;
       if (selected === undefined || sameProfile(current, selected)) return;
       await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, profileBinding(selected)); } });
       return;

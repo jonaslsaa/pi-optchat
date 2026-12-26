@@ -113,14 +113,17 @@ function protectProjectProfile(profile: ProjectProfile) {
   if (!text.split(/\r?\n/).includes(`/${relative}/`)) appendFileSync(path, `${text && !text.endsWith('\n') ? newline : ''}/${relative}/${newline}`);
   if (!ignored()) throw new Error(`Project .gitignore rules expose ${relative}. Add /${relative}/ to the project .gitignore before opening its profile.`);
 }
+/** A window may outlive its owner. Recheck the on-disk identity without running Git or changing ignores. */
+export function checkProjectIdentity(profile: ProfileSelection) {
+  if (typeof profile === 'string') return;
+  const current = projectProfileAt(profile);
+  if (!current) throw new Error(`Project profile does not exist: ${profile.dir}`);
+  if (!sameProfile(current, profile)) throw new Error(`This session belongs to a different project profile. Restore the original profile at ${profile.dir}.`);
+}
 /** Validate before opening a profile or connecting to its owner. Picker labels only need resolveProfile. */
 export function prepareProfile(profile: ProfileSelection) {
-  if (typeof profile !== 'string') {
-    const current = projectProfileAt(profile);
-    if (!current) throw new Error(`Project profile does not exist: ${profile.dir}`);
-    if (!sameProfile(current, profile)) throw new Error(`This session belongs to a different project profile. Restore the original profile at ${profile.dir}.`);
-    protectProjectProfile(profile);
-  }
+  checkProjectIdentity(profile);
+  if (typeof profile !== 'string') protectProjectProfile(profile);
   return resolveProfile(profile);
 }
 export function createProjectProfile(cwd: string): ProjectProfile {
