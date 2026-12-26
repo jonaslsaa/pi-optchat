@@ -1,15 +1,16 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
 import { AgentSessionRuntime, createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type CreateAgentSessionRuntimeFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { createProfile, lastProfile, loadConfig, profilePath, profileOwner, saveConfig } from '../src/profiles.ts';
-import { createProjectProfile, discoverProjectProfile, resolveProfile } from '../src/project-profiles.ts';
+import { createProjectProfile, discoverProjectProfile, parseProfileBinding, profileBinding, resolveProfile } from '../src/project-profiles.ts';
 import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { emptyUsage } from '../src/usage.ts';
@@ -103,6 +104,7 @@ for (const alias of [false, true]) test(`discovery is read-only; explicit creati
   assert.equal(discoverProjectProfile(child), undefined);
   assert.ok(!existsSync(join(dir, '.pi')));
   const ref = project(child);
+  assert.equal(readFileSync(join(ref.dir, 'project-id'), 'utf8').trim(), ref.id);
   // Git may expand Windows 8.3 names (RUNNER~1) or directory aliases; compare the actual locations.
   assert.equal(realpathSync.native(ref.dir), realpathSync.native(join(dir, '.pi', 'optchat')));
   assert.deepEqual(discoverProjectProfile(dir), ref);
@@ -122,9 +124,94 @@ test('linked worktrees and nested repositories have independent project memories
   const linked = join(sandbox(), 'linked'); git(dir, 'worktree', 'add', '-q', '-b', 'linked', linked);
   const original = project(dir), other = project(linked);
   assert.notEqual(original.dir, other.dir);
+  assert.notEqual(original.id, other.id);
   assert.deepEqual(discoverProjectProfile(linked), other);
+  assert.equal(git(linked, 'status', '--porcelain'), '');
   const nested = join(dir, 'nested'); mkdirSync(nested); git(nested, 'init', '-q');
   assert.equal(discoverProjectProfile(nested), undefined, 'the outer project never leaks into an inner repository');
+});
+
+test('older readers see a refused global name for project and plain bindings, never an unbound session', () => {
+  const ref = project(repository());
+  for (const choice of [null, ref]) {
+    const binding = profileBinding(choice);
+    // The global-only reader looked for a string name, then used a flag or an implicit default.
+    const saved = typeof binding.name === 'string' ? binding.name : undefined;
+    const selected = saved ?? 'sole-global';
+    assert.ok(selected);
+    assert.throws(() => profilePath(selected), /Profile names/);
+    assert.deepEqual(parseProfileBinding(binding), choice);
+  }
+  assert.deepEqual(profileBinding('work'), { name: 'work' });
+  assert.equal(parseProfileBinding({ kind: 'none' }), null);
+});
+
+test('discovery, creation retries and startup refuse unfinished profiles without changing their files', async () => {
+  const dir = repository(), storage = join(dir, '.pi', 'optchat');
+  mkdirSync(storage, { recursive: true });
+  for (const config of [false, true]) {
+    if (config) writeFileSync(join(storage, 'config.json'), 'keep my file');
+    assert.throws(() => discoverProjectProfile(dir), /Incomplete project profile/);
+    assert.throws(() => createProjectProfile(dir), /Incomplete project profile/);
+    const pi = await start(dir);
+    try {
+      assert.match(pi.errors.join('\n'), /Incomplete project profile/);
+      assert.deepEqual(pi.bindings(), []);
+      await pi.session.prompt('No fallback'); assert.deepEqual(pi.sent, []);
+    } finally { await pi.close(); }
+    assert.deepEqual(readdirSync(storage), config ? ['config.json'] : []);
+    if (config) assert.equal(readFileSync(join(storage, 'config.json'), 'utf8'), 'keep my file');
+  }
+});
+
+test('an original session cannot open or join a replacement at the same path, but can reopen its restored profile', async () => {
+  const dir = repository(), original = project(dir), backup = join(sandbox(), 'backup');
+  const bound = profileBinding(original);
+  renameSync(original.dir, backup);
+  const replacement = project(dir);
+  assert.notEqual(original.id, replacement.id);
+  const refuse = async (mode: 'rpc' | 'print', connect?: string) => {
+    const pi = await start(dir, { bound, mode, connect });
+    try {
+      assert.match(pi.errors.join('\n'), /different project profile/);
+      assert.deepEqual(pi.bindings(), [bound]); assert.equal(pi.role(), undefined);
+      await pi.session.prompt('Do not switch'); assert.deepEqual(pi.sent, []);
+    } finally { await pi.close(); }
+  };
+  await refuse('rpc');
+  assert.equal(await profileOwner(replacement.dir), undefined);
+  const owner = await start(dir);
+  try {
+    assert.deepEqual(owner.bindings(), [profileBinding(replacement)]);
+    await refuse('rpc', 'join'); await refuse('print', 'join');
+    assert.deepEqual(owner.sent, []);
+  } finally { await owner.close(); }
+  renameSync(replacement.dir, join(sandbox(), 'other'));
+  renameSync(backup, original.dir);
+  const restored = await start(dir, { bound });
+  try { assert.deepEqual(restored.errors, []); assert.deepEqual(restored.bindings(), [bound]); }
+  finally { await restored.close(); }
+});
+
+test('path-only sessions still work with unmarked profiles, never with new ones, and an invalid ID is refused', async () => {
+  const dir = repository(), ref = project(dir), id = join(ref.dir, 'project-id');
+  const legacy = { kind: 'project', dir: ref.dir };
+  const refused = await start(dir, { bound: legacy });
+  try { assert.match(refused.errors.join('\n'), /different project profile/); }
+  finally { await refused.close(); }
+  assert.throws(() => parseProfileBinding({ ...legacy, id: 'bad' }), /Invalid project profile binding/);
+  writeFileSync(id, 'bad');
+  assert.throws(() => discoverProjectProfile(dir), /Invalid project profile identity/);
+  unlinkSync(id);
+  const missing = await start(dir, { bound: profileBinding(ref) });
+  try { assert.match(missing.errors.join('\n'), /different project profile/); }
+  finally { await missing.close(); }
+  assert.deepEqual(createProjectProfile(dir), legacy);
+  const pi = await start(dir, { bound: legacy });
+  try {
+    assert.deepEqual(pi.errors, []); assert.deepEqual(pi.bindings(), [legacy]);
+    assert.ok(await profileOwner(ref.dir)); assert.ok(!existsSync(id));
+  } finally { await pi.close(); }
 });
 
 test('tracked profiles and conflicting ignore rules refuse creation before memory is written', () => {
@@ -147,6 +234,9 @@ test('project discovery refuses symlinked storage', { skip: process.platform ===
     assert.throws(() => createProjectProfile(dir), /real directory/);
     assert.deepEqual(readdirSync(outside), []);
   }
+  const dir = repository(), ref = project(dir), id = join(ref.dir, 'project-id'), other = join(sandbox(), 'id');
+  renameSync(id, other); symlinkSync(other, id);
+  assert.throws(() => discoverProjectProfile(dir), /Invalid project profile identity/);
 });
 
 test('an existing project autoloads without a picker in TUI, print, JSON and RPC, independently of OPTCHAT_HOME', async () => {
@@ -157,7 +247,7 @@ test('an existing project autoloads without a picker in TUI, print, JSON and RPC
     const pi = await start(child, { mode });
     try {
       assert.deepEqual(pi.errors, []); assert.deepEqual(pi.picks, []);
-      assert.deepEqual(pi.bindings(), [ref]);
+      assert.deepEqual(pi.bindings(), [profileBinding(ref)]);
       assert.ok(pi.statuses.some(s => s.startsWith(`OptChat: ${resolveProfile(ref).name} ·`)));
       await pi.session.prompt(`remember ${mode}`);
       assert.match(JSON.stringify(pi.sent), /PROJECT-INSTRUCTIONS/);
@@ -180,18 +270,18 @@ test('the picker creates a project and switches between it and a same-named glob
     const before = pi.session.sessionManager.getSessionId();
     await pi.session.prompt('/optchat profile');
     const ref = discoverProjectProfile(dir)!;
-    assert.ok(ref); assert.deepEqual(pi.bindings(), [ref]);
+    assert.ok(ref); assert.deepEqual(pi.bindings(), [profileBinding(ref)]);
     assert.notEqual(pi.session.sessionManager.getSessionId(), before);
     assert.equal(pi.session.sessionManager.getEntries().filter(e => e.type === 'message').length, 0, 'global history is not copied');
     saveConfig(ref.dir, { ...loadConfig(ref.dir), compactor: fixture, subagent: fixture });
     choice = 'example'; await pi.session.prompt('/optchat profile');
     assert.deepEqual(pi.bindings(), [{ name: 'example' }]);
     choice = 'example (this project)'; await pi.session.prompt('/optchat profile');
-    assert.deepEqual(pi.bindings(), [ref]);
+    assert.deepEqual(pi.bindings(), [profileBinding(ref)]);
     assert.equal(lastProfile(), 'example');
   } finally { await pi.close(); saveDefaultProfile(null); }
   const fresh = await start(dir, { mode: 'tui' });
-  try { assert.deepEqual(fresh.bindings(), [discoverProjectProfile(dir)]); assert.deepEqual(fresh.picks, []); }
+  try { assert.deepEqual(fresh.bindings(), [profileBinding(discoverProjectProfile(dir)!)]); assert.deepEqual(fresh.picks, []); }
   finally { await fresh.close(); }
 });
 
@@ -207,7 +297,7 @@ test('saved bindings and the explicit profile flag take precedence; project resu
   finally { await original.close(); }
   const elsewhere = repository(); project(elsewhere);
   const resumed = await start(elsewhere, { manager: SessionManager.open(file!) });
-  try { assert.deepEqual(resumed.bindings(), [ref]); assert.deepEqual(resumed.errors, []); }
+  try { assert.deepEqual(resumed.bindings(), [profileBinding(ref)]); assert.deepEqual(resumed.errors, []); }
   finally { await resumed.close(); }
 });
 
@@ -217,7 +307,7 @@ test('a picker choice after --optchat-profile survives the replacement session a
   const pi = await start(dir, { mode: 'tui', lifecycle: true, flag: 'launched', ui: { select: async () => choices.shift() } });
   try {
     assert.deepEqual(pi.bindings(), [{ name: 'launched' }]);
-    for (const [binding, prompt] of [[ref, 'Project conversation'], [{ kind: 'none' }, 'Plain conversation']] as const) {
+    for (const [binding, prompt] of [[profileBinding(ref), 'Project conversation'], [profileBinding(null), 'Plain conversation']] as const) {
       await pi.session.prompt('/optchat profile');
       assert.deepEqual(pi.bindings(), [binding]);
       assert.doesNotMatch(pi.notes.join('\n'), /cannot resume/);
@@ -281,12 +371,12 @@ test('a busy automatic project opens the picker and Escape keeps plain Pi throug
       const busy = await start(dir, { mode: 'tui', bound, lifecycle: true });
       try {
         assert.equal(busy.picks.length, 1); assert.deepEqual(busy.notes, []);
-        assert.deepEqual(busy.bindings().at(-1), { kind: 'none' });
+        assert.deepEqual(busy.bindings().at(-1), profileBinding(null));
         await busy.session.prompt('Plain Pi after Escape'); assert.equal(busy.sent.length, 1);
         assert.doesNotMatch(JSON.stringify(busy.sent), /You are OptChat/);
         await busy.host!.newSession();
         assert.equal(busy.picks.length, 1, '/new keeps the explicit none choice');
-        assert.deepEqual(busy.bindings(), [{ kind: 'none' }]);
+        assert.deepEqual(busy.bindings(), [profileBinding(null)]);
       } finally { await busy.close(); }
     }
   } finally { await owner.close(); }
@@ -336,7 +426,7 @@ test('a busy resumed project with messages keeps its binding instead of offering
   const owner = await start(dir);
   const resumed = await start(dir, { mode: 'tui', manager: SessionManager.open(file!) });
   try {
-    assert.deepEqual(resumed.picks, []); assert.deepEqual(resumed.bindings(), [ref]);
+    assert.deepEqual(resumed.picks, []); assert.deepEqual(resumed.bindings(), [profileBinding(ref)]);
     assert.match(resumed.notes.join('\n'), /Use \/optchat profile to connect or choose another profile/);
     await resumed.session.prompt('Do not switch my memory'); assert.deepEqual(resumed.sent, []);
   } finally { await resumed.close(); await owner.close(); }
@@ -413,7 +503,7 @@ test('the busy startup picker offers the existing connect, back and cancel flows
           assert.ok(pi.statuses.some(s => s.startsWith('OptChat: busy-fallback ·')));
         } else {
           if (action === connect) {
-            assert.deepEqual(pi.bindings().at(-1), ref);
+            assert.deepEqual(pi.bindings().at(-1), profileBinding(ref));
             assert.ok(pi.statuses.some(s => s.includes('connected window · send a task to start')));
             assert.equal((await pi.session.extensionRunner.emit({ type: 'session_before_switch', reason: 'new' }))?.cancel, true);
             assert.deepEqual(owner.sent, [], 'connecting does not wake the owning agent');
@@ -434,7 +524,7 @@ test('an RPC window can join an existing project owner using the project directo
   try {
     const window = await start(dir, { mode: 'rpc' });
     try {
-      assert.deepEqual(window.errors, []); assert.deepEqual(window.bindings(), [ref]);
+      assert.deepEqual(window.errors, []); assert.deepEqual(window.bindings(), [profileBinding(ref)]);
       assert.ok(window.statuses.some(s => s.includes('"role":"window"')));
       await window.session.prompt('Connected project conversation');
       assert.ok(window.sent.length > 0);
@@ -468,7 +558,7 @@ test('a persistent project window resumes and starts another conversation after 
       const next = resumed.role();
       assert.ok(next?.role === 'window' && next.connected && next.id !== original.id);
       assert.match(JSON.stringify(resumed.sent.at(-1)), /WORKTREE-ONLY/);
-      assert.deepEqual(resumed.bindings(), [ref]);
+      assert.deepEqual(resumed.bindings(), [profileBinding(ref)]);
       assert.deepEqual(resumed.errors, []);
     } finally { await resumed.close(); }
   } finally { await owner.close(); }
@@ -493,10 +583,30 @@ test('worker and worker-window flags bypass the local project even with a non-pr
   } finally { await worker.close(); }
 });
 
-test('project display names with spaces are readable through the existing profile-owner API', async () => {
-  const dir = join(sandbox(), 'Large Project'); mkdirSync(dir); git(dir, 'init', '-q');
+test('Escape after a connected owner closes selects plain Pi and leaves the ended conversation', async () => {
+  const dir = repository(), ref = project(dir), owner = await start(dir, { mode: 'tui' });
+  const picks = [`${resolveProfile(ref).name} (this project)`, 'Start a connected subagent conversation here', undefined];
+  const pi = await start(dir, { mode: 'tui', lifecycle: true, ui: { select: async () => picks.shift() } }).finally(owner.close);
+  try {
+    for (let i = 0; i < 200 && !pi.notes.some(text => text.startsWith('Connection closed')); i++) await sleep(10);
+    assert.ok(pi.notes.some(text => text.startsWith('Connection closed')));
+    const before = pi.manager.getSessionId();
+    await pi.session.prompt('/optchat profile');
+    assert.notEqual(pi.manager.getSessionId(), before);
+    assert.deepEqual(pi.bindings(), [profileBinding(null)]);
+    await pi.session.prompt('Plain question');
+    assert.equal(pi.sent.length, 1); assert.doesNotMatch(JSON.stringify(pi.sent), /You are OptChat/);
+  } finally { await pi.close(); }
+});
+
+for (const name of ['Large Project', 'Large · PID 7 · Lab']) test(`the lock preserves the actual owner of project "${name}"`, async () => {
+  const dir = join(sandbox(), name); mkdirSync(dir); git(dir, 'init', '-q');
   const ref = project(dir), pi = await start(dir, { mode: 'tui' });
-  try { assert.equal((await profileOwner(ref.dir))?.profile, 'Large Project'); }
+  try {
+    const owner = await profileOwner(ref.dir);
+    assert.ok(owner); assert.equal(owner.profile, name); assert.equal(owner.pid, process.pid);
+    assert.equal(owner.host, hostname()); assert.equal(realpathSync.native(owner.cwd), realpathSync.native(dir));
+  }
   finally { await pi.close(); }
 });
 
@@ -528,7 +638,7 @@ test('a second Pi loads the extension from disk, sees the busy project in its pi
     assert.deepEqual(owner.picks, []); assert.deepEqual(second.picks, []);
     assert.deepEqual(second.notes, []);
     assert.ok(screen.includes(`${name} (this project) (in-use)`));
-    assert.deepEqual(second.bindings(), [{ kind: 'none' }]);
+    assert.deepEqual(second.bindings(), [profileBinding(null)]);
     await second.session.prompt('Plain Pi still answers while the project is busy');
     assert.equal(second.sent.length, 1);
     assert.doesNotMatch(JSON.stringify(second.sent), /You are OptChat/);
@@ -554,11 +664,11 @@ test('none survives /new and resume inside a project, and restores Pi tools, cac
     assert.ok(pi.manager.getEntries().some(e => e.type === 'compaction'));
     file = pi.manager.getSessionFile()!;
     await pi.host!.newSession();
-    assert.deepEqual(pi.bindings(), [{ kind: 'none' }]);
+    assert.deepEqual(pi.bindings(), [profileBinding(null)]);
     assert.deepEqual(pi.errors, []);
   } finally { await pi.close(); }
   const resumed = await start(dir, { mode: 'tui', manager: SessionManager.open(file!) });
-  try { assert.deepEqual(resumed.bindings(), [{ kind: 'none' }]); assert.deepEqual(resumed.picks, []); }
+  try { assert.deepEqual(resumed.bindings(), [profileBinding(null)]); assert.deepEqual(resumed.picks, []); }
   finally { await resumed.close(); }
 });
 
@@ -567,7 +677,7 @@ test('Escape at startup binds plain Pi through /new and resume, even if a projec
   let file: string;
   try {
     assert.equal(pi.picks.length, 1, 'the fixture presses Escape in the startup picker');
-    assert.deepEqual(pi.bindings(), [{ kind: 'none' }]);
+    assert.deepEqual(pi.bindings(), [profileBinding(null)]);
     assert.deepEqual(pi.session.getActiveToolNames(), []);
     await pi.session.prompt('Plain Pi after Escape');
     assert.equal(pi.sent.length, 1);
@@ -578,12 +688,12 @@ test('Escape at startup binds plain Pi through /new and resume, even if a projec
     assert.equal(pi.manager.getSessionId(), original, 'Escape when already in plain Pi keeps the conversation');
     project(dir);
     await pi.host!.newSession();
-    assert.deepEqual(pi.bindings(), [{ kind: 'none' }]);
+    assert.deepEqual(pi.bindings(), [profileBinding(null)]);
     assert.equal(pi.picks.length, 2, '/new kept the choice without a picker');
     assert.deepEqual(pi.errors, []);
   } finally { await pi.close(); }
   const resumed = await start(dir, { mode: 'tui', manager: SessionManager.open(file!) });
-  try { assert.deepEqual(resumed.bindings(), [{ kind: 'none' }]); assert.deepEqual(resumed.picks, []); }
+  try { assert.deepEqual(resumed.bindings(), [profileBinding(null)]); assert.deepEqual(resumed.picks, []); }
   finally { await resumed.close(); }
 });
 
@@ -593,7 +703,7 @@ test('Escape with a loaded project keeps its session, binding and tools', async 
     const sessionId = pi.manager.getSessionId(), tools = pi.session.getActiveToolNames();
     await pi.session.prompt('/optchat profile');
     assert.equal(pi.manager.getSessionId(), sessionId);
-    assert.deepEqual(pi.bindings(), [ref]);
+    assert.deepEqual(pi.bindings(), [profileBinding(ref)]);
     assert.deepEqual(pi.session.getActiveToolNames(), tools);
     assert.ok(await profileOwner(ref.dir), 'the current profile remains open');
     assert.deepEqual(pi.errors, []);
@@ -604,7 +714,7 @@ test('a global default loads quietly outside projects; a project overrides it bu
   const dir = repository(), ref = project(dir); global('preferred');
   saveDefaultProfile('preferred');
   try {
-    for (const [cwd, expected] of [[sandbox(), { name: 'preferred' }], [dir, ref]] as const) {
+    for (const [cwd, expected] of [[sandbox(), { name: 'preferred' }], [dir, profileBinding(ref)]] as const) {
       const pi = await start(cwd, { mode: 'tui' });
       try { assert.deepEqual(pi.bindings(), [expected]); assert.deepEqual(pi.picks, []); assert.deepEqual(pi.errors, []); }
       finally { await pi.close(); }
@@ -619,7 +729,7 @@ test('a global default loads quietly outside projects; a project overrides it bu
       assert.deepEqual(picks, []);
       assert.equal(readDefaultProfile(), 'preferred');
       assert.equal(pi.manager.getSessionId(), sessionId);
-      assert.deepEqual(pi.bindings(), [ref]); assert.deepEqual(pi.errors, []);
+      assert.deepEqual(pi.bindings(), [profileBinding(ref)]); assert.deepEqual(pi.errors, []);
     } finally { await pi.close(); }
   } finally { saveDefaultProfile(null); }
 });
@@ -635,13 +745,13 @@ test('project defaults saved by older builds are ignored outside their worktree,
     try {
       assert.equal(elsewhere.picks.length, 1);
       assert.ok(elsewhere.picks[0].every(label => !label.includes('(project)') && !label.includes('(this project)')));
-      assert.deepEqual(elsewhere.bindings(), [{ kind: 'none' }]);
+      assert.deepEqual(elsewhere.bindings(), [profileBinding(null)]);
       assert.deepEqual(elsewhere.errors, []);
       assert.equal(await profileOwner(ref.dir), undefined, 'the old default did not open the project');
     } finally { await elsewhere.close(); }
     const local = await start(dir, { mode: 'tui' });
     try {
-      assert.deepEqual(local.picks, []); assert.deepEqual(local.bindings(), [ref]); assert.deepEqual(local.errors, []);
+      assert.deepEqual(local.picks, []); assert.deepEqual(local.bindings(), [profileBinding(ref)]); assert.deepEqual(local.errors, []);
     } finally { await local.close(); }
     assert.equal(readFileSync(path, 'utf8'), saved, 'discovery does not rewrite the old preference');
     assert.ok(existsSync(join(ref.dir, 'config.json')));
@@ -659,7 +769,7 @@ test('a busy saved default opens the picker and marks only the other instance as
   try {
     assert.deepEqual(second.notes, []);
     assert.match(screen, /busy-default \(in-use\) \(default\)/);
-    assert.deepEqual(second.bindings(), [{ kind: 'none' }], 'Escape after a failed autoload selects plain Pi');
+    assert.deepEqual(second.bindings(), [profileBinding(null)], 'Escape after a failed autoload selects plain Pi');
     await second.session.prompt('Plain Pi after leaving the busy profile picker');
     assert.equal(second.sent.length, 1);
     assert.doesNotMatch(JSON.stringify(second.sent), /You are OptChat/);

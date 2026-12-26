@@ -49,7 +49,7 @@ import { mainTitle, TabTitle } from './title.ts';
 import { pickProfile, preferredProfile, type ProfileOption } from './profile-picker.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
-import { createProjectProfile, discoverProjectProfile, parseProfileBinding, prepareProfile, profileBinding, projectLocation, projectProfileExists, resolveProfile, sameProfile, type ProfileChoice, type ProfileSelection } from './project-profiles.ts';
+import { createProjectProfile, discoverProjectProfile, parseProfileBinding, prepareProfile, profileBinding, projectLocation, projectProfileAt, resolveProfile, sameProfile, type ProfileChoice, type ProfileSelection } from './project-profiles.ts';
 
 const binding = 'optchat.profile', workerBinding = 'optchat.worker-workspace';
 // Worker session bindings identify a workspace, not the symlink used to reach it.
@@ -284,9 +284,12 @@ export default function optchat(pi: ExtensionAPI) {
     const choices: ProfileOption[] = names.map(profile => ({ label: profile === 'none' ? 'none (global)' : profile, profile }));
     // Refuse broken storage on autoload, but leave the other choices available for recovery.
     try {
-      const project = ctx.isProjectTrusted() ? projectLocation(ctx.cwd) : undefined;
-      if (project) choices.push(projectProfileExists(project) ? { label: `${resolveProfile(project).name} (this project)`, profile: project }
-        : { label: '+ Create project profile', create: 'project' });
+      const location = ctx.isProjectTrusted() ? projectLocation(ctx.cwd) : undefined;
+      if (location) {
+        const project = projectProfileAt(location);
+        choices.push(project ? { label: `${resolveProfile(project).name} (this project)`, profile: project }
+          : { label: '+ Create project profile', create: 'project' });
+      }
     } catch (error) { ctx.ui.notify(errorText(error), 'warning'); }
     await Promise.all(choices.map(async choice => {
       if (!('profile' in choice) || !choice.profile || sameProfile(active?.profile, choice.profile)) return;
@@ -294,7 +297,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (await profileOwner(resolveProfile(choice.profile).dir).then(owner => !!owner, () => true)) choice.label += ' (in-use)';
     }));
     choices.push({ label: '+ Create profile', create: 'global' }, { label: 'none', profile: null });
-    const plainOnCancel = !(active || remote || rpcWindow || joined);
+    const plainOnCancel = !(active || remote && !remote.ended || rpcWindow || joined);
     const selected = await pickProfile(ctx, choices, current === undefined ? preferredProfile(ctx, names) : current, plainOnCancel);
     if (!selected) return plainOnCancel ? null : undefined;
     if ('profile' in selected) return selected.profile;

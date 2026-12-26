@@ -63,9 +63,11 @@ A fresh launch anywhere in a trusted worktree automatically opens its existing p
 
 When Pi disables project-local files (for example with `--no-approve`), OptChat skips project discovery and creation. Resuming a session already bound to a project reports an error in that mode.
 
-You can switch to a global profile or **none** for a session. The next fresh launch in the project loads its project profile again. A resumed project session keeps its original directory even when launched elsewhere. If its profile is busy and the session already has messages, use `/optchat profile` to start another session. Missing or invalid project data raises an error.
+You can switch to a global profile or **none** for a session. The next fresh launch in the project loads its project profile again. A resumed project session keeps its original directory even when launched elsewhere. If its profile is busy and the session already has messages, use `/optchat profile` to start another session.
 
-Creation adds `/.pi/optchat/` to Git's local exclude file when needed. Resolve any tracked profile data or conflicting `.gitignore` rules before opening the profile. `.pi`, `.pi/optchat`, and the checkpoint `.git` must be real directories. Back up the profile before removing its worktree.
+New project profiles have a `project-id` file. Keep it with the rest of the profile when backing up and restoring. Recreating a profile in the same directory gives it a new ID, so older sessions refuse to open it. Earlier profiles without IDs still work with their original sessions. If creation was interrupted, restore the missing files or move the incomplete directory aside before trying again.
+
+Creation adds `/.pi/optchat/` to Git's local exclude file when needed. Resolve any tracked profile data or conflicting `.gitignore` rules before opening the profile. `.pi`, `.pi/optchat`, and the checkpoint `.git` must be real directories. Keep `config.json`, `AGENTS.md` and any `project-id` as regular files. Back up the profile before removing its worktree.
 
 ## How it works
 
@@ -241,6 +243,7 @@ Global profiles live in `~/.optchat/profiles/<name>/` by default. `OPTCHAT_HOME`
 | `imports/pending.json` | Resumable import state |
 | `AGENTS.md` | Profile instructions |
 | `config.json` | Main, compactor and subagent models, and settings |
+| `project-id` | Identity saved with Pi sessions for new project profiles |
 | `pending-inputs.json`, `pending-reports.json` | Recovery journals |
 | `runs/` | Subagent sessions and run metadata |
 | `usage.jsonl` | Usage ledger |

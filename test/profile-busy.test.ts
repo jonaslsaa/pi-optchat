@@ -251,7 +251,7 @@ for (const names of [[], ['solo'], ['work', 'personal']]) test(`an unset default
   const { session, titles, errors, manager } = await start(dir, { select: async (_title, choices) => { asked.push(choices); return 'none'; } }); sessions.push(session);
   assert.deepEqual(errors, []); assert.deepEqual(titles, []);
   assert.equal(asked.length, 1); assert.equal(asked[0].at(-1), 'none');
-  assert.deepEqual(manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []), [{ kind: 'none' }]);
+  assert.deepEqual(manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []), [{ kind: 'none', name: '(none)' }]);
   assert.deepEqual(session.getActiveToolNames(), [], 'selecting none disables memory tools');
 }));
 

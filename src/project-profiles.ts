@@ -1,10 +1,12 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { record } from './core/cache.ts';
-import { checkSocketPath, createProfileDirectory, profilePath, profileSocket } from './profiles.ts';
+import { checkSocketPath, createProfileDirectory, PROJECT_ID, profilePath, profileSocket } from './profiles.ts';
 
-export interface ProjectProfile { kind: 'project'; dir: string }
+export interface ProjectProfile { kind: 'project'; dir: string; id?: string }
+const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 export type ProfileSelection = string | ProjectProfile;
 /** null explicitly keeps a session in plain Pi, even inside a project. */
 export type ProfileChoice = ProfileSelection | null;
@@ -34,40 +36,64 @@ export function resolveProfile(profile: ProfileSelection) {
   const root = projectRoot(profile);
   return { name: basename(root).replace(/[\x00-\x1f\x7f-\x9f]/g, '?') || root, dir: profile.dir };
 }
-export const profileBinding = (profile: ProfileChoice) => profile === null ? { kind: 'none' } : typeof profile === 'string' ? { name: profile } : profile;
+// Older versions read only name. An invalid global name makes them refuse a resume
+// instead of treating a bound session as unbound and choosing a different memory.
+export const profileBinding = (profile: ProfileChoice) => profile === null ? { kind: 'none', name: '(none)' }
+  : typeof profile === 'string' ? { name: profile } : { ...profile, name: '(project)' };
 export function parseProfileBinding(value: unknown): ProfileChoice | undefined {
   if (!record(value)) return undefined;
   if (value.kind === 'none') return null;
   if (value.kind === 'project') {
     if (typeof value.dir !== 'string') throw new Error('Invalid project profile binding.');
-    const profile: ProjectProfile = { kind: 'project', dir: value.dir }; projectRoot(profile); return profile;
+    const profile: ProjectProfile = { kind: 'project', dir: value.dir };
+    if (value.id !== undefined) {
+      if (!validId(value.id)) throw new Error('Invalid project profile binding.');
+      profile.id = value.id;
+    }
+    projectRoot(profile); return profile;
   }
   return (value.kind === undefined || value.kind === 'global') && typeof value.name === 'string' ? value.name : undefined;
 }
 export const sameProfile = (a: ProfileChoice | undefined, b: ProfileChoice) => a !== undefined
-  && (a === null || b === null || typeof a === 'string' || typeof b === 'string' ? a === b : a.dir === b.dir);
+  && (a === null || b === null || typeof a === 'string' || typeof b === 'string' ? a === b : a.dir === b.dir && a.id === b.id);
 
 function directory(path: string) {
   const entry = lstatSync(path, { throwIfNoEntry: false });
   if (entry && !entry.isDirectory()) throw new Error(`Project profile requires a real directory, not a file or symlink: ${path}`);
   return entry !== undefined;
 }
-export function projectProfileExists(profile: ProjectProfile) {
-  projectRoot(profile);
+function projectDirectoryExists(profile: ProjectProfile) {
+  const root = projectRoot(profile);
   if (!directory(dirname(profile.dir)) || !directory(profile.dir)) return false;
+  if (realpathSync(root) !== root) throw new Error(`The project profile no longer belongs to its original worktree: ${root}`);
   directory(join(profile.dir, '.git')); // Checkpoints must not follow a linked Git directory.
   return true;
 }
+/** A creator may have died before writing both required files. Never adopt or overwrite a partial profile. */
+function readProjectProfile(dir: string): ProjectProfile {
+  for (const file of ['config.json', 'AGENTS.md']) {
+    if (!lstatSync(join(dir, file), { throwIfNoEntry: false })?.isFile())
+      throw new Error(`Incomplete project profile: restore ${file} in ${dir} or move the directory aside before creating a new profile.`);
+  }
+  const path = join(dir, PROJECT_ID), entry = lstatSync(path, { throwIfNoEntry: false });
+  if (!entry) return { kind: 'project', dir }; // Profiles created before IDs have matching path-only bindings.
+  const id = entry.isFile() && readFileSync(path, 'utf8').trim();
+  if (!validId(id)) throw new Error(`Invalid project profile identity: ${path}`);
+  return { kind: 'project', dir, id };
+}
+export function projectProfileAt(location: ProjectProfile) {
+  return projectDirectoryExists(location) ? readProjectProfile(location.dir) : undefined;
+}
 export function discoverProjectProfile(cwd: string) {
   const profile = projectLocation(cwd);
-  return profile && projectProfileExists(profile) ? profile : undefined;
+  return profile && projectProfileAt(profile);
 }
 /** Keep private memory out of the source repository without editing tracked .gitignore files. */
 function protectProjectProfile(profile: ProjectProfile) {
   for (const purpose of ['lock', 'windows', 'remote'] as const) checkSocketPath(profileSocket(profile.dir, purpose));
   const root = projectRoot(profile), current = projectLocation(root);
   // A saved session can outlive its repository, but it must never move into another worktree.
-  if (realpathSync(root) !== root || current && current.dir !== profile.dir)
+  if (current && current.dir !== profile.dir)
     throw new Error(`The project profile no longer belongs to its original worktree: ${root}`);
   if (!current) return;
   const tracked = git(root, ['ls-files', '--', relative]);
@@ -90,7 +116,9 @@ function protectProjectProfile(profile: ProjectProfile) {
 /** Validate before opening a profile or connecting to its owner. Picker labels only need resolveProfile. */
 export function prepareProfile(profile: ProfileSelection) {
   if (typeof profile !== 'string') {
-    if (!projectProfileExists(profile)) throw new Error(`Project profile does not exist: ${profile.dir}`);
+    const current = projectProfileAt(profile);
+    if (!current) throw new Error(`Project profile does not exist: ${profile.dir}`);
+    if (!sameProfile(current, profile)) throw new Error(`This session belongs to a different project profile. Restore the original profile at ${profile.dir}.`);
     protectProjectProfile(profile);
   }
   return resolveProfile(profile);
@@ -98,8 +126,10 @@ export function prepareProfile(profile: ProfileSelection) {
 export function createProjectProfile(cwd: string): ProjectProfile {
   const profile = projectLocation(cwd);
   if (!profile) throw new Error('Project profiles require a Git worktree.');
-  const exists = projectProfileExists(profile);
+  const exists = projectDirectoryExists(profile);
   protectProjectProfile(profile);
-  if (!exists) createProfileDirectory(profile.dir, resolveProfile(profile).name);
-  return profile;
+  if (exists) return readProjectProfile(profile.dir);
+  const id = randomUUID();
+  createProfileDirectory(profile.dir, resolveProfile(profile).name, id);
+  return { ...profile, id };
 }

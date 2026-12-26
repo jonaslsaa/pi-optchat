@@ -65,14 +65,17 @@ export function memoryDirectory(dir: string): string {
 export function createProfile(name: string, home = dataHome()) {
   createProfileDirectory(profilePath(name, home), name);
 }
+export const PROJECT_ID = 'project-id';
 /** Initialize a new profile at an explicitly selected location. */
-export function createProfileDirectory(dir: string, name: string) {
+export function createProfileDirectory(dir: string, name: string, projectId?: string) {
   if (existsSync(dir)) throw new Error(`Profile already exists: ${name}`);
   mkdirSync(resolve(dir, '..'), { recursive: true, mode: 0o700 });
   // Claim the directory exclusively, so a competing creator cannot have its
   // profile overwritten or removed by this attempt's cleanup.
   mkdirSync(dir, { mode: 0o700 });
   try {
+    // Both required files must never be visible before the new project's identity.
+    if (projectId !== undefined) atomicWrite(join(dir, PROJECT_ID), projectId + '\n');
     // An unset choice follows the host. Never turn a launch default into a profile preference.
     saveConfig(dir, { ...defaults, computerUse: undefined });
     atomicWrite(join(dir, 'AGENTS.md'), `# ${name}\n\nThis is the ${name} profile.\nAdd your personal instructions here.\n`);
@@ -184,7 +187,8 @@ function readOwner(path: string, probe: Probe = 'owner') {
     const socket = createConnection(path); let message = '';
     socket.setTimeout(1500, () => { socket.destroy(); reject(new Error('Profile lock did not respond; refusing to steal it.')); });
     if (probe === 'liveness') socket.once('connect', () => { socket.destroy(); resolve('another Pi instance'); });
-    socket.on('data', data => { message += data.toString(); });
+    socket.setEncoding('utf8');
+    socket.on('data', data => { message += data; });
     socket.on('end', () => resolve(message || 'another Pi instance'));
     socket.on('error', e => { if ('code' in e && (e.code === 'ECONNREFUSED' || e.code === 'ENOENT')) resolve(undefined); else reject(e); });
   });
@@ -192,14 +196,26 @@ function readOwner(path: string, probe: Probe = 'owner') {
 
 /** The Pi holding a profile. */
 export interface Owner { profile: string; pid: number; host: string; cwd: string }
-/** How Pi describes itself on the lock, which "Profile already running: …" shows. Project display names can contain spaces. */
-export const describeOwner = ({ profile, pid, host, cwd }: Owner) => `${profile} · PID ${pid} · ${host} · ${cwd}`;
-const OWNER = /^(.+?) · PID (\d+) · (.*?) · ([\s\S]*)$/;
+/** Keep the readable lock description unless a field could be mistaken for a separator. */
+export function describeOwner(owner: Owner) {
+  const { profile, pid, host, cwd } = owner;
+  return profile.includes(' · PID ') || profile.startsWith('{') || host.includes(' · ')
+    ? JSON.stringify({ profile, pid, host, cwd }) : `${profile} · PID ${pid} · ${host} · ${cwd}`;
+}
+const OWNER = /^(.+?) · PID (\d+) · (.*?) · (.*)$/s;
 /** Who holds the profile in `dir`, without taking it; undefined when nobody does. Rejects when the holder doesn't answer within
  * 1.5 seconds or describes itself some other way, so either still counts as busy. */
 export async function profileOwner(dir: string): Promise<Owner | undefined> {
   const description = await readOwner(profileSocket(dir));
   if (description === undefined) return undefined;
+  if (description.startsWith('{')) {
+    let owner: unknown;
+    try { owner = JSON.parse(description); } catch { /* Older project names could start with a brace. */ }
+    if (record(owner) && typeof owner.profile === 'string' && typeof owner.pid === 'number' && Number.isSafeInteger(owner.pid)
+      && typeof owner.host === 'string' && typeof owner.cwd === 'string')
+      return { profile: owner.profile, pid: owner.pid, host: owner.host, cwd: owner.cwd };
+    if (owner !== undefined) throw new Error('Invalid profile owner.');
+  }
   const match = OWNER.exec(description);
   if (!match) throw new Error(`Profile is held by ${description}.`);
   const [, profile, pid, host, cwd] = match;
