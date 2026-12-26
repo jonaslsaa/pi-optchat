@@ -22,10 +22,10 @@ export function saveDefaultProfile(name: string | undefined) {
     atomicWrite(path, `${name}\n`);
   }
 }
-export function preferredProfile(ctx: ExtensionContext) {
+export function preferredProfile(ctx: ExtensionContext, names: string[]) {
   try {
     const name = readDefaultProfile();
-    return name && listProfiles().includes(name) ? name : undefined;
+    return name && names.includes(name) ? name : undefined;
   } catch (error) {
     ctx.ui.notify(`Could not read the default profile: ${error instanceof Error ? error.message : String(error)}`, 'warning');
     return undefined;
@@ -33,14 +33,15 @@ export function preferredProfile(ctx: ExtensionContext) {
 }
 
 /** Setting a default changes later startups, never the current selection or a session's binding. */
-export async function pickProfile(ctx: ExtensionContext, choices: string[]) {
+export async function pickProfile(ctx: ExtensionContext, choices: string[], current: string | undefined) {
   for (;;) {
-    const current = preferredProfile(ctx), settings = `Default profile: ${current ?? 'automatic'}`;
+    const settings = `Default profile: ${current ?? '(automatic)'}`;
     const selected = await ctx.ui.select('OptChat profile', [...choices, settings]);
     if (selected !== settings) return selected;
     const clear = 'No saved default', name = await ctx.ui.select('Default for new interactive sessions (flags and OPTCHAT_PROFILE take precedence)', [...listProfiles(), clear]);
     if (name === undefined) continue;
-    try { saveDefaultProfile(name === clear ? undefined : name); }
+    const next = name === clear ? undefined : name;
+    try { saveDefaultProfile(next); current = next; }
     catch (error) { ctx.ui.notify(`Could not save the default profile: ${error instanceof Error ? error.message : String(error)}`, 'error'); }
   }
 }

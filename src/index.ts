@@ -254,21 +254,25 @@ export default function optchat(pi: ExtensionAPI) {
     }
   };
   const CONNECT = 'Start a connected subagent conversation here', BACK = 'Back';
-  const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
+  // Only startup can skip the picker. Back and /optchat profile always show it.
+  const chooseProfile = async (ctx: ExtensionContext, event?: SessionStartEvent): Promise<string | undefined> => {
     // Outside the TUI (print, json, RPC hosts) never pick or create a profile: a dialog would hang the host, and a guess could write into the wrong memory.
     if (ctx.mode !== 'tui') return undefined;
-    const names = listProfiles(), last = lastProfile();
+    const names = listProfiles();
+    const startup = event && startupProfile(ctx, event, names);
+    if (startup) return startup;
+    const current = preferredProfile(ctx, names);
+    if (event && (current || names.length === 1)) return current ?? names[0];
+    const last = lastProfile();
     if (last) names.sort((a, b) => Number(b === last) - Number(a === last));
-    const selected = await pickProfile(ctx, [...names, '+ Create profile']);
+    const selected = await pickProfile(ctx, [...names, '+ Create profile'], current);
     if (selected !== '+ Create profile') return selected;
     const name = (await ctx.ui.input('New profile name', 'work or personal'))?.trim();
     if (!name) return undefined;
     createProfile(name); return name;
   };
-  // An unbound session selects its profile before falling back to the interactive picker.
-  const defaultProfile = (ctx: ExtensionContext, event: SessionStartEvent): string | undefined => {
-    if (ctx.mode !== 'tui') return undefined;
-    const names = listProfiles();
+  // /new and OPTCHAT_PROFILE take precedence over a saved preference on startup.
+  const startupProfile = (ctx: ExtensionContext, event: SessionStartEvent, names: string[]) => {
     // Pi reloads extensions on /new, so the window's profile is only in the previous session's file (written once it has a message).
     if (event.reason === 'new' && event.previousSessionFile) {
       try {
@@ -281,7 +285,6 @@ export default function optchat(pi: ExtensionAPI) {
       if (names.includes(env)) return env;
       ctx.ui.notify(`OPTCHAT_PROFILE: no profile named ${env}.`, 'warning');
     }
-    return preferredProfile(ctx) ?? (names.length === 1 ? names[0] : undefined);
   };
   const openProfile = async (name: string, ctx: ExtensionContext) => {
     const dir = profilePath(name);
@@ -418,7 +421,7 @@ export default function optchat(pi: ExtensionAPI) {
         for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
         return;
       }
-      let name = boundName ?? (typeof flag === 'string' ? flag : defaultProfile(ctx, event) ?? await chooseProfile(ctx));
+      let name = boundName ?? (typeof flag === 'string' ? flag : await chooseProfile(ctx, event));
       if (connectFor(ctx) === 'join' && !name) { process.exitCode = 1; throw new Error('--optchat-connect join needs a profile: pass --optchat-profile'); }
       for (;;) {
         if (!name) { status(ctx); return; }
