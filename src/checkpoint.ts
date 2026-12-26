@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { devNull } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { devNull, tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
 // Each checkpoint stores the whole day log again as a loose object. Git's own auto gc counts loose objects, not bytes, and waits for about 6,700 of them (some 1,000 checkpoints), so the checkpoint packs them itself once they pass this size.
@@ -16,45 +16,75 @@ const LOCKS = ['index.lock', 'HEAD.lock', 'refs/heads/main.lock'];
 // The subscription's limits as last counted (limits.ts): a new one with nearly every answer, and nothing to keep.
 const LOCAL = '/limits.json';
 
-/** Checkpoint Git must never discover the parent repository or inherit routing to a different one. */
+/** Scope writes to the profile. Let Git discover the repository only for read-only validation. */
 function checkpointGit(directory: string) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
-  const prefix = ['-C', directory, '--git-dir=.git'];
-  const run = (args: string[]) => exec('git', [...prefix, ...args], { maxBuffer: 1_000_000, env });
-  // Keep the user's home for local ~/ includes and default attributes and excludes. A replaced
-  // config file must not cause writes to load the system or user defaults in its place.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  // Leave HOME and XDG_CONFIG_HOME alone for local ~/ includes and default attributes and excludes.
   const global = process.env.GIT_CONFIG_GLOBAL !== undefined, system = process.env.GIT_CONFIG_SYSTEM !== undefined;
   env.GIT_CONFIG_NOSYSTEM = system ? '1' : process.env.GIT_CONFIG_NOSYSTEM;
   env.GIT_ATTR_NOSYSTEM = process.env.GIT_ATTR_NOSYSTEM;
   if (global) env.GIT_CONFIG_GLOBAL = '/dev/null';
   const overridden = global || system || !!process.env.GIT_CONFIG_PARAMETERS || Number(process.env.GIT_CONFIG_COUNT) > 0;
-  const launcher = overridden ? Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => !/^GIT_/i.test(key) || /^GIT_CONFIG_/i.test(key))) : undefined;
-  if (launcher) prefix.push('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=');
+  const prefix = ['-C', directory];
+  if (overridden) prefix.push('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=');
+  const fixed = [...prefix, '--git-dir=.git', '--work-tree=.'];
+  const git = (args: string[]) => exec('git', [...fixed, ...args], { maxBuffer: 1_000_000, env });
 
-  // Only this read-only query sees launcher config. Ask Git to resolve precedence and includes
-  // so ignoring unrelated overrides won't stage private files or reactivate a disabled filter.
-  const configure = async () => {
-    if (!launcher) return;
-    // Git for Windows accepts /dev/null but rejects Node's native null device as a config path.
-    for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) if (launcher[key] === devNull) launcher[key] = '/dev/null';
-    const { stdout } = await exec('git', [...prefix, '--work-tree=.', 'config', '--null', '--show-scope', '--get-regexp',
-      '^core\\.(attributesfile|excludesfile)$|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$'], { env: launcher })
+  // --git-dir bypasses Git's ownership check. For rev-parse, allow discovery up to the profile
+  // with the launcher's safe.directory policy, but without inherited repository paths.
+  const launcher = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^GIT_/i.test(key) || /^GIT_CONFIG_/i.test(key)));
+  launcher.GIT_CEILING_DIRECTORIES = dirname(realpathSync.native(directory));
+  // Git for Windows accepts /dev/null but rejects Node's native null device as a config path.
+  for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) if (launcher[key] === devNull) launcher[key] = '/dev/null';
+  const probe = async (option: string) => {
+    const { stdout } = await exec('git', [...prefix, 'rev-parse', option], { env: launcher });
+    return stdout.replace(/\n$/, '');
+  };
+  const config = async (...args: string[]) => {
+    const { stdout } = await exec('git', [...fixed, 'config', '--null', ...args], { env: launcher })
       .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
-    const fields = stdout.split('\0'), policy = new Map<string, string>();
-    for (let i = 0; i + 1 < fields.length; i += 2) {
-      const scope = fields[i], pair = fields[i + 1], key = pair.split('\n', 1)[0];
-      if (scope === 'command' || (global && scope === 'global') || (system && scope === 'system')) {
-        policy.set(key, pair.replace('\n', '='));
-      } else policy.delete(key); // A later value already applies to the isolated writes.
+    return stdout;
+  };
+
+  const initialize = async () => {
+    const args = ['init', '-q', '-b', 'main'];
+    let source = process.env.GIT_TEMPLATE_DIR;
+    if (source === undefined) {
+      const configured = await config('--path', '--get', 'init.templateDir');
+      if (configured) source = configured.slice(0, -1);
     }
+    if (source === undefined) return git(args);
+    if (!source) return git([...args, '--template=']);
+    // Give init just the template's staging rules. It must not import hooks or redirects
+    // such as commondir, even before we get a chance to check the new repository.
+    const template = mkdtempSync(resolve(tmpdir(), 'optchat-template-'));
+    try {
+      mkdirSync(join(template, 'info'));
+      for (const file of ['exclude', 'attributes']) {
+        const path = resolve(directory, source, 'info', file), stat = lstatSync(path, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
+        copyFileSync(path, join(template, 'info', file));
+      }
+      await git([...args, '--template=' + template]);
+    } finally { rmSync(template, { recursive: true, force: true }); }
+  };
+
+  // Even a local include can depend on launcher config. Preserve the final staging policy
+  // without passing unrelated config, such as a worktree override, on to add and commit.
+  const configure = async () => {
+    if (!overridden) return;
+    const values = await config('--get-regexp', '^core\\.(attributesfile|excludesfile)$|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$');
+    const policy = new Map<string, string>();
+    for (const pair of values.split('\0')) if (pair) policy.set(pair.split('\n', 1)[0], pair.replace('\n', '='));
     // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
     if (policy.size) env.GIT_CONFIG_PARAMETERS = [...policy.values()].map(pair => "'" + pair.replaceAll("'", "'\\''") + "'").join(' ');
   };
-  return { run, configure };
+  return { git, initialize, probe, configure };
 }
 
-async function validateCheckpointRepository(directory: string, run: ReturnType<typeof checkpointGit>['run']) {
+async function validateCheckpointRepository(directory: string, probe: ReturnType<typeof checkpointGit>['probe']) {
   const metadata = join(directory, '.git');
   const invalid = (reason: string) => new Error(`Invalid checkpoint repository at ${metadata}: ${reason}`);
   if (!lstatSync(metadata, { throwIfNoEntry: false })?.isDirectory()) throw invalid('.git must be a real directory, not a symlink or file.');
@@ -84,10 +114,6 @@ async function validateCheckpointRepository(directory: string, run: ReturnType<t
 
   // Probe last, in case the repository itself disappeared during the walk.
   // Paths may contain newlines. Git before 2.31 also reports the common directory relative to -C.
-  const probe = async (option: string) => {
-    const { stdout } = await run(['rev-parse', option]);
-    return stdout.replace(/\n$/, '');
-  };
   const [gitDir, common, worktree, bare] = await Promise.all(['--absolute-git-dir', '--git-common-dir', '--show-toplevel', '--is-bare-repository'].map(probe))
     .catch(error => { throw invalid(error.message); });
   if (!gitDir || !common || !worktree || bare !== 'false') throw invalid('Expected a non-bare profile-local repository.');
@@ -98,11 +124,10 @@ async function validateCheckpointRepository(directory: string, run: ReturnType<t
 }
 
 export async function checkpoint(directory: string) {
-  const { run, configure } = checkpointGit(directory);
-  if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await run(['--work-tree=.', 'init', '-q', '-b', 'main']);
-  await validateCheckpointRepository(directory, run);
+  const { git, initialize, probe, configure } = checkpointGit(directory);
+  if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await initialize();
+  await validateCheckpointRepository(directory, probe);
   await configure();
-  const git = (args: string[]) => run(['--work-tree=.', ...args]);
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';

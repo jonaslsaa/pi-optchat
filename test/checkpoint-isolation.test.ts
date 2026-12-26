@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -226,6 +226,61 @@ for (const source of ['home include', 'user attributes', 'quoted driver', 'disab
       GIT_CONFIG_PARAMETERS: "'core.worktree=../..'" + filter }, () => checkpoint(dir));
     assert.equal(git(dir, 'show', 'HEAD:notes.txt'), disabled ? 'first checkpoint' : 'saved checkpoint');
     assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), 'first checkpoint');
+  });
+
+test('checkpoint respects Git ownership checks and the launcher’s explicit safe directory', { skip: process.platform === 'win32' }, async t => {
+  const dir = profile(application()), bin = sandbox(), home = sandbox();
+  git(dir, 'init', '-q', '-b', 'main');
+  // Simulate a different owner inside Git itself without changing any filesystem ownership.
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\nexport PATH="${PATH#*:}" GIT_TEST_ASSUME_DIFFERENT_OWNER=1\nexec git "$@"\n', { mode: 0o755 });
+  const overrides = { PATH: bin + ':' + process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1' };
+  const probe = spawnSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: dir, env: { ...env, ...overrides } });
+  if (probe.status === 0) return t.skip('Git lacks the ownership check');
+  assert.match(probe.stderr.toString(), /dubious ownership/);
+  const before = snapshot(dir);
+  await withEnvironment(overrides, () => assert.rejects(checkpoint(dir), /dubious ownership/));
+  assert.deepEqual(snapshot(dir), before);
+  const safe = "'safe.directory=" + realpathSync.native(dir).replaceAll("'", "'\\''") + "'";
+  await withEnvironment({ ...overrides, GIT_CONFIG_PARAMETERS: safe }, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
+test('checkpoint keeps local exclusions selected by a conditional launcher include', async t => {
+  const dir = profile(application()), remote = 'remote.launch.url=https://example.invalid/profile';
+  git(dir, 'init', '-q', '-b', 'main');
+  writeFileSync(join(dir, '.git', 'private-exclude'), '/private.txt\n');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  git(dir, 'config', '--file', '.git/conditional', 'core.excludesFile', '.git/private-exclude');
+  git(dir, 'config', 'includeIf.hasconfig:remote.*.url:https://example.invalid/**.path', 'conditional');
+  if (!git(dir, '-c', remote, 'config', '--list').includes('core.excludesfile=.git/private-exclude'))
+    return t.skip('Git lacks includeIf.hasconfig');
+  await withEnvironment({ GIT_CONFIG_PARAMETERS: "'" + remote + "'" }, () => checkpoint(dir));
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
+for (const source of ['GIT_TEMPLATE_DIR', 'init.templateDir', 'user template'] as const)
+  test('checkpoint keeps first-run exclusions and attributes from ' + source + ' without importing hooks or routing', async () => {
+    const dir = profile(application()), template = join(dirname(dir), 'template'), outside = application();
+    mkdirSync(join(template, 'info'), { recursive: true });
+    mkdirSync(join(template, 'hooks'));
+    writeFileSync(join(template, 'info', 'exclude'), '/private.txt\n');
+    writeFileSync(join(template, 'info', 'attributes'), 'notes.txt text eol=lf\n');
+    writeFileSync(join(template, 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    writeFileSync(join(template, 'commondir'), join(outside, '.git') + '\n');
+    writeFileSync(join(dir, 'private.txt'), 'keep local');
+    writeFileSync(join(dir, 'notes.txt'), 'first\r\ncheckpoint\r\n');
+    const before = snapshot(outside);
+    const home = sandbox();
+    git(home, 'config', '--file', join(home, '.gitconfig'), 'init.templateDir', '../template');
+    const overrides = source === 'GIT_TEMPLATE_DIR' ? { GIT_TEMPLATE_DIR: '../template' }
+      : source === 'init.templateDir' ? { GIT_CONFIG_PARAMETERS: "'init.templateDir=../template'" } : { HOME: home };
+    await withEnvironment(overrides, () => checkpoint(dir));
+    assert.deepEqual(snapshot(outside), before);
+    assert.equal(existsSync(join(dir, '.git', 'hooks', 'pre-commit')), false);
+    assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+    assert.equal(git(dir, 'check-attr', 'eol', '--', 'notes.txt').trim(), 'notes.txt: eol: lf');
+    assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first\ncheckpoint\n');
   });
 
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
