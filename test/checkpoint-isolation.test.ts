@@ -264,6 +264,7 @@ for (const source of ['GIT_TEMPLATE_DIR', 'init.templateDir', 'user template'] a
     const dir = profile(application()), template = join(dirname(dir), 'template'), outside = application();
     mkdirSync(join(template, 'info'), { recursive: true });
     mkdirSync(join(template, 'hooks'));
+    writeFileSync(join(template, 'info', 'sparse-checkout'), '/*\n!/private.txt\n');
     writeFileSync(join(template, 'info', 'exclude'), '/private.txt\n');
     writeFileSync(join(template, 'info', 'attributes'), 'notes.txt text eol=lf\n');
     writeFileSync(join(template, 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
@@ -277,6 +278,7 @@ for (const source of ['GIT_TEMPLATE_DIR', 'init.templateDir', 'user template'] a
       : source === 'init.templateDir' ? { GIT_CONFIG_PARAMETERS: "'init.templateDir=../template'" } : { HOME: home };
     await withEnvironment(overrides, () => checkpoint(dir));
     assert.deepEqual(snapshot(outside), before);
+    assert.equal(readFileSync(join(dir, '.git', 'info', 'sparse-checkout'), 'utf8'), '/*\n!/private.txt\n');
     assert.equal(existsSync(join(dir, '.git', 'hooks', 'pre-commit')), false);
     assert.equal(git(dir, 'ls-files', 'private.txt'), '');
     assert.equal(git(dir, 'check-attr', 'eol', '--', 'notes.txt').trim(), 'notes.txt: eol: lf');
@@ -315,6 +317,50 @@ test('checkpoint respects the launcher’s encoding round-trip check', async () 
   writeFileSync(join(dir, 'little.utf16'), Buffer.from([0xff, 0xfe, 65, 0]));
   await withEnvironment({ LC_ALL: 'C', GIT_CONFIG_PARAMETERS: "'core.checkRoundtripEncoding=UTF-16'" },
     () => assert.rejects(checkpoint(dir), /from UTF-16 to UTF-8 and back is not the same/));
+  assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
+});
+
+for (const source of ['GIT_ATTR_SOURCE', 'attr.tree'] as const)
+  test('checkpoint respects the profile attribute tree selected with ' + source, async t => {
+    const cwd = application(), dir = profile(cwd);
+    git(dir, 'init', '-q', '-b', 'main');
+    git(dir, 'config', 'filter.redact.clean', "sed 's/first/redacted/'");
+    git(dir, 'config', 'filter.redact.required', 'true');
+    writeFileSync(join(dir, '.gitattributes'), 'notes.txt filter=redact\n');
+    git(dir, 'add', '.gitattributes');
+    const tree = git(dir, 'write-tree').trim();
+    git(dir, 'rm', '-q', '-f', '.gitattributes');
+    const policy = source === 'GIT_ATTR_SOURCE' ? { GIT_ATTR_SOURCE: tree } : { GIT_CONFIG_PARAMETERS: "'attr.tree=" + tree + "'" };
+    const selected = execFileSync('git', ['check-attr', 'filter', '--', 'notes.txt'], { cwd: dir, encoding: 'utf8', env: { ...env, ...policy } });
+    if (!selected.includes('filter: redact')) return t.skip('Git lacks ' + source);
+    await withEnvironment({ ...policy, GIT_DIR: join(cwd, '.git') }, () => checkpoint(dir));
+    assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'redacted checkpoint');
+    assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), 'first checkpoint');
+  });
+
+test('checkpoint keeps case-insensitive exclusions selected by the launcher', async () => {
+  const dir = profile(application());
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'core.ignoreCase', 'false');
+  writeFileSync(join(dir, '.gitignore'), '/private.txt\n');
+  writeFileSync(join(dir, 'PRIVATE.TXT'), 'keep local');
+  await withEnvironment({ GIT_CONFIG_PARAMETERS: "'core.ignoreCase=true'" }, () => checkpoint(dir));
+  assert.equal(git(dir, 'ls-files', 'PRIVATE.TXT'), '');
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
+test('checkpoint respects files excluded by a launcher’s sparse checkout', async t => {
+  const dir = profile(application());
+  git(dir, 'init', '-q', '-b', 'main');
+  mkdirSync(join(dir, '.git', 'info'), { recursive: true });
+  writeFileSync(join(dir, '.git', 'info', 'sparse-checkout'), '/*\n!/private.txt\n');
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  const policy = { LC_ALL: 'C', GIT_CONFIG_PARAMETERS: "'core.sparseCheckout=true' 'core.sparseCheckoutCone=false'" };
+  const probe = spawnSync('git', ['add', '--dry-run', '-A', '--', '.'], { cwd: dir, env: { ...env, ...policy } });
+  if (probe.status === 0) return t.skip('Git does not enforce sparse checkout on add');
+  assert.match(probe.stderr.toString(), /sparse-checkout/);
+  await withEnvironment(policy, () => assert.rejects(checkpoint(dir), /sparse-checkout/));
+  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
   assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
 });
 

@@ -23,6 +23,7 @@ function checkpointGit(directory: string) {
   const global = process.env.GIT_CONFIG_GLOBAL !== undefined, system = process.env.GIT_CONFIG_SYSTEM !== undefined;
   env.GIT_CONFIG_NOSYSTEM = system ? '1' : process.env.GIT_CONFIG_NOSYSTEM;
   env.GIT_ATTR_NOSYSTEM = process.env.GIT_ATTR_NOSYSTEM;
+  env.GIT_ATTR_SOURCE = process.env.GIT_ATTR_SOURCE; // Resolved in the profile repository only.
   if (global) env.GIT_CONFIG_GLOBAL = '/dev/null';
   const overridden = global || system || !!process.env.GIT_CONFIG_PARAMETERS || Number(process.env.GIT_CONFIG_COUNT) > 0;
   const prefix = ['-C', directory];
@@ -61,7 +62,7 @@ function checkpointGit(directory: string) {
     const template = mkdtempSync(resolve(tmpdir(), 'optchat-template-'));
     try {
       mkdirSync(join(template, 'info'));
-      for (const file of ['exclude', 'attributes']) {
+      for (const file of ['exclude', 'attributes', 'sparse-checkout']) {
         const path = resolve(directory, source, 'info', file), stat = lstatSync(path, { throwIfNoEntry: false });
         if (!stat) continue;
         if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
@@ -75,8 +76,9 @@ function checkpointGit(directory: string) {
   // without passing unrelated config, such as a worktree override, on to add and commit.
   const configure = async () => {
     if (!overridden) return;
-    const values = await config('--get-regexp', '^core\\.(attributesfile|excludesfile|autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$');
+    const values = await config('--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
+      + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
+      + '|^attr\\.tree$|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$');
     const policy = new Map<string, string>();
     for (const pair of values.split('\0')) if (pair) policy.set(pair.split('\n', 1)[0], pair.replace('\n', '='));
     // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
