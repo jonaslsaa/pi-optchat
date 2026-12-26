@@ -12,7 +12,8 @@ after(() => removeDir(root));
 const sandbox = () => mkdtempSync(join(root, 'p-'));
 // Fixture Git commands always address their own repositories, including while the tested process environment is redirected.
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
-const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', env });
+// Finish fixture writes before taking the snapshot. A background maintenance job can otherwise remove its own lock mid-test.
+const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...args], { cwd, encoding: 'utf8', env });
 function snapshot(dir: string): Record<string, unknown> {
   return Object.fromEntries(readdirSync(dir).map(name => {
     const path = join(dir, name), stat = lstatSync(path);
