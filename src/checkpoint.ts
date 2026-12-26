@@ -96,8 +96,8 @@ function checkpointGit(directory: string) {
         const name = relative(root, target);
         if (!name || isAbsolute(name) || name === '..' || name.startsWith('..' + sep)) continue;
         if (!existsSync(target) && lstatSync(join(dirname(template), name), { throwIfNoEntry: false })) {
-          const rules = key === 'core.excludesfile' ? 'info/exclude' : 'info/attributes';
-          throw new Error('Git template ' + key + ' needs ' + target + ', which OptChat does not install. Use ' + rules + ' and follow docs/storage.md to recover.');
+          throw new Error('Git template ' + key + ' needs ' + target + ', which OptChat does not install. '
+            + 'Point this setting to a stable, readable file outside the profile and follow docs/storage.md to recover.');
         }
         break;
       }

@@ -504,7 +504,7 @@ for (const key of ['core.excludesFile', 'core.attributesFile'] as const)
     if (exclude) assert.match(git(native, 'check-ignore', 'private.txt'), /private\.txt/);
     else assert.match(git(native, 'check-attr', 'filter', '--', 'private.txt'), /filter: redact/);
     writeFileSync(join(dir, 'private.txt'), 'keep local');
-    await withEnvironment({ GIT_TEMPLATE_DIR: template }, () => assert.rejects(checkpoint(dir), /template.*core\.(excludesfile|attributesfile)/i));
+    await withEnvironment({ GIT_TEMPLATE_DIR: template }, () => assert.rejects(checkpoint(dir), /template.*core\.(excludesfile|attributesfile).*outside the profile/i));
     assert.equal(git(dir, 'ls-files'), '');
     await assert.rejects(checkpoint(dir), /template installation did not finish/i);
   });
