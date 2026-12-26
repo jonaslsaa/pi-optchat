@@ -65,7 +65,7 @@ When Pi disables project-local files (for example with `--no-approve`), OptChat 
 
 You can switch to a global profile or **none** for a session. The next fresh launch in the project loads its project profile again. A resumed project session keeps its original directory even when launched elsewhere. If its profile is busy and the session already has messages, use `/optchat profile` to start another session.
 
-New project profiles have a `project-id` file. Keep it with the rest of the profile when backing up and restoring. Recreating a profile in the same directory gives it a new ID, so older sessions refuse to open it. Earlier profiles without IDs still work with their original sessions. If creation was interrupted, restore the missing files or move the incomplete directory aside before trying again.
+New project profiles have a `project-id` file. Keep it with the rest of the profile when backing up and restoring. Close all Pi windows using a profile before moving or deleting it. Recreating a profile in the same directory gives it a new ID, so older sessions refuse to open it. Earlier profiles without IDs still work with their original sessions. If creation was interrupted, restore the missing files or move the incomplete directory aside before trying again.
 
 Creation adds `/.pi/optchat/` to Git's local exclude file when needed. Resolve any tracked profile data or conflicting `.gitignore` rules before opening the profile. `.pi`, `.pi/optchat`, and the checkpoint `.git` must be real directories. Keep `config.json`, `AGENTS.md` and any `project-id` as regular files. Back up the profile before removing its worktree.
 

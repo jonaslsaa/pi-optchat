@@ -15,6 +15,7 @@ import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { readRuns } from '../src/run-record.ts';
 import { queuedWindows } from '../src/runs.ts';
+import { joinHeadless } from '../src/window-bridge.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { profilePickerUI, removeDir } from './support.ts';
 
@@ -194,6 +195,38 @@ test('an original session cannot open or join a replacement at the same path, bu
   const restored = await start(dir, { bound });
   try { assert.deepEqual(restored.errors, []); assert.deepEqual(restored.bindings(), [bound]); }
   finally { await restored.close(); }
+});
+
+test('a live owner rejects prompts, forwarded requests and settings changes after a project is replaced', async () => {
+  const dir = repository(), ref = project(dir);
+  saveConfig(ref.dir, { ...loadConfig(ref.dir), main: { ...fixture, model: 'not-available' } });
+  let edits = 0;
+  const owner = await start(dir, { mode: 'tui', ui: { editor: async () => {
+    if (++edits === 1) {
+      renameSync(ref.dir, join(sandbox(), 'original'));
+      writeFileSync(join(project(dir).dir, 'AGENTS.md'), 'Replacement instructions');
+    }
+    return 'Edit for the original profile';
+  } } });
+  const client = await joinHeadless(ref.dir);
+  let files: string[];
+  try {
+    await owner.session.prompt('/optchat instructions');
+    const replacement = discoverProjectProfile(dir)!;
+    assert.notEqual(replacement.id, ref.id);
+    files = readdirSync(replacement.dir);
+    const config = loadConfig(replacement.dir);
+    await owner.session.prompt('Do not use the replacement');
+    await assert.rejects(client.ask('Do not forward to a different project', dir), /different project profile/);
+    await owner.session.prompt('/optchat instructions');
+    await owner.session.extensionRunner.emit({ type: 'model_select', model: owner.session.model!, previousModel: undefined, source: 'set' });
+    assert.match(owner.notes.join('\n'), /Could not save the main model.*different project profile/);
+    assert.deepEqual(owner.sent, []); assert.equal(edits, 1, 'the replacement instructions never reach the editor');
+    assert.deepEqual(loadConfig(replacement.dir), config);
+    assert.equal(readFileSync(join(replacement.dir, 'AGENTS.md'), 'utf8'), 'Replacement instructions');
+  } finally { client.close(); await owner.close(); }
+  assert.deepEqual(owner.errors, []);
+  assert.deepEqual(readdirSync(ref.dir), files, 'shutdown also leaves the new profile untouched');
 });
 
 test('path-only sessions still work with unmarked profiles, never with new ones, and an invalid ID is refused', async () => {
@@ -558,6 +591,12 @@ test('an RPC window can join an existing project owner using the project directo
   } finally { await owner.close(); }
 });
 
+async function waitDisconnected(window: Awaited<ReturnType<typeof start>>) {
+  const connected = () => { const role = window.role(); return role?.role === 'window' && role.connected; };
+  for (let i = 0; i < 200 && connected(); i++) await sleep(10);
+  assert.equal(connected(), false);
+}
+
 test('a disconnected RPC window refuses replacement storage, then reconnects to its restored owner', async () => {
   const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
   let owner: Awaited<ReturnType<typeof start>> | undefined = await start(dir);
@@ -612,9 +651,34 @@ test('closing a disconnected RPC window does not recreate a removed project for 
   try {
     try { await window.session.prompt('Do not recreate the project'); }
     finally { await owner.close(); }
+    await waitDisconnected(window);
     renameSync(ref.dir, join(sandbox(), 'original'));
   } finally { await window.close(); }
   assert.ok(!existsSync(ref.dir));
+  assert.deepEqual(window.errors, []);
+  assert.match(window.notes.join('\n'), /could not save this window’s handoff.*manual recovery/);
+});
+
+test('after a failed /complete, a persistent RPC window resumes normal delivery and suspends on close', async () => {
+  const dir = repository(), ref = project(dir), owner = await start(dir);
+  const window = await start(dir, { persist: true, lifecycle: true });
+  try {
+    try { await window.session.prompt('Initial request'); }
+    finally { await owner.close(); }
+    await waitDisconnected(window);
+    const queue = join(ref.dir, 'remote-windows');
+    if (existsSync(queue)) renameSync(queue, join(sandbox(), 'old-queue'));
+    writeFileSync(queue, 'occupied');
+    await window.session.prompt('/complete');
+    assert.ok(window.notes.some(text => text.includes('remote-windows')));
+    assert.equal(readFileSync(queue, 'utf8'), 'occupied');
+    unlinkSync(queue);
+    await window.session.prompt('Continue the same conversation');
+    assert.equal(window.sent.length, 2);
+    const [queued] = queuedWindows(ref.dir);
+    assert.ok(queued && !queued.completing);
+  } finally { await window.close(); }
+  assert.equal(queuedWindows(ref.dir)[0].reason, undefined);
 });
 
 test('a persistent project window resumes and starts another conversation after /complete on the same worktree', async () => {

@@ -391,18 +391,32 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }
+      if (late) { command.ui.notify('This conversation is already completing.', 'info'); return; }
       checkProfile();
       let text: string | undefined;
-      late = [];
-      // Wait for an in-flight registration before notifying `completing`, so a reply landing now can't leave the owner writable.
-      if (syncing) await syncing;
-      if (connection && registered && !notifiedCompleting && owns.includes('completing')) {
-        notifiedCompleting = true;
-        await connection.request('completing').catch(() => {});
-      } else if (task !== undefined && !registered) {
-        queueWindow(checkProfile(), self()); queued = true;
+      const buffered: string[] = [];
+      late = buffered;
+      const cancel = (error: unknown, missed: string[] = []) => {
+        late = undefined; notifiedCompleting = false;
+        // A failed handoff returns incoming reports to the ordinary conversation.
+        for (const item of [...missed, ...buffered]) deliver(item);
+        throw error;
+      };
+      try {
+        // Wait for an in-flight registration before notifying `completing`, so a reply landing now can't leave the owner writable.
+        if (syncing) await syncing;
+        checkProfile();
+        if (connection && registered && !notifiedCompleting && owns.includes('completing')) {
+          notifiedCompleting = true;
+          await connection.request('completing').catch(() => {});
+        } else if (task !== undefined && !registered) {
+          queueWindow(dir, self()); queued = true;
+        }
+        if (!command.isIdle()) { command.abort(); await command.waitForIdle(); }
+        checkProfile();
+      } catch (error) {
+        cancel(error);
       }
-      if (!command.isIdle()) { command.abort(); await command.waitForIdle(); }
       if (closed) return;
       // Any guidance or subagent report steered into Pi's queue that never reached the session (aborted before the next tool
       // boundary) joins whatever arrived on the wire after `/complete` started. Both go through the same undelivered/unread path.
@@ -431,7 +445,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const all = [...missed, ...late];
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
-      await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
+      try { await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread }); }
+      catch (error) { cancel(error, missed); }
       pi.appendEntry(COMPLETED_TYPE, { window: id });
       completed = true; clearInterval(reconnect); publish();
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
@@ -442,13 +457,14 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     async close() {
       closed = true; clearInterval(reconnect);
       pi.setActiveTools(pi.getActiveTools().filter(name => name !== 'tell_main')); // A host may reuse the session as the owner.
-      if (!completed && (!persistent || late)) await end('disconnected');
-      else {
-        if (!completed && persistent && connection && registered && owns.includes('suspend')) {
+      try {
+        if (!completed && (!persistent || late)) await end('disconnected');
+        else if (!completed && persistent && connection && registered && owns.includes('suspend')) {
           await connection.request('suspend', undefined, undefined, { timeout: 500 }).catch(() => {});
         }
-        connection?.close();
-      }
+      } catch (error) {
+        ctx.ui.notify(`OptChat could not save this window’s handoff. ${error instanceof Error ? error.message : String(error)} Keep the Pi session for manual recovery.`, 'error');
+      } finally { connection?.close(); }
     },
   };
 
