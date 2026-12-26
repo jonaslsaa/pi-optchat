@@ -13,17 +13,17 @@ import { abortable, HOME_SPAWN, modelsTool, openSubagentSession, SPAWN, type Chi
 import { memoryTools } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
 import { parseSkillBlocks } from './skills.ts';
-import { noteRefusal } from './limits.ts';
+import { noteRefusal, type LimitsTarget } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { memoryGeneration } from './replica-sync.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { Report, ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { childInput, formatWindowOpened } from './core/messages.ts';
-import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { INTERRUPTED_HANDOFF, retainedHandoff, alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
-import { atomicWrite, publishFile } from './store.ts';
+import { publishFile } from './store.ts';
 import { UsageLedger } from './usage.ts';
 import { AGENT_OPENED_WINDOW, fullChat, runLabel, runTranscript, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
@@ -68,13 +68,15 @@ const STOPPED: Record<StopCause, string> = {
 };
 const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
 interface Options { parentSession?: string; usage?: UsageLedger; createSession?: typeof createAgentSession;
+  /** A worktree profile may disappear or be replaced while children are still stopping. */
+  canPersist?: () => boolean;
   now?: () => number;
   /** A worker may use its desktop only for the lifetime of a live Home grant. */
   allowComputer?: boolean;
   desktopSignal?: AbortSignal;
   probeComputer?: typeof probeComputer;
   /** The profile's folder where the children's answers keep the subscription's limits (limits.ts): the headers of each, and the refusal one ends in. */
-  limits?: string;
+  limits?: LimitsTarget;
   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
   builtins?: () => Iterable<string>;
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
@@ -139,7 +141,7 @@ export class Children {
     private readonly profileDirectory: string, private readonly options: Options = {}) {
     this.memory = childMemory(memory, profileDirectory);
     this.desktop = computerAvailability(options.probeComputer, this.deferring.signal);
-    this.history = new RunHistory(profileDirectory);
+    this.history = new RunHistory(profileDirectory, options.canPersist);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
       if (placement(run) === 'machine' || !run.sessionFile || !options.usage) continue;
@@ -454,6 +456,7 @@ export class Children {
         signal?.throwIfAborted();
         if (cancelled()) throw new Error('Parent or profile is stopping.');
         const id = root?.ids[launched.length] ?? randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
+        if (!this.history.canPersist()) throw new Error('Cannot start a subagent while its project is unavailable.');
         const session = await this.open({ id, directory, depth, connected, computer, signal, model: task.model, thinking: task.thinking,
           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
@@ -488,6 +491,18 @@ export class Children {
   /** New and resumed sessions have the same capabilities. Desktop tasks cannot delegate. */
   private async open(o: ChildSession & { computer?: boolean }) {
     const { id, directory, connected } = o;
+    if (this.options.canPersist) {
+      // Pi writes each child transcript beside RunHistory, independently of our
+      // metadata. Guard only this project child's manager at Pi's write hook, so
+      // even a reply already in flight cannot append to a replacement profile.
+      const manager = o.sessionManager;
+      if (typeof manager._persist !== 'function') throw new Error('This Pi version cannot protect project subagent transcripts.');
+      const persist = manager._persist.bind(manager);
+      manager._persist = entry => {
+        if (!this.history.canPersist()) throw new Error('Cannot save a child transcript while its project is unavailable.');
+        persist(entry);
+      };
+    }
     const context = { ...o, memory: this.memory, registry: this.registry, settings: () => this.settings, builtins: this.options.builtins?.() ?? [],
       instructions: this.instructions, warn: this.warn, limits: this.options.limits, now: this.options.now,
       createSession: this.options.createSession, cleanup: async (session: AgentSession) => { await this.shutdown(session); this.dispose(session); },
@@ -1249,6 +1264,9 @@ export class Children {
    */
   private registerWindow(window: RemoteWindow) {
     const { id, task, cwd, model, thinking, title, pid, session, after, completing, persistent } = window, known = this.history.records.get(id);
+    // A project window retrying delivery can still replace an undelivered
+    // interruption. Do not reopen the run or restore ordinary routing.
+    if (this.options.canPersist && completing && known?.window && known.handoff && !known.handoff.delivered && known.handoff.reason !== 'complete') return false;
     if (known && (placement(known) !== 'window' || (known.window?.completing || this.completingWindows.has(id)) && !completing)) {
       throw new Error(`${id} is already ${known.handoff || known.window?.completing || this.completingWindows.has(id) ? 'ending or ended' : 'a run'} in this profile`);
     }
@@ -1272,7 +1290,8 @@ export class Children {
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     const held = run.queuedReports?.map(r => r.text) ?? [];
     delete run.queuedReports;
-    const unread = [...held, ...(written?.unread ?? [])];
+    const earlier = this.options.canPersist ? run.handoff?.unread : undefined;
+    const unread = [...(earlier ?? []), ...held, ...(written?.unread ?? [])];
     run.handoff = { reason, ...(unread.length ? { unread } : {}) }; run.ended = Date.now();
     if (written?.undelivered?.length) {
       const now = Date.now();
@@ -1281,6 +1300,9 @@ export class Children {
     transition(run, reason === 'complete' ? 'completed' : 'interrupted');
     this.save(run);
     this.inheritChildren(run.id);
+  }
+  private unqueue(id: string) {
+    if (this.history.canPersist()) unqueueWindow(this.profileDirectory, id);
   }
   /** Explicitly ends a connected RPC window (live or suspended), committing its interrupted ending and transcript copy
    * immediately and returning the background handoff delivery promise (undefined when already ended or never registered). */
@@ -1305,7 +1327,7 @@ export class Children {
     const reason = queued?.reason ?? 'disconnected';
     this.prepareRemoteEnd(run, reason, queued);
     this.keepTranscript(run);
-    unqueueWindow(this.profileDirectory, id);
+    this.unqueue(id);
     const work = this.deliverHandoff(run, undefined, queued?.text)
       .catch(error => this.warn(`Could not deliver handoff for window ${id}: ${String(error)}`))
       .finally(() => { this.completions.delete(work); this.changed(); });
@@ -1316,7 +1338,11 @@ export class Children {
   async endRemote(id: string, reason: FinishReason, written?: RemoteHandoff) {
     this.completingWindows.delete(id);
     const run = this.history.records.get(id);
-    if (!run?.window || run.handoff) return;
+    if (!run?.window) return;
+    if (run.handoff) {
+      if (!this.options.canPersist || reason !== 'complete' || run.handoff.reason === 'complete') return;
+      if (run.handoff.delivered) throw new Error(INTERRUPTED_HANDOFF);
+    }
     this.prepareRemoteEnd(run, reason, written);
     const work = this.deliverHandoff(run, undefined, written?.text);
     this.completions.add(work);
@@ -1339,11 +1365,16 @@ export class Children {
       if (!window.reason && alive(window.pid)) continue;
       const known = this.history.records.get(window.id);
       if (known && placement(known) === 'machine') continue;
+      // The owner's fallback did not include the sender's final text or unread
+      // messages. Never discard a late project handoff as if it were the same one.
+      if (this.options.canPersist && window.reason === 'complete' && known?.handoff?.delivered && known.handoff.reason !== 'complete') {
+        this.warn(retainedHandoff(window.id)); continue;
+      }
       // A persistent window that closed or crashed without `/complete` or an explicit end is suspended, not ended.
       if (window.persistent && !window.reason && !window.completing) {
         try {
           if (!known) { this.registerWindow(window); suspendedNew.push(window); }
-          unqueueWindow(this.profileDirectory, window.id);
+          this.unqueue(window.id);
         } catch (error) { this.warn(`Could not recover suspended window ${window.id}: ${String(error)}`); }
         continue;
       }
@@ -1358,8 +1389,8 @@ export class Children {
             if (run.handoff?.reason === reason) this.inheritChildren(run.id);
             else this.prepareRemoteEnd(run, reason, window);
             pending.push({ id: window.id, run, written: window });
-          } else unqueueWindow(this.profileDirectory, window.id);
-        } else unqueueWindow(this.profileDirectory, window.id);
+          } else this.unqueue(window.id);
+        } else this.unqueue(window.id);
       } catch (error) { this.warn(`Could not take the handoff of window ${window.id}: ${String(error)}`); }
     }
     const pendingIds = new Set(pending.map(item => item.id));
@@ -1378,7 +1409,7 @@ export class Children {
       for (const { id, run, written } of pending) {
         try {
           await this.deliverHandoff(run, undefined, written.text);
-          if (run.handoff?.delivered) unqueueWindow(this.profileDirectory, id);
+          if (run.handoff?.delivered) this.unqueue(id);
         } catch (error) { this.warn(`Could not take the handoff of window ${id}: ${String(error)}`); }
       }
       for (const run of eligible) await this.deliverHandoff(run);
@@ -1418,6 +1449,7 @@ export class Children {
           summary = withUndelivered(run, `Automatic summary unavailable: ${String(error)}\nInitial request: ${run.task}\nLast recorded result: ${run.report ?? 'No final answer recorded.'}\nRead the saved transcript or run metadata for the full work and user corrections.`);
         }
       }
+      if (run.handoff !== handoff) return; // A retried project handoff superseded this interruption while the compactor ran.
       if (inherited.length) {
         const labels = inherited.map(child => {
           const status = child.cutOff ? 'cut off; tell resumes it' : child.pausedOnClose ? 'paused; tell resumes it' : child.state;
@@ -1439,13 +1471,15 @@ export class Children {
   }
   /** A window in its own process keeps its transcript in its host's Pi sessions, which may go away: the handoff's evidence is a copy in this profile. */
   private keepTranscript(run: RunInfo) {
+    if (!this.history.canPersist()) return;
     const from = run.window?.session;
     if (run.sessionFile || !from || !existsSync(from)) return;
-    const copy = join(this.profileDirectory, 'runs', `${run.id}.jsonl`);
+    let copy: string | undefined;
     try {
       const own = windowEntries(from, run.id, run.window?.after);
       if (!own.length) return;
-      atomicWrite(copy, own.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      copy = this.history.saveTranscript(run.id, own.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      if (!copy) return;
       run.sessionFile = copy; this.save(run);
     } catch (error) { this.warn(`Could not copy the transcript of window ${run.id}: ${String(error)}`); return; }
     // Its turns, the handoff's too, count as this profile's, as a subagent's do.

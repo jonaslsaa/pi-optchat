@@ -45,12 +45,18 @@ This opens that **same agent's session** as a normal Pi chat: its task, previous
 
 ## Headless and RPC runs
 
-For headless use (`pi -p`, `--mode rpc`, other extensions' runners), pass `--optchat-profile work`.
+Headless Pi (`pi -p`, `--mode rpc`, other extensions' runners) loads the project profile for its working directory when one exists and Pi trusts the project. `--optchat-profile work` explicitly selects a global profile, and resumed sessions retain their saved binding. Print and RPC modes do not show profile pickers, but they do not disable OptChat.
 
-- Without it, and without a saved profile in a resumed session, a headless run is plain Pi with no OptChat memory.
+- Pi can skip project-local files in unattended sessions. Check the project's trust settings if an expected project profile doesn't open. A saved project binding requires project trust.
+- Without a project, explicit profile or saved binding, a headless run is plain Pi with no OptChat memory. Saved defaults and `OPTCHAT_PROFILE` apply only to interactive Pi.
+- `--no-optchat` explicitly runs plain Pi, bypassing profile discovery, bindings and connections for that process.
 - If the requested profile can't open (misspelled, deleted, or busy and not joinable, see below), the run reports the error and doesn't answer.
 
-In RPC and SDK hosts that create sessions themselves (Pi Web), send `/optchat profile work` as the first message of a new session. A second RPC session on a profile that is already open becomes a connected window (next section).
+A child in the same worktree loads its project profile by default. Use `--optchat-profile work` to share a global profile instead, or `--no-optchat` to run independently. To give children separate project memories, launch each in its own Git repository or linked worktree with a project profile.
+
+In RPC and SDK hosts such as Pi Web, send `/optchat profile work` as the first message of an unbound session. If the working directory already selects a project, pass `--optchat-profile work` at launch to override it.
+
+Worker services and worker windows use their explicit workspace even when launched inside a project. With `--optchat-worker-window`, the value of `--optchat-profile` is only a display label.
 
 ### RPC hosts: the OptChat app and T3 Code
 
@@ -66,6 +72,8 @@ Hosts that drive Pi over RPC start one `pi --mode rpc` process per thread or win
 - `/tell-main <message>` reaches the main agent, and so does the window's agent with `tell_main` (when you ask it to, or for a question or finding the main agent needs now); the main agent reads that as a "Connected agent message", not as yours (an owner on pi-optchat 0.12.3 or older labels it as yours), and can reply with `tell` while the window is connected (a window on pi-optchat 0.12.6 or older won't advertise support and `tell` refuses it until it updates and restarts). The main chat has no `tell_main`.
 - `/complete` ends it: the window writes its handoff as one more turn of its own (as above), and the owner logs it. A prompt after that starts a new connected conversation in the same session, with a new ID and without the completed one in its context or handoff, also when the host resumes that session later. A window that closes without `/complete` (a new session, the host stopping it, a crash or a hard kill) is handed off by the owner's compactor from the window's Pi transcript, marked **interrupted**. The owner keeps a copy of that transcript in the profile, so `zoom("<id>")` works after the host deletes the thread.
 - If no owner is reachable (none is open, or a `pi -p` run holds the profile), the window still works from the memory on disk, and its handoff waits in the profile's `remote-windows/` for the next Pi that opens it. A window checks for an owner every 5 seconds and registers with one that opens or restarts, which then hands it off when it ends, so a window killed later is not lost.
+- If the project profile disappears or is replaced, the window refuses to reconnect or queue the handoff there. Restore the original profile with its `project-id` and retry `/complete` **before closing the window**. Once the owner or offline queue records an ending, a live retry attempts final delivery only. A reopened window starts a new conversation.
+- If the owner already delivered an interrupted handoff, the window reports the conflict and keeps the final handoff in the original profile's `remote-windows/<id>.json` for manual recovery. If the window closes while neither the owner nor the profile can receive the handoff, the handoff and unread reports can be lost. Keep the Pi session for manual recovery.
 - Opening a window sends the main agent nothing. Its first message tells the main agent on its next turn, as in a terminal window. A window in its own process can't be deleted from the owner's Agents page while it runs.
 - Known gaps: an idle window killed after the owner restarted, before it re-registered (within 5 seconds), is handed off only when an owner next opens the profile. Liveness is checked by process ID, which the OS may reuse. Once the owner exits, no process owns the profile until a Pi opens it again; windows keep working from disk meanwhile.
 

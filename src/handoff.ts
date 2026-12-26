@@ -2,7 +2,7 @@ import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { isRetryableAssistantError, type AssistantMessage } from '@earendil-works/pi-ai';
 import { reasoningFor } from './compactor.ts';
-import { noteLimits, noteRefusal } from './limits.ts';
+import { noteLimits, noteRefusal, type LimitsTarget } from './limits.ts';
 import type { ModelChoice } from './profiles.ts';
 import { retryTransient } from './core/compactor.ts';
 import { HANDOFF } from './prompts.ts';
@@ -38,7 +38,7 @@ function formatEvidence({ run, messages, transcriptError }: HandoffEvidence) {
 /** Summarize in one call when possible; otherwise fold chunks with the prior handoff included in the budget. `limits` is the
  * profile's folder where its answers keep the subscription's limits, as the compactor's do. */
 export function createHandoffSummarizer(registry: ModelRegistry, choice: () => ModelChoice,
-  usage: (message: AssistantMessage) => void, retryDelays?: readonly number[], limits?: string) {
+  usage: (message: AssistantMessage) => void, retryDelays?: readonly number[], limits?: LimitsTarget) {
   return async (run: RunInfo, messages: AgentMessage[], descendants: HandoffEvidence[] = [], signal?: AbortSignal) => {
     const selected = choice(), model = registry.find(selected.provider, selected.model);
     if (!model) throw new Error('Profile compactor model unavailable');

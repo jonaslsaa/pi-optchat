@@ -12,7 +12,7 @@ import { computerTool } from './computer-session.ts';
 import { Memory } from './memory.ts';
 import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
-import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
+import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profileOwner, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
@@ -34,7 +34,7 @@ import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
 import { parseSelection, stageSelection } from './import/plan.ts';
 import { chooseImport, showProgress } from './import/ui.ts';
-import { noteLimits, noteRefusal } from './limits.ts';
+import { noteLimits, noteRefusal, type LimitsTarget } from './limits.ts';
 import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
@@ -46,8 +46,10 @@ import { openConnectedWindow, registerConnectedRenderer } from './connected-wind
 import { openRemoteWindow, ROLE_STATUS, type Role } from './rpc-window.ts';
 import { createHandoffSummarizer } from './handoff.ts';
 import { mainTitle, TabTitle } from './title.ts';
+import { pickProfile, preferredProfile, type ProfileOption } from './profile-picker.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
+import { checkProjectIdentity, createProjectProfile, discoverProjectProfile, parseProfileBinding, prepareProfile, profileBinding, ProjectIdentityError, projectLocation, projectProfileAt, resolveProfile, sameProfile, type ProfileChoice, type ProfileSelection } from './project-profiles.ts';
 
 const binding = 'optchat.profile', workerBinding = 'optchat.worker-workspace';
 // Worker session bindings identify a workspace, not the symlink used to reach it.
@@ -58,7 +60,10 @@ function workspacePath(dir: string) {
 /** The profile a session is bound to; the latest binding wins. */
 function boundProfile(entries: readonly FileEntry[]) {
   const saved = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === binding);
-  return record(saved?.data) && typeof saved.data.name === 'string' ? saved.data.name : undefined;
+  if (!saved) return undefined;
+  const profile = parseProfileBinding(saved.data);
+  if (profile === undefined) throw new Error('Invalid OptChat profile binding.');
+  return { profile, guarded: record(saved.data) && saved.data.name === profileBinding(profile).name };
 }
 const CONNECT_MODES = ['auto', 'join', 'off'] as const;
 /** Print mode routes `process.stdout` to stderr so only the answer reaches stdout; the joined reply goes to fd 1 itself. */
@@ -69,7 +74,7 @@ async function printReply(text: string) {
     catch (error) { if (!record(error) || error.code !== 'EAGAIN') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
   }
 }
-interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; reports: PendingReports; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
+interface Active { profile: ProfileSelection; name: string; session: string; dir: string; limits: LimitsTarget; config: ProfileConfig; memory: Memory; inbox: Inbox; reports: PendingReports; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
 export const version = ((): string | undefined => {
@@ -78,10 +83,28 @@ export const version = ((): string | undefined => {
     return data && typeof data === 'object' && 'version' in data && typeof data.version === 'string' ? data.version : undefined;
   } catch { return undefined; }
 })();
+const commandDescription = 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports';
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
 export default function optchat(pi: ExtensionAPI) {
   let active: Active | undefined;
+  const suspendedTools = new Set<string>();
+  const suspendTools = () => {
+    // Tool names can overlap with other extensions. Hide only the registrations Pi took from us,
+    // including optional tools such as computer and complete_window if they were registered.
+    // Pi can rename our command to optchat:2 when another extension took /optchat.
+    const source = pi.getCommands().find(c => c.source === 'extension' && c.description === commandDescription)?.sourceInfo.path;
+    const ours = new Set(pi.getAllTools().filter(t => t.sourceInfo.path === source).map(t => t.name));
+    const tools = pi.getActiveTools();
+    // Only an RPC window re-enables tell_main.
+    for (const name of tools) if (ours.has(name) && name !== 'tell_main') suspendedTools.add(name);
+    const keep = tools.filter(name => !ours.has(name));
+    if (keep.length !== tools.length) pi.setActiveTools(keep);
+  };
+  const restoreTools = () => {
+    if (suspendedTools.size) pi.setActiveTools([...new Set([...pi.getActiveTools(), ...suspendedTools])]);
+    suspendedTools.clear();
+  };
   let remote: Awaited<ReturnType<typeof openConnectedWindow>> | undefined;
   /** `pi -p` on a profile another Pi owns: the prompt goes to a subagent in that Pi (--optchat-connect). */
   let joined: Awaited<ReturnType<typeof joinHeadless>> | undefined;
@@ -101,6 +124,13 @@ export default function optchat(pi: ExtensionAPI) {
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
   let fault: string | undefined;
+  // A failed write must block further work. A refused write can be retried
+  // after the original project returns, without clearing an earlier failure.
+  const persistenceFailure = (error: unknown) => {
+    const message = errorText(error);
+    if (!(error instanceof ProjectIdentityError)) fault = message;
+    return message;
+  };
   let idle = () => true;
   const receipts = new Map<AgentMessage, string>();
   let checkpoints = Promise.resolve();
@@ -136,7 +166,8 @@ export default function optchat(pi: ExtensionAPI) {
   const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
   pi.registerFlag('optchat-worker-window', { description: 'Join a connected window in this worker workspace (RPC only)', type: 'string' });
   pi.registerFlag('optchat-worker', { description: 'Serve remote agents in this dedicated workspace (RPC only)', type: 'string' });
-  pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
+  pi.registerFlag('no-optchat', { description: 'Run plain Pi without OptChat memory, profile selection or connections', type: 'boolean', default: false });
+  pi.registerFlag('optchat-profile', { description: 'Named OptChat profile (overrides project autoload in new sessions)', type: 'string' });
   pi.registerFlag('optchat-connect', { description: 'pi -p or RPC on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
   pi.registerFlag('optchat-persist-window', { description: 'Keep an RPC connected window open across disconnects until /complete or an explicit end', type: 'boolean', default: false });
   pi.registerFlag('optchat-agent', { description: 'Open an existing background agent by exact ID in this terminal (TUI only; requires a running profile owner)', type: 'string' });
@@ -149,8 +180,8 @@ export default function optchat(pi: ExtensionAPI) {
     return known;
   };
   /** Pi exits 0 after an extension error; a pipeline must see a failed join. */
-  const joinProfile = async (name: string) => {
-    try { return await joinHeadless(profilePath(name)); }
+  const joinProfile = async (profile: ProfileSelection) => {
+    try { return await joinHeadless(prepareProfile(profile).dir); }
     catch (error) { process.exitCode = 1; throw error; }
   };
   // The main model follows the profile: each pick in Pi is saved to its config.json, and opening the profile picks it again.
@@ -191,13 +222,17 @@ export default function optchat(pi: ExtensionAPI) {
       restored = mainChoice(ctx);
     } finally { restoring = false; }
   };
-  const required = () => { if (!active) throw new Error('Choose an OptChat profile first: /optchat profile'); return active; };
+  const required = () => {
+    if (!active) throw new Error('Choose an OptChat profile first: /optchat profile');
+    checkProjectIdentity(active.profile);
+    return active;
+  };
   /** The status line, and for RPC hosts what this Pi is to its profile (`optchat.role`). A window keeps both itself (rpc-window.ts). */
   const status = (ctx: ExtensionContext) => {
     if (rpcWindow) return;
     const a = active;
     if (ctx.mode === 'rpc') ctx.ui.setStatus(ROLE_STATUS, a ? JSON.stringify({ role: 'owner', profile: a.name } satisfies Role) : undefined);
-    if (!a) { ctx.ui.setStatus('optchat', 'OptChat: choose profile'); return; }
+    if (!a) { ctx.ui.setStatus('optchat', undefined); return; }
     // A display only: a broken import journal is refused where it matters, never here.
     let note = '';
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
@@ -207,6 +242,7 @@ export default function optchat(pi: ExtensionAPI) {
   };
   const flush = () => {
     if (!active) return;
+    checkProjectIdentity(active.profile);
     while (logged < run.length) {
       const message = run[logged];
       const receipt = receipts.get(message);
@@ -242,7 +278,10 @@ export default function optchat(pi: ExtensionAPI) {
       await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
       await recovery;
-      await old.children.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
+      await old.children.close();
+      try { checkProjectIdentity(old.profile); }
+      catch { return; } // Still close memory and release the lock, without recovering into a replacement.
+      flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
       await old.memory.close(); await checkpoints;
     } finally {
@@ -253,85 +292,120 @@ export default function optchat(pi: ExtensionAPI) {
     }
   };
   const CONNECT = 'Start a connected subagent conversation here', BACK = 'Back';
-  const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
-    // Outside the TUI (print, json, RPC hosts) never pick or create a profile: a dialog would hang the host, and a guess could write into the wrong memory.
+  const chooseProfile = async (ctx: ExtensionContext, current?: string | null): Promise<ProfileChoice | undefined> => {
     if (ctx.mode !== 'tui') return undefined;
     const names = listProfiles(), last = lastProfile();
     if (last) names.sort((a, b) => Number(b === last) - Number(a === last));
-    const selected = await ctx.ui.select('OptChat profile', [...names, '+ Create profile']);
-    if (selected !== '+ Create profile') return selected;
+    const choices: ProfileOption[] = names.map(profile => ({ label: profile === 'none' ? 'none (global)' : profile, profile }));
+    // Refuse broken storage on autoload, but leave the other choices available for recovery.
+    try {
+      const location = ctx.isProjectTrusted() ? projectLocation(ctx.cwd) : undefined;
+      if (location) {
+        const project = projectProfileAt(location);
+        choices.push(project ? { label: `${resolveProfile(project).name} (this project)`, profile: project }
+          : { label: '+ Create project profile', create: 'project' });
+      }
+    } catch (error) { ctx.ui.notify(errorText(error), 'warning'); }
+    await Promise.all(choices.map(async choice => {
+      if (!('profile' in choice) || !choice.profile || sameProfile(active?.profile, choice.profile)) return;
+      // An unresponsive lock is still occupied; opening the selection reports the underlying error.
+      if (await profileOwner(resolveProfile(choice.profile).dir).then(owner => !!owner, () => true)) choice.label += ' (in-use)';
+    }));
+    choices.push({ label: '+ Create profile', create: 'global' }, { label: 'none', profile: null });
+    const plainOnCancel = !(active || remote && !remote.ended || rpcWindow || joined);
+    const selected = await pickProfile(ctx, choices, current === undefined ? preferredProfile(ctx, names) : current, plainOnCancel);
+    if (!selected) return plainOnCancel ? null : undefined;
+    if ('profile' in selected) return selected.profile;
+    if (selected.create === 'project') return createProjectProfile(ctx.cwd);
     const name = (await ctx.ui.input('New profile name', 'work or personal'))?.trim();
-    if (!name) return undefined;
+    if (!name) return plainOnCancel ? null : undefined;
     createProfile(name); return name;
   };
-  // An unbound TUI session skips the picker when the choice is clear (#238): /new keeps the window's profile, then OPTCHAT_PROFILE, then a lone profile.
-  const defaultProfile = (ctx: ExtensionContext, event: SessionStartEvent): string | undefined => {
-    if (ctx.mode !== 'tui') return undefined;
+  // Pi reloads extensions on /new. Once the previous session has a message its file carries
+  // the window's choice, including an explicit switch away from the original launch flag.
+  const previousProfile = (event: SessionStartEvent) => {
+    if (event.reason !== 'new' || !event.previousSessionFile) return undefined;
+    try { return boundProfile(parseSessionEntries(readFileSync(event.previousSessionFile, 'utf8')))?.profile; }
+    catch (error) { if (!record(error) || error.code !== 'ENOENT') throw error; }
+  };
+  const defaultProfile = (ctx: ExtensionContext): ProfileChoice | undefined => {
+    const project = ctx.isProjectTrusted() ? discoverProjectProfile(ctx.cwd) : undefined;
+    if (project || ctx.mode !== 'tui') return project;
     const names = listProfiles();
-    // Pi reloads extensions on /new, so the window's profile is only in the previous session's file (written once it has a message).
-    if (event.reason === 'new' && event.previousSessionFile) {
-      try {
-        const kept = boundProfile(parseSessionEntries(readFileSync(event.previousSessionFile, 'utf8')));
-        if (kept && names.includes(kept)) return kept;
-      } catch {}
-    }
     const env = process.env.OPTCHAT_PROFILE?.trim();
     if (env) {
       if (names.includes(env)) return env;
       ctx.ui.notify(`OPTCHAT_PROFILE: no profile named ${env}.`, 'warning');
     }
-    return names.length === 1 ? names[0] : undefined;
+    // No saved default asks the user. Only an explicit picker/session choice of none is plain Pi.
+    return preferredProfile(ctx, names) ?? undefined;
   };
-  const openProfile = async (name: string, ctx: ExtensionContext) => {
-    const dir = profilePath(name);
+  const openProfile = async (profile: ProfileSelection, ctx: ExtensionContext) => {
+    const { name, dir } = prepareProfile(profile);
+    // A project may have moved while Pi held its lock. Check the original ID at
+    // the time a command, model change or connected client uses the directory.
+    const directory = () => { checkProjectIdentity(profile); return dir; };
+    const checkWrite = typeof profile === 'string' ? undefined : directory;
+    const limits = checkWrite ?? dir;
+    const available = () => !stopping && !importing && !pendingImport(directory());
+    let warned = false;
+    const canPersist = () => {
+      try { directory(); warned = false; return true; }
+      catch (error) {
+        if (!warned) ctx.ui.notify(`OptChat cannot save background work. ${errorText(error)}`, 'error');
+        warned = true; return false;
+      }
+    };
     if (!existsSync(dir)) throw new Error(`Profile ${name} does not exist. Use /optchat profile to create it.`);
     // Pi's RPC mode binds extensions twice after new_session/switch_session/fork/clone (setRebindSession, then rebindSession()),
     // so session_start can arrive again for the session this profile already serves. Taking the lock again would meet our own socket.
     // Only the same session is kept: another session without a session_shutdown still fails loudly below.
-    if (active?.name === name && active.session === ctx.sessionManager.getSessionId()) { await restoreMain(ctx, active); showTitle(ctx); status(ctx); return; }
+    if (active && sameProfile(active.profile, profile) && active.session === ctx.sessionManager.getSessionId()) { await restoreMain(ctx, active); showTitle(ctx); status(ctx); return; }
     const unlock = await holdProfile(storeFor(dir), dir, name, describeOwner({ profile: name, pid: process.pid, host: hostname(), cwd: ctx.cwd }), warning => ctx.ui.notify(warning, 'warning'));
     let openingMemory: Memory | undefined;
     try {
-      const config = loadConfig(dir);
+      const config = loadConfig(directory());
       const sessionId = ctx.sessionManager.getSessionId();
-      const usage = new UsageLedger(dir);
+      const usage = new UsageLedger(dir, checkWrite && canPersist);
       const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
-      const reports = new PendingReports(dir);
+      const reports = new PendingReports(dir, checkWrite);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
-        onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
-      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
+        onUsage: account, limits, accepted: () => config.summaryAcceptBytes,
+      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, checkWrite });
       openingMemory = memory;
-      const inbox = new Inbox(dir);
+      const inbox = new Inbox(directory(), checkWrite);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       // Older app owners recognize only the original handoff heading. TUI and other RPC hosts need no compatibility label.
       const legacy = ctx.mode === 'rpc' && pi.getFlag('optchat-connect') === 'off' && launch.appendSystemPrompt?.length
         && !launch.appendSystemPrompt.some(text => text.includes(WINDOW_TOOLS));
-      const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}`,
-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: (batch, texts) => reports.hold(batch, texts),
+      const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(directory())}\n\n${IMPORT_GUIDANCE}`,
+        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, limits, usage, builtins: () => loadedBuiltins(pi), settings: () => config,
+          canPersist: checkWrite && canPersist, hold: (batch, texts) => reports.hold(batch, texts),
           completedLabel: legacy ? 'completed by user' : undefined,
-          summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, dir) });
+          summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, limits) });
       reports.recover(memory);
-      rememberProfile(name);
-      active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      if (typeof profile === 'string') rememberProfile(profile);
+      active = { profile, name, session: sessionId, get dir() { return directory(); }, limits, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      restoreTools();
       syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
-      if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {
+      if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(directory(), children, available, deliverReport, {
         configure: patch => configure(ctx, patch),
-        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, dir),
+        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, limits),
         importer: (action, text) => { const reply = importFromApp(ctx, action, text); replying.add(reply); return reply; },
       });
-      if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(dir, children, () => !stopping && !importing && !pendingImport(dir), text => ctx.ui.notify(text, 'error'));
+      if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(directory(), children, available, text => ctx.ui.notify(text, 'error'));
       untitle = children.subscribe(() => { showTitle(ctx); status(ctx); }); showTitle(ctx);
       unstatus = memory.onChange(() => status(ctx));
       status(ctx);
       // An RPC host (the OptChat app) shows the profile itself; the banner would sit over its first prompt every start.
       if (ctx.mode !== 'rpc') ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
       const queuedReports = reports.ready;
-      if (!pendingImport(dir)) {
+      if (!pendingImport(directory())) {
         // Queued before handoff recovery can start a turn, so a saved window start goes in ahead of that window's handoff.
         for (const r of queuedReports) if (r.quiet) sendReport(reports, r);
         const recover = (work: Promise<void>, what: string) => work.catch(error => ctx.ui.notify(`${what}: ${errorText(error)}`, 'error'));
@@ -339,7 +413,7 @@ export default function optchat(pi: ExtensionAPI) {
         // and an RPC host (the OptChat app) asks its user first, then sends `resume-cut-off` (pi-optchat/files' resumeCutOff).
         recovery = Promise.all([recover(children.recoverHandoffs(), 'Handoff recovery'), ...ctx.mode === 'tui' ? [recover(children.resumeCutOff(), 'Resuming subagents')] : []]).then(() => {});
       }
-      setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
+      setImmediate(() => { if (active?.memory === memory && canPersist() && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
     } catch (error) {
       await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
@@ -355,27 +429,35 @@ export default function optchat(pi: ExtensionAPI) {
   };
 
   /** A busy profile, joined as `pi -p` (its prompt goes to the owner) or as an RPC window (its agent runs here). */
-  const joinBusy = async (name: string, ctx: ExtensionContext, options: Parameters<typeof openRemoteWindow>[3] = {}) => {
-    if (ctx.mode !== 'rpc') { joined = await joinProfile(name); return; }
+  const joinBusy = async (profile: ProfileSelection, ctx: ExtensionContext, options: Parameters<typeof openRemoteWindow>[3] = {}) => {
+    if (ctx.mode !== 'rpc') { joined = await joinProfile(profile); return; }
     const old = rpcWindow; rpcWindow = undefined; await old?.close();
-    rpcWindow = await openRemoteWindow(pi, ctx, name, { persistent: pi.getFlag('optchat-persist-window') === true, ...options }); fault = undefined;
+    restoreTools();
+    rpcWindow = await openRemoteWindow(pi, ctx, profile, { persistent: pi.getFlag('optchat-persist-window') === true, ...options }); fault = undefined;
   };
-  /** Opens `name` here, or joins it where --optchat-connect says to; a busy profile it may not join throws ProfileBusyError. */
-  const openOrJoin = async (name: string, ctx: ExtensionContext) => {
+  /** Opens `profile` here, or joins it where --optchat-connect says to; a busy profile it may not join throws ProfileBusyError. */
+  const openOrJoin = async (profile: ProfileSelection, ctx: ExtensionContext) => {
     const connect = connectFor(ctx);
-    if (connect === 'join') return joinBusy(name, ctx, { requireOwner: true });
-    try { await openProfile(name, ctx); }
+    if (connect === 'join') return joinBusy(profile, ctx, { requireOwner: true });
+    try { await openProfile(profile, ctx); }
     catch (error) {
-      if (error instanceof ProfileBusyError && connect === 'auto') return joinBusy(name, ctx);
+      if (error instanceof ProfileBusyError && connect === 'auto') return joinBusy(profile, ctx);
       throw error;
     }
   };
+  const plainPi = (ctx: ExtensionContext) => {
+    fault = undefined;
+    suspendTools();
+    status(ctx);
+  };
   pi.on('session_start', async (event, ctx) => {
     stopping = false;
-    const entries = ctx.sessionManager.getEntries(), boundName = boundProfile(entries);
+    // A process-wide opt-out also bypasses discovery, saved bindings and connection flags.
+    // Do not rewrite a resumed conversation's binding merely because this launch disabled OptChat.
+    if (pi.getFlag('no-optchat') === true) { plainPi(ctx); return; }
+    const entries = ctx.sessionManager.getEntries();
     // A session with conversation in it belongs to its profile. One that is only bound (a fresh `/optchat profile` session) may still pick another.
     const populated = entries.some(e => e.type === 'message' || e.type === 'custom_message');
-    const settled = boundName !== undefined && populated;
     const savedWorker = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === workerBinding);
     const flag = pi.getFlag('optchat-profile');
     try {
@@ -401,7 +483,21 @@ export default function optchat(pi: ExtensionAPI) {
         });
         return;
       }
-      if (boundName && typeof flag === 'string' && flag !== boundName) throw new Error(`Session belongs to ${boundName}; cannot resume it as ${flag}.`);
+      const saved = boundProfile(entries), bound = saved?.profile;
+      // Upgrade older project and plain bindings only after a successful selection.
+      const bind = (profile: ProfileChoice) => {
+        if (!saved?.guarded || !sameProfile(bound, profile)) pi.appendEntry(binding, profileBinding(profile));
+      };
+      const settled = bound !== undefined && populated;
+      // A replacement session can be the result of a deliberate picker choice. The CLI
+      // reapplies its flags to that new runtime as well as to a normal resume.
+      const switching = ctx.mode === 'tui' && (event.reason === 'new' || event.reason === 'reload' || event.reason === 'fork');
+      if (!switching && bound !== undefined && typeof flag === 'string' && flag !== bound)
+        throw new Error(`Session belongs to ${bound === null ? 'none' : resolveProfile(bound).name}; cannot resume it as ${flag}.`);
+      const kept = bound === undefined && ctx.mode === 'tui' ? previousProfile(event) : undefined;
+      const requested = bound !== undefined ? bound : kept !== undefined ? kept : typeof flag === 'string' ? flag : undefined;
+      if (requested && typeof requested === 'object' && !ctx.isProjectTrusted())
+        throw new Error('Opening this session’s project profile requires a trusted project.');
       // RPC binds extensions twice after new_session and the like (see openProfile): the window already serves this session.
       if (rpcWindow?.session === ctx.sessionManager.getSessionId()) return;
       const agentId = pi.getFlag('optchat-agent');
@@ -409,24 +505,37 @@ export default function optchat(pi: ExtensionAPI) {
         if (typeof agentId !== 'string' || !agentId.trim()) throw new Error('--optchat-agent requires an exact agent ID');
         if (ctx.mode !== 'tui') { process.exitCode = 1; throw new Error('--optchat-agent requires interactive Pi (not print, JSON or RPC mode)'); }
         if (settled) throw new Error('This session already contains a main conversation. Open the agent in a fresh Pi session.');
-        const name = boundName ?? (typeof flag === 'string' ? flag : undefined);
-        if (!name) throw new Error('--optchat-agent needs a profile: pass --optchat-profile');
-        remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text), agentId);
+        if (!requested) throw new Error('--optchat-agent needs a profile: pass --optchat-profile');
+        remote = await openConnectedWindow(pi, ctx, requested, text => title.show(t => ctx.ui.setTitle(t), text), agentId);
         fault = undefined;
         // Pi sets its own title after session_start; retain the attached window title too.
         for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
         return;
       }
-      let name = boundName ?? (typeof flag === 'string' ? flag : defaultProfile(ctx, event) ?? await chooseProfile(ctx));
-      if (connectFor(ctx) === 'join' && !name) { process.exitCode = 1; throw new Error('--optchat-connect join needs a profile: pass --optchat-profile'); }
+      let profile = requested !== undefined ? requested : defaultProfile(ctx);
+      // A busy automatic choice opens the picker first. /optchat profile already picked, even for an empty session.
+      const justPicked = event.reason === 'new' && bound !== undefined && !settled;
+      let offerPicker = profile != null && !justPicked && (requested === undefined || kept !== undefined || typeof profile === 'object');
+      // An automatic choice already checked the preference. Avoid a duplicate warning for an invalid file.
+      if (profile === undefined) profile = await chooseProfile(ctx, null);
+      if (connectFor(ctx) === 'join' && !profile) { process.exitCode = 1; throw new Error('--optchat-connect join needs a profile: pass --optchat-profile'); }
       for (;;) {
-        if (!name) { status(ctx); return; }
-        try { await openOrJoin(name, ctx); break; }
+        if (profile == null) {
+          if (profile === null) bind(profile);
+          plainPi(ctx); return;
+        }
+        try { await openOrJoin(profile, ctx); break; }
         catch (error) {
           if (!(error instanceof ProfileBusyError) || ctx.mode !== 'tui') throw error;
+          if (offerPicker) {
+            if (settled) throw new Error(`${error.message}\nUse /optchat profile to connect or choose another profile.`);
+            profile = await chooseProfile(ctx); offerPicker = false;
+            continue;
+          }
           // A resumed conversation already belongs to this profile, so another profile needs a new session (/optchat profile).
           // Older owners have no listing protocol. Keep their existing Connect/Back menu rather than failing startup.
-          const listed = settled ? undefined : await listAttachableAgents(profilePath(name)).catch(() => undefined);
+          const { name, dir } = resolveProfile(profile);
+          const listed = settled ? undefined : await listAttachableAgents(dir).catch(() => undefined);
           const agents = listed ?? [];
           const hint = listed?.length === 0 ? '\nNo background agents are running. Ask the main agent to start one.' : '';
           const labels = new Map(agents.map(agent => [`Open subagent ${agent.id} · ${agent.state} · ${agentLabel(agent).slice(0, 80)}`, agent.id]));
@@ -435,7 +544,7 @@ export default function optchat(pi: ExtensionAPI) {
           const agentId = choice && labels.get(choice);
           if (agentId) {
             try {
-              remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text), agentId, true);
+              remote = await openConnectedWindow(pi, ctx, profile, text => title.show(t => ctx.ui.setTitle(t), text), agentId, true);
               fault = undefined;
               // An attached terminal saves no profile binding: its Pi session never persists, so there is nothing to resume.
               for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
@@ -445,12 +554,12 @@ export default function optchat(pi: ExtensionAPI) {
               continue; // It may have finished while the menu was open: refresh, never spawn a replacement.
             }
           }
-          if (choice === CONNECT) { remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text)); fault = undefined; break; }
+          if (choice === CONNECT) { remote = await openConnectedWindow(pi, ctx, profile, text => title.show(t => ctx.ui.setTitle(t), text)); fault = undefined; break; }
           if (choice !== BACK) throw error;
-          name = await chooseProfile(ctx);
+          profile = await chooseProfile(ctx);
         }
       }
-      if (name !== boundName) pi.appendEntry(binding, { name });
+      bind(profile);
     } catch (error) {
       if (active) await stop().catch(() => {});
       if (ctx.mode === 'rpc') status(ctx); // The host learns no profile is open; the TUI keeps its line next to the error.
@@ -500,10 +609,10 @@ export default function optchat(pi: ExtensionAPI) {
     }
     if (rpcWindow) {
       // A prompt after /complete starts the next connected conversation, as new_session would, without the one before in its context.
-      if (rpcWindow.completed) {
-        try { await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace }); }
-        catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
-      }
+      try {
+        rpcWindow.checkProfile();
+        if (rpcWindow.completed) await joinBusy(rpcWindow.profile, ctx, { workspace: rpcWindow.workspace });
+      } catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       if (event.source === 'extension') return { action: 'continue' };
       const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
       return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
@@ -516,14 +625,15 @@ export default function optchat(pi: ExtensionAPI) {
       return { action: 'handled' };
     }
     if (!active) {
-      // Without a profile or flag, a headless run is plain Pi. A requested profile that failed to open refuses instead of running without memory.
-      if (ctx.mode !== 'tui' && !fault) return { action: 'continue' };
-      ctx.ui.notify(fault ?? 'Select a profile with /optchat profile before chatting.', 'error'); return { action: 'handled' };
+      // None is plain Pi. A requested profile that failed to open still refuses to run without its memory.
+      if (!fault) return { action: 'continue' };
+      ctx.ui.notify(fault, 'error'); return { action: 'handled' };
     }
-    if (importing || pendingImport(active.dir)) { ctx.ui.notify('This profile has an import in progress. Use /optchat import to resume or discard it, or switch profiles.', 'info'); return { action: 'handled' }; }
-    if (event.source === 'extension') return { action: 'continue' };
-    try { active.inbox.record(event.text, event.streamingBehavior !== undefined); }
-    catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
+    try {
+      if (importing || pendingImport(active.dir)) { ctx.ui.notify('This profile has an import in progress. Use /optchat import to resume or discard it, or switch profiles.', 'info'); return { action: 'handled' }; }
+      if (event.source === 'extension') return { action: 'continue' };
+      active.inbox.record(event.text, event.streamingBehavior !== undefined);
+    } catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
     const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
     return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
   });
@@ -532,9 +642,10 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('before_agent_start', async (event, ctx) => {
     if (active || rpcWindow) windowTools(ctx, event.systemPromptOptions.appendSystemPrompt, !!rpcWindow);
     if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn, syncComputer); return; }
-    const desktop = syncComputer(active ? await active.children.computerForTurn() : false, active?.children.computerMachines);
-    if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
+    // Later registrations can reactivate tools from Pi's allowlist after session_start.
+    if (!active) { suspendTools(); return; }
     const a = active;
+    const desktop = syncComputer(await a.children.computerForTurn(), a.children.computerMachines);
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
@@ -547,6 +658,8 @@ export default function optchat(pi: ExtensionAPI) {
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
+    try { checkProjectIdentity(active.profile); }
+    catch (error) { ctx.abort(); ctx.ui.notify(errorText(error), 'error'); return; }
     const bounded = boundedMessage(event.message);
     // Pi puts the message that starts a run first, before any context it or other extensions inject.
     const message = asUser(bounded, wake); if (bounded.role !== 'system') wake = false;
@@ -579,11 +692,11 @@ export default function optchat(pi: ExtensionAPI) {
           if (!receipt) { active.inbox.record(text); receipt = active.inbox.claim(text); }
           if (receipt) receipts.set(message, receipt);
         }
-      } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+      } catch (error) { ctx.abort(); ctx.ui.notify(persistenceFailure(error), 'error'); }
     }
     if (ahead >= 0) run.splice(ahead, 0, message); else run.push(message);
     if (view !== undefined) {
-      try { flush(); } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+      try { flush(); } catch (error) { ctx.abort(); ctx.ui.notify(persistenceFailure(error), 'error'); }
     }
     if (bounded !== event.message) return { message: bounded };
   });
@@ -622,41 +735,44 @@ export default function optchat(pi: ExtensionAPI) {
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
-      try { flush(); } catch (persistenceError) { fault = errorText(persistenceError); }
+      try { flush(); } catch (persistenceError) { persistenceFailure(persistenceError); }
       ctx.ui.notify(errorText(error), 'error');
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
-  pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
-  pi.on('cache_warming_decision', () => ({ action: 'stop' }));
+  // Owners and connected RPC windows send a memory view. In plain Pi even a pasted <chat> is ordinary input.
+  pi.on('before_provider_request', (event, ctx) => {
+    if ((active || rpcWindow) && ctx.model?.api === 'anthropic-messages') return cachePayload(event.payload);
+  });
+  pi.on('cache_warming_decision', () => active || rpcWindow ? { action: 'stop' } : undefined);
   pi.on('session_before_compact', (_event, ctx) => {
-    if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.
+    if (!active || rpcWindow) return; // Plain Pi and connected RPC windows keep their own compaction.
     ctx.ui.notify('OptChat manages history between turns. Pi compaction is disabled; an exceptionally long single run may require stopping and continuing in a new turn.', 'info');
     return { cancel: true };
   });
   const collectUsage = (ctx: ExtensionContext) => {
-    try { active?.usage.backfill(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId()); }
+    try { if (active) required().usage.backfill(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId()); }
     catch (error) { ctx.ui.notify(`Could not save usage: ${errorText(error)}`, 'error'); }
   };
   // How much of the subscription's limits is used, as each answer's headers say it: the main chat's here, its agents' and the
   // compactor's where they are made. Kept for an app to show; only the Pi that holds the profile writes it. So a chat in a
   // connected window that runs in its own Pi saves nothing, and the snapshot is as old as this Pi's latest answer.
-  pi.on('after_provider_response', event => { if (active) noteLimits(active.dir, event.headers); });
+  pi.on('after_provider_response', event => { if (active) noteLimits(active.limits, event.headers); });
   pi.on('turn_end', (event, ctx) => {
     collectUsage(ctx);
-    if (active && event.message.role === 'assistant') noteRefusal(active.dir, event.message.errorMessage);
+    if (active && event.message.role === 'assistant') noteRefusal(active.limits, event.message.errorMessage);
   });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
-    try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+    try { flush(); active?.inbox.dropReturned(); } catch (error) { ctx.ui.notify(persistenceFailure(error), 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of active.reports.steered) sendReport(active.reports, r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
     if (active) {
-      const dir = active.dir;
-      checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
+      const owner = active;
+      checkpoints = checkpoints.then(() => checkpoint(owner.dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
       await checkpoints;
     }
   });
@@ -712,7 +828,7 @@ export default function optchat(pi: ExtensionAPI) {
   /** The settings page's options: every model Pi is logged in to, with the thinking levels it takes, sorted so each provider's models sit together. */
   const settingsOptions = (ctx: ExtensionContext, a: Active) => ({ profile: a.name, config: a.config, refreshComputer: () => a.children.refreshComputer(),
     models: ctx.modelRegistry.getAvailable().map(m => ({ name: `${m.provider}/${m.id}`, thinking: getSupportedThinkingLevels(m) })).sort((x, y) => x.name.localeCompare(y.name)),
-    dir: a.dir });
+    get dir() { return a.dir; } });
   const checkModel = (ctx: ExtensionContext, label: string, choice: ModelChoice) => {
     // The models the settings page lists, matched by provider and ID apart: a model ID may contain a slash.
     if (!ctx.modelRegistry.getAvailable().some(m => m.provider === choice.provider && m.id === choice.model && getSupportedThinkingLevels(m).includes(choice.thinking)))
@@ -807,8 +923,9 @@ export default function optchat(pi: ExtensionAPI) {
       if (!closed) { await a.memory.close(); closed = true; }
       const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
-      }, limits: a.dir, accepted: () => a.config.summaryAcceptBytes });
-      const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress), signal);
+      }, limits: a.limits, accepted: () => a.config.summaryAcceptBytes });
+      const checkWrite = typeof a.profile === 'string' ? undefined : () => checkProjectIdentity(a.profile);
+      const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress, checkWrite), signal);
       ctx.ui.notify(completed ? `Imported ${job.added} messages into ${a.name}. Previous memory retained at ${job.previous === '.' ? a.dir : join(a.dir, job.previous)}.`
         : 'Import paused. Use /optchat import to resume. Other profiles remain available.', 'info');
     })();
@@ -818,11 +935,12 @@ export default function optchat(pi: ExtensionAPI) {
     start.ended?.(failure);
     // The socket awaited each request before this does, so its reply is written before the new session closes the socket.
     await Promise.all([...replying].map(reply => reply.catch(() => {}))); replying.clear();
-    if (closed && !stopping) await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, { name: a.name }); } });
+    if (closed && !stopping) await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, profileBinding(a.profile)); } });
     else status(ctx);
     if (failure) throw failure;
   };
   const command = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+    if (pi.getFlag('no-optchat') === true) { ctx.ui.notify('OptChat is disabled by --no-optchat. Restart Pi without that flag to use it.', 'info'); return; }
     if (pi.getFlag('optchat-worker-window') !== undefined || worker || remote && !remote.ended || rpcWindow) { ctx.ui.notify('Manage this profile in its original window. Here use /tell-main or /complete.', 'info'); return; }
     if (importing) throw new Error('Close the import dialog before changing profile settings.');
     let action = args.trim();
@@ -855,8 +973,10 @@ export default function optchat(pi: ExtensionAPI) {
     if (action === 'profile') {
       if (!ctx.isIdle() || active?.children.active) throw new Error('Finish or stop active work before switching profiles.');
       const selected = await chooseProfile(ctx);
-      if (!selected || selected === active?.name) return;
-      await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, { name: selected }); } });
+      // Escape in a plain session selects none again. Keep its existing conversation.
+      const current = !active && !fault && boundProfile(ctx.sessionManager.getEntries())?.profile === null ? null : active?.profile;
+      if (selected === undefined || sameProfile(current, selected)) return;
+      await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, profileBinding(selected)); } });
       return;
     }
     if (action === 'settings') {
@@ -893,7 +1013,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (!open) { ctx.ui.notify('/tell-main is for connected subagent windows.', 'info'); return; }
     try { await open.tell(args); } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
   } });
-  pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
+  pi.registerCommand('optchat', { description: commandDescription,
     getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'import'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => {
       // `/optchat import app` is how an app's request (importFromApp) runs as a command; typed, it finds none waiting.
