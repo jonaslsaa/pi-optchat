@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { devNull } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
 // Each checkpoint stores the whole day log again as a loose object. Git's own auto gc counts loose objects, not bytes, and waits for about 6,700 of them (some 1,000 checkpoints), so the checkpoint packs them itself once they pass this size.
@@ -57,7 +57,7 @@ function checkpointGit(directory: string) {
   const stagingPolicy = async (template?: string) => {
     const values = await config(['--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
       + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^include\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
+      + '|^includeif\\.onbranch:.*\\.path$|^include\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
     const pairs = values.split('\0'), policy = new Map<string, string>();
     // Include the template last so its conditions see the actual repository and launcher.
     // Only the entries following that include belong in the new repository's config.
@@ -66,11 +66,13 @@ function checkpointGit(directory: string) {
       if (start < 0) throw new Error('Git did not read the template config at ' + template);
       pairs.splice(0, start + 1);
     }
+    let onBranch = false;
     for (const pair of pairs) {
       const key = pair.split('\n', 1)[0];
-      if (key && key !== 'include.path') policy.set(key, pair);
+      if (key.startsWith('includeif.onbranch:')) onBranch = true;
+      else if (key && key !== 'include.path') policy.set(key, pair);
     }
-    return policy;
+    return { policy, onBranch };
   };
   const appendPolicy = (path: string, policy: Map<string, string>) => {
     const quote = (s: string) => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n') + '"';
@@ -83,8 +85,28 @@ function checkpointGit(directory: string) {
     if (lines.length) appendFileSync(path, '\n' + lines.join('\n') + '\n', { mode: 0o600 });
   };
 
+  // Git normally copies the whole template. An omitted companion file can silently
+  // disable an exclusion or a filter. Leave optional paths outside .git alone.
+  const checkTemplateFiles = async (metadata: string, template: string, policy: Map<string, string>) => {
+    for (const key of ['core.excludesfile', 'core.attributesfile']) {
+      if (!policy.has(key)) continue;
+      const configured = await config(['--path', '--get', key], template);
+      const target = resolve(directory, configured.slice(0, -1));
+      for (const root of [metadata, realpathSync.native(metadata)]) {
+        const name = relative(root, target);
+        if (!name || isAbsolute(name) || name === '..' || name.startsWith('..' + sep)) continue;
+        if (!existsSync(target) && lstatSync(join(dirname(template), name), { throwIfNoEntry: false })) {
+          const rules = key === 'core.excludesfile' ? 'info/exclude' : 'info/attributes';
+          throw new Error('Git template ' + key + ' needs ' + target + ', which OptChat does not install. Use ' + rules + ' and follow docs/storage.md to recover.');
+        }
+        break;
+      }
+    }
+  };
+
   const prepare = async () => {
     const metadata = join(directory, '.git'), pending = join(metadata, 'optchat-template.pending');
+    const mainOnly = join(metadata, 'optchat-template.main');
     const existing = lstatSync(metadata, { throwIfNoEntry: false });
     // A stop between creating .git and writing the marker leaves only an empty directory.
     if (existing?.isDirectory()) {
@@ -112,23 +134,37 @@ function checkpointGit(directory: string) {
       await git(args);
     }
     await validateCheckpointRepository(directory, probe);
-    if (!source) return;
+    if (!source) {
+      if (existsSync(mainOnly)) {
+        const { stdout } = await git(['symbolic-ref', '-q', 'HEAD'])
+          .catch(error => { if (error.code === 1) return { stdout: '' }; throw error; });
+        if (stdout.trim() !== 'refs/heads/main') throw new Error('The Git template staging rules for this profile apply only on main.');
+      }
+      return;
+    }
     // Git needs the initialized HEAD to resolve includeIf.onbranch. Install the selected
     // rules directly in the validated metadata, with no scratch copies in the worktree.
+    let onBranch = false;
     mkdirSync(join(metadata, 'info'), { recursive: true });
     for (const file of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'config']) {
       const path = resolve(directory, source, file), stat = lstatSync(path, { throwIfNoEntry: false });
       if (!stat) continue;
       if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
-      if (file === 'config') appendPolicy(join(metadata, file), await stagingPolicy(path));
-      else copyFileSync(path, join(metadata, file), constants.COPYFILE_EXCL);
+      if (file === 'config') {
+        const settings = await stagingPolicy(path);
+        await checkTemplateFiles(metadata, path, settings.policy);
+        appendPolicy(join(metadata, file), settings.policy);
+        onBranch = settings.onBranch;
+      } else copyFileSync(path, join(metadata, file), constants.COPYFILE_EXCL);
     }
-    rmSync(pending);
+    // The selected values are a snapshot. A different branch could need other protections.
+    if (onBranch) renameSync(pending, mainOnly);
+    else rmSync(pending);
   };
 
   const withPolicy = async (save: () => Promise<void>) => {
     if (!overridden) return save();
-    const policy = await stagingPolicy();
+    const { policy } = await stagingPolicy();
     if (![...policy.keys()].some(key => key.includes('='))) {
       // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
       if (policy.size) env.GIT_CONFIG_PARAMETERS = [...policy.values()]

@@ -267,6 +267,10 @@ for (const source of ['GIT_TEMPLATE_DIR', 'init.templateDir', 'user template'] a
     writeFileSync(join(template, 'info', 'sparse-checkout'), '/*\n!/private.txt\n');
     writeFileSync(join(template, 'info', 'exclude'), '/private.txt\n');
     writeFileSync(join(template, 'info', 'attributes'), 'notes.txt text eol=lf\n');
+    if (source === 'init.templateDir') {
+      git(template, 'config', '--file', 'config', 'core.excludesFile', '.git/info/exclude');
+      git(template, 'config', '--file', 'config', 'core.attributesFile', '.git/info/attributes');
+    }
     writeFileSync(join(template, 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     writeFileSync(join(template, 'commondir'), join(outside, '.git') + '\n');
     writeFileSync(join(dir, 'private.txt'), 'keep local');
@@ -487,6 +491,46 @@ test('a missing HEAD before the template marker warns against unprotected recove
   assert.equal(git(dir, 'ls-files', 'private.txt'), '');
   assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
 });
+
+for (const key of ['core.excludesFile', 'core.attributesFile'] as const)
+  test('checkpoint refuses a custom template with an uninstalled companion for ' + key, async () => {
+    const template = sandbox(), dir = profile(application()), native = sandbox();
+    mkdirSync(join(template, 'info'));
+    const exclude = key === 'core.excludesFile';
+    writeFileSync(join(template, 'info', 'extra rules'), exclude ? '/private.txt\n' : 'private.txt filter=redact\n');
+    git(template, 'config', '--file', join(template, 'config'), key, '.git/info/extra rules');
+    git(native, 'init', '-q', '-b', 'main', '--template=' + template);
+    writeFileSync(join(native, 'private.txt'), 'keep local');
+    if (exclude) assert.match(git(native, 'check-ignore', 'private.txt'), /private\.txt/);
+    else assert.match(git(native, 'check-attr', 'filter', '--', 'private.txt'), /filter: redact/);
+    writeFileSync(join(dir, 'private.txt'), 'keep local');
+    await withEnvironment({ GIT_TEMPLATE_DIR: template }, () => assert.rejects(checkpoint(dir), /template.*core\.(excludesfile|attributesfile)/i));
+    assert.equal(git(dir, 'ls-files'), '');
+    await assert.rejects(checkpoint(dir), /template installation did not finish/i);
+  });
+
+for (const conditional of [true, false])
+  test('checkpoint checks for branch-specific template rules after a manual switch (conditional ' + conditional + ')', async () => {
+    const template = sandbox(), dir = profile(application()), config = join(template, 'config');
+    git(template, 'config', '--file', config, 'core.eol', 'lf');
+    if (conditional) {
+      writeFileSync(join(template, 'ignore'), '/private.txt\n');
+      git(template, 'config', '--file', config, 'includeIf.onbranch:other.path', 'other');
+      git(template, 'config', '--file', join(template, 'other'), 'core.excludesFile', join(template, 'ignore'));
+    }
+    await withEnvironment({ GIT_TEMPLATE_DIR: template }, () => checkpoint(dir));
+    git(dir, 'checkout', '-q', '-b', 'other');
+    if (conditional) {
+      writeFileSync(join(dir, 'private.txt'), 'keep local');
+      const before = snapshot(dir);
+      await assert.rejects(checkpoint(dir), /template.*main/i);
+      assert.deepEqual(snapshot(dir), before);
+    } else {
+      appendFileSync(join(dir, 'notes.txt'), '\nsecond checkpoint');
+      await checkpoint(dir);
+      assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint\nsecond checkpoint');
+    }
+  });
 
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
