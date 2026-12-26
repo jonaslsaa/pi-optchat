@@ -233,6 +233,8 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (connection && !registered) {
         try {
           const withCompleting = !!late;
+          // A lost reply can still leave the owner with a durable ending.
+          if (withCompleting && typeof selection !== 'string') published = true;
           owns = (await connection.request('register', JSON.stringify(self())))?.split(' ') ?? [];
           registered = true;
           notifiedCompleting = withCompleting;
@@ -294,9 +296,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const location = checkProfile();
       try {
         const saved = readRun(location, id).handoff;
-        if (saved && saved.reason !== 'complete') interrupted = true;
+        if (saved?.delivered && saved.reason !== 'complete') interrupted = true;
       } catch (error) { if (!record(error) || error.code !== 'ENOENT') throw error; }
-      if (interrupted || permanentError) {
+      if (interrupted) {
         clearInterval(reconnect);
         retained = new RetainedHandoffError(retainedHandoff(id));
         throw retained;
@@ -476,6 +478,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         checkProfile();
         if (connection && registered && !notifiedCompleting && owns.includes('completing')) {
           notifiedCompleting = true;
+          // The owner changes routing before replying. An identity refusal
+          // after a failed reply cannot safely reopen this project window.
+          if (typeof selection !== 'string') published = true;
           await connection.request('completing').then(() => { published = true; }, () => {});
         } else if (task !== undefined && !registered) {
           enqueue(self());

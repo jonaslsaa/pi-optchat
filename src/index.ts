@@ -382,7 +382,7 @@ export default function optchat(pi: ExtensionAPI) {
         && !launch.appendSystemPrompt.some(text => text.includes(WINDOW_TOOLS));
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(directory())}\n\n${IMPORT_GUIDANCE}`,
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { allowComputer: true, parentSession: sessionId, limits, usage, builtins: () => loadedBuiltins(pi), settings: () => config,
-          canPersist: checkWrite && canPersist, hold: (batch, texts) => { if (canPersist()) reports.hold(batch, texts); },
+          canPersist: checkWrite && canPersist, hold: (batch, texts) => reports.hold(batch, texts),
           completedLabel: legacy ? 'completed by user' : undefined,
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, limits) });
       reports.recover(memory);
@@ -924,7 +924,8 @@ export default function optchat(pi: ExtensionAPI) {
       const compress = createCompressor(ctx.modelRegistry, () => model ?? a.config.compactor, { onUsage: message => {
         a.usage.compression(message, 'import', ctx.sessionManager.getSessionId());
       }, limits: a.limits, accepted: () => a.config.summaryAcceptBytes });
-      const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress), signal);
+      const checkWrite = typeof a.profile === 'string' ? undefined : () => checkProjectIdentity(a.profile);
+      const completed = await start.follow(job, (signal, progress) => importRun = runImport(a.dir, compress, signal, a.config.jobs, progress, checkWrite), signal);
       ctx.ui.notify(completed ? `Imported ${job.added} messages into ${a.name}. Previous memory retained at ${job.previous === '.' ? a.dir : join(a.dir, job.previous)}.`
         : 'Import paused. Use /optchat import to resume. Other profiles remain available.', 'info');
     })();

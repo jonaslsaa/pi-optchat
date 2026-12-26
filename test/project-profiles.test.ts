@@ -7,9 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
-import { AgentSessionRuntime, createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type CreateAgentSessionRuntimeFactory, type ExtensionAPI, type ExtensionCommandContext, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
+import { AgentSessionRuntime, createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type CreateAgentSessionRuntimeFactory, type ExtensionAPI, type ExtensionCommandContext, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
-import { createProfile, lastProfile, loadConfig, profilePath, profileOwner, saveConfig } from '../src/profiles.ts';
+import { createProfile, lastProfile, loadConfig, memoryDirectory, profilePath, profileOwner, saveConfig } from '../src/profiles.ts';
+import { Children } from '../src/agents.ts';
+import { Memory } from '../src/memory.ts';
+import { pendingImport, prepareImport, runImport } from '../src/import/job.ts';
 import { checkProjectIdentity, createProjectProfile, discoverProjectProfile, parseProfileBinding, profileBinding, resolveProfile } from '../src/project-profiles.ts';
 import { readDefaultProfile, saveDefaultProfile } from '../src/profile-picker.ts';
 import { openRemoteWindow, ROLE_STATUS, type Role } from '../src/rpc-window.ts';
@@ -279,6 +282,28 @@ test('delayed compactor and journal writes cannot recreate or overwrite a moved 
   inbox.record('Restored'); noteLimits(directory, headers);
   assert.ok(existsSync(join(ref.dir, 'limits.json')));
   assert.doesNotMatch(readFileSync(join(ref.dir, 'pending-inputs.json'), 'utf8'), /Refused/);
+});
+
+test('moving the project during import leaves its journal resumable and another import untouched', async () => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  const check = () => checkProjectIdentity(ref);
+  const old = await Memory.open(ref.dir, async () => 'summary');
+  await old.close();
+  const job = prepareImport(ref.dir, old, [{ kind: 'user', text: 'private '.repeat(200), date: new Date().toISOString(), receipt: 'import:one' }], 'append')!;
+  const failure = await runImport(ref.dir, async () => {
+    renameSync(ref.dir, backup);
+    project(dir); mkdirSync(join(ref.dir, 'imports'));
+    writeFileSync(join(ref.dir, 'imports', 'pending.json'), 'other import');
+    return 'private summary';
+  }, AbortSignal.timeout(3000), 1, undefined, check).then(() => undefined, error => String(error));
+  assert.equal(memoryDirectory(ref.dir), ref.dir);
+  assert.deepEqual(readdirSync(join(ref.dir, 'imports')), ['pending.json']);
+  assert.equal(readFileSync(join(ref.dir, 'imports', 'pending.json'), 'utf8'), 'other import');
+  assert.match(failure ?? '', /project profile/i);
+  renameSync(ref.dir, join(sandbox(), 'other')); renameSync(backup, ref.dir);
+  assert.equal(pendingImport(ref.dir)?.id, job.id);
+  await runImport(ref.dir, async () => 'summary', AbortSignal.timeout(3000), 1, undefined, check);
+  assert.equal(memoryDirectory(ref.dir), join(ref.dir, job.target));
 });
 
 for (const replace of [false, true]) test(`an owner stops a live child without writing outside its own project (replacement ${replace})`, async () => {
@@ -762,7 +787,27 @@ test('a project moved between the final check and queue creation stays absent', 
   assert.deepEqual(queuedWindows(backup), []);
 });
 
-for (const state of ['queue', 'owner', 'fallback']) test(`a published ending retries only the pending handoff (${state})`, async () => {
+test('an owner can publish completion before a failed reply and a project identity refusal', async t => {
+  const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
+  const owner = await start(dir), window = await start(dir, { persist: true, lifecycle: true });
+  const mark = Children.prototype.markCompleting;
+  t.mock.method(Children.prototype, 'markCompleting', function(this: Children, id: string) {
+    mark.call(this, id);
+    renameSync(ref.dir, backup);
+    throw new Error('Failure after saving the ending');
+  });
+  try {
+    await window.session.prompt('Start here');
+    await window.session.prompt('/complete');
+    assert.ok(readRuns(backup).some(run => run.window?.completing));
+    renameSync(backup, ref.dir);
+    await window.session.prompt('Never run after a published ending');
+    assert.equal(window.sent.length, 1);
+    assert.match(window.notes.join('\n'), /Retry \/complete/);
+  } finally { await window.close(); await owner.close(); }
+});
+
+for (const state of ['queue', 'owner', 'fallback', 'undelivered']) test(`a published ending retries only the pending handoff (${state})`, async () => {
   const dir = repository(), ref = project(dir), backup = join(sandbox(), 'original');
   let owner: Awaited<ReturnType<typeof start>> | undefined = await start(dir);
   let move = false;
@@ -779,9 +824,9 @@ for (const state of ['queue', 'owner', 'fallback']) test(`a published ending ret
     } else assert.ok(queuedWindows(backup)[0].completing);
     assert.ok(!existsSync(ref.dir));
     renameSync(backup, ref.dir);
-    if (state === 'fallback') {
+    if (state === 'fallback' || state === 'undelivered') {
       const history = new RunHistory(ref.dir), [run] = history.records.values();
-      history.save({ ...run, state: 'interrupted', ended: Date.now(), handoff: { reason: 'disconnected', text: 'Earlier interruption', delivered: true } });
+      history.save({ ...run, state: 'interrupted', ended: Date.now(), handoff: { reason: 'disconnected', text: 'Earlier interruption', delivered: state === 'fallback' } });
     }
     await window.session.prompt('Do not revive a conversation already ending');
     assert.equal(window.sent.length, 2, 'only the request and its handoff turn ran');
@@ -795,12 +840,37 @@ for (const state of ['queue', 'owner', 'fallback']) test(`a published ending ret
       assert.doesNotMatch(window.notes.join('\n'), /Completed\./);
     } else assert.ok(role?.role === 'window' && role.completed);
   } finally { await window.close(); await owner?.close(); }
-  if (state === 'fallback') {
+  if (state === 'undelivered') {
+    const restarted = await start(dir); await restarted.close();
+    assert.deepEqual(queuedWindows(ref.dir), []);
+    assert.match(readRuns(ref.dir)[0].handoff?.text ?? '', /fixture reply/);
+  } else if (state === 'fallback') {
     const restarted = await start(dir);
     try { assert.match(restarted.notes.join('\n'), /interrupted handoff.*manual recovery/); }
     finally { await restarted.close(); }
     assert.equal(queuedWindows(ref.dir)[0].text, 'fixture reply');
   }
+});
+
+test('a live retry replaces an unfinished interruption, including unread reports, exactly once', async () => {
+  const dir = repository(), ref = project(dir), state = sandbox(), reports: string[] = [];
+  const runtime = await ModelRuntime.create({ authPath: join(state, 'auth.json'), modelsPath: null, modelsStorePath: join(state, 'models.json'), refreshOnCreate: false });
+  const memory = new Memory(ref.dir, async () => 'summary'), fallback = Promise.withResolvers<string>();
+  const children = new Children(memory, new ModelRegistry(runtime), () => fixture, () => '', async text => { reports.push(text); }, assert.fail, ref.dir, {
+    canPersist: () => { checkProjectIdentity(ref); return true; }, summarizeHandoff: () => fallback.promise,
+  });
+  const window = { id: 'retry', task: 'Private task', cwd: dir, model: 'fixture', thinking: 'off', pid: process.pid, completing: true };
+  try {
+    await children.adopt(window, { announce: false });
+    const pending = children.endRemote(window.id, 'disconnected', { unread: ['Before retry'] });
+    await assert.rejects(children.adopt({ ...window, completing: false }), /ending or ended/);
+    await children.adopt(window);
+    await children.endRemote(window.id, 'complete', { text: 'Final summary', unread: ['After retry'] });
+    fallback.resolve('Interrupted summary'); await pending;
+    assert.equal(reports.length, 1);
+    assert.match(reports[0], /Final summary.*Before retry.*After retry/s);
+    assert.equal(readRuns(ref.dir)[0].handoff?.reason, 'complete');
+  } finally { fallback.resolve('Interrupted summary'); await children.close(); await memory.close(); }
 });
 
 test('a pending handoff retry keeps guidance still in the steering queue when completion failed', async () => {

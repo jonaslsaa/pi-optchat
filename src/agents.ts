@@ -1264,6 +1264,9 @@ export class Children {
    */
   private registerWindow(window: RemoteWindow) {
     const { id, task, cwd, model, thinking, title, pid, session, after, completing, persistent } = window, known = this.history.records.get(id);
+    // A project window retrying delivery can still replace an undelivered
+    // interruption. Do not reopen the run or restore ordinary routing.
+    if (this.options.canPersist && completing && known?.window && known.handoff && !known.handoff.delivered && known.handoff.reason !== 'complete') return false;
     if (known && (placement(known) !== 'window' || (known.window?.completing || this.completingWindows.has(id)) && !completing)) {
       throw new Error(`${id} is already ${known.handoff || known.window?.completing || this.completingWindows.has(id) ? 'ending or ended' : 'a run'} in this profile`);
     }
@@ -1287,7 +1290,8 @@ export class Children {
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     const held = run.queuedReports?.map(r => r.text) ?? [];
     delete run.queuedReports;
-    const unread = [...held, ...(written?.unread ?? [])];
+    const earlier = this.options.canPersist ? run.handoff?.unread : undefined;
+    const unread = [...(earlier ?? []), ...held, ...(written?.unread ?? [])];
     run.handoff = { reason, ...(unread.length ? { unread } : {}) }; run.ended = Date.now();
     if (written?.undelivered?.length) {
       const now = Date.now();
@@ -1334,9 +1338,11 @@ export class Children {
   async endRemote(id: string, reason: FinishReason, written?: RemoteHandoff) {
     this.completingWindows.delete(id);
     const run = this.history.records.get(id);
-    if (this.options.canPersist && reason === 'complete' && run?.handoff && run.handoff.reason !== 'complete')
-      throw new Error(INTERRUPTED_HANDOFF);
-    if (!run?.window || run.handoff) return;
+    if (!run?.window) return;
+    if (run.handoff) {
+      if (!this.options.canPersist || reason !== 'complete' || run.handoff.reason === 'complete') return;
+      if (run.handoff.delivered) throw new Error(INTERRUPTED_HANDOFF);
+    }
     this.prepareRemoteEnd(run, reason, written);
     const work = this.deliverHandoff(run, undefined, written?.text);
     this.completions.add(work);
@@ -1443,6 +1449,7 @@ export class Children {
           summary = withUndelivered(run, `Automatic summary unavailable: ${String(error)}\nInitial request: ${run.task}\nLast recorded result: ${run.report ?? 'No final answer recorded.'}\nRead the saved transcript or run metadata for the full work and user corrections.`);
         }
       }
+      if (run.handoff !== handoff) return; // A retried project handoff superseded this interruption while the compactor ran.
       if (inherited.length) {
         const labels = inherited.map(child => {
           const status = child.cutOff ? 'cut off; tell resumes it' : child.pausedOnClose ? 'paused; tell resumes it' : child.state;

@@ -110,15 +110,26 @@ function finished(dir: string) {
 export type ImportStatus = { state: 'idle'; last?: ReturnType<typeof finished> }
   | ({ state: Saved['state']; mode: ImportMode; created: string; added: number; skipped: number; model?: ModelChoice } & ImportProgress);
 export async function runImport(dir: string, compress: Compressor, signal: AbortSignal, jobs = DEFAULT_SETTINGS.jobs,
-  progress: (state: ImportProgress) => void = () => {}): Promise<ImportJob> {
+  progress: (state: ImportProgress) => void = () => {}, checkProject?: () => void): Promise<ImportJob> {
+  checkProject?.();
   const job = pendingImport(dir); if (!job) throw new Error('No pending import.');
   const path = generationPath(dir, job.target);
-  const finish = () => { rmSync(join(path, STAGED), { force: true }); rmSync(pendingFile(dir)); rmSync(statusFile(dir), { force: true }); };
+  // Memory retries failed summaries indefinitely. Stop this import on identity
+  // loss and keep the original journal for a resume after restoration.
+  const lost = checkProject && new AbortController();
+  const checkWrite = checkProject && (() => {
+    try { checkProject(); } catch (error) { lost?.abort(error); throw error; }
+  });
+  const finish = () => {
+    checkWrite?.(); rmSync(join(path, STAGED), { force: true });
+    checkWrite?.(); rmSync(pendingFile(dir));
+    checkWrite?.(); rmSync(statusFile(dir), { force: true });
+  };
   // A crash after the pointer swap leaves only the cleanup to do.
   if (memoryDirectory(dir) === path) { finish(); return job; }
   let memory: Memory | undefined, last: ImportProgress = { messages: 0, total: job.total, summaries: 0 }, timer: NodeJS.Timeout | undefined;
   const save = (state: Saved['state'], { messages, summaries, error }: ImportProgress = last) => {
-    atomicWrite(statusFile(dir), JSON.stringify({ id: job.id, state, pid: process.pid, messages, summaries, ...error !== undefined && { error } } satisfies Saved));
+    atomicWrite(statusFile(dir), JSON.stringify({ id: job.id, state, pid: process.pid, messages, summaries, ...error !== undefined && { error } } satisfies Saved), checkWrite);
   };
   const report = () => {
     if (!memory) return;
@@ -134,12 +145,13 @@ export async function runImport(dir: string, compress: Compressor, signal: Abort
     // Every line must parse, and the plan must be whole and in order, so a damaged plan is refused before anything is written.
     if (!plan.every(isEntry) || plan.length !== job.total || plan.some((e, i) => e.i !== i)) throw new Error('Import staging data is invalid; original memory remains intact.');
     timer = setInterval(report, 500);
-    await build({ entry: i => plan[i], total: job.total, open: async () => { memory = await Memory.open(path, compress, { warn: () => {}, jobs }); report(); return memory; }, activate: () => {
-      atomicWrite(join(dir, 'imports', `${job.id}.json`), JSON.stringify({ ...job, completed: new Date().toISOString() }, null, 2));
-      atomicWrite(join(dir, ACTIVE_MEMORY), JSON.stringify(job.target));
-    } }, signal);
+    await build({ entry: i => plan[i], total: job.total, open: async () => { memory = await Memory.open(path, compress, { warn: () => {}, jobs, checkWrite }); report(); return memory; }, activate: () => {
+      atomicWrite(join(dir, 'imports', `${job.id}.json`), JSON.stringify({ ...job, completed: new Date().toISOString() }, null, 2), checkWrite);
+      atomicWrite(join(dir, ACTIVE_MEMORY), JSON.stringify(job.target), checkWrite);
+    } }, lost ? AbortSignal.any([signal, lost.signal]) : signal);
     report(); finish(); return job;
   } catch (error) {
+    lost?.signal.throwIfAborted();
     // Paused (or Pi stopping) keeps the last error, the retry it was waiting on; a failure says what stopped it, for an app to show.
     try { if (existsSync(pendingFile(dir))) save(signal.aborted ? 'paused' : 'failed', signal.aborted ? last : { ...last, error: error instanceof Error ? error.message : String(error) }); } catch {}
     throw error;
