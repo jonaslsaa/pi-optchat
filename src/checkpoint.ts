@@ -86,11 +86,16 @@ function checkpointGit(directory: string) {
   const prepare = async () => {
     const metadata = join(directory, '.git'), pending = join(metadata, 'optchat-template.pending');
     const existing = lstatSync(metadata, { throwIfNoEntry: false });
-    // The marker can predate HEAD, so explain recovery even if Git cannot open the repository.
-    if (existing?.isDirectory() && lstatSync(pending, { throwIfNoEntry: false }))
-      throw new Error('Git template installation did not finish. Close Pi and verify the profile repository. '
-        + 'Restore the applicable template rules in .git/info/exclude, .git/info/attributes, .git/info/sparse-checkout and .git/config. '
-        + 'Follow docs/storage.md before rolling back or removing ' + pending);
+    // A stop between creating .git and writing the marker leaves only an empty directory.
+    if (existing?.isDirectory()) {
+      const marked = lstatSync(pending, { throwIfNoEntry: false });
+      if (marked || !lstatSync(join(metadata, 'HEAD'), { throwIfNoEntry: false })) {
+        const reason = marked ? 'Git template installation did not finish.' : 'HEAD is missing. Setup may have stopped before the template marker.';
+        throw new Error('Invalid checkpoint repository at ' + metadata + '. ' + reason + ' Close Pi and verify the profile repository. '
+          + 'Restore the applicable template rules in .git/info/exclude, .git/info/attributes, .git/info/sparse-checkout and .git/config. '
+          + 'Follow docs/storage.md before restarting, rolling back or removing .git/optchat-template.pending if present.');
+      }
+    }
     let source: string | undefined;
     if (!existing) {
       source = process.env.GIT_TEMPLATE_DIR;
