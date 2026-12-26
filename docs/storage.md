@@ -6,7 +6,7 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 
 Each profile folder is a local Git repository, committed after each turn (memory and config; not runs, HTML, or usage). It has no remote, so it is not a backup. To back up, copy the folder while Pi is closed.
 
-Checkpoints ignore inherited Git routing such as `GIT_DIR` and `GIT_INDEX_FILE`. If a launcher replaces Git's global or system configuration, checkpoint writes skip the replaced source. Per-command configuration overrides cause writes to skip both sources. In either case, OptChat asks Git for the effective excludes file so private files stay ignored, and disables Git's hook directory and file monitor for the checkpoint. Pi's own environment stays unchanged.
+Checkpoints ignore inherited Git routing such as `GIT_DIR`, `GIT_INDEX_FILE` and per-command `core.worktree`. If a launcher replaces Git's global or system configuration or supplies per-command overrides, OptChat asks Git for the effective excludes, attributes and staging filters. Only those settings carry over from the overrides, and checkpoints disable hooks and the file monitor. Git still resolves the profile's own configuration and home-relative paths as usual. Pi's environment stays unchanged.
 
 You can reach a profile through a directory alias, but the profile needs its own non-bare repository with a real `.git` directory. If Git points to another worktree, shares a common directory with another repository, or redirects checkpoint writes through linked metadata, OptChat reports a checkpoint error. Check the profile’s Git layout before retrying.
 

@@ -20,30 +20,38 @@ const LOCAL = '/limits.json';
 function checkpointGit(directory: string) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
   const prefix = ['-C', directory, '--git-dir=.git'];
-  // Dropping a config override could restore a hook or config file the launcher disabled.
-  // Ignore replacement files and per-command config without falling back to those defaults.
-  const overrides = !!process.env.GIT_CONFIG_PARAMETERS || Number(process.env.GIT_CONFIG_COUNT) > 0;
-  const global = overrides || process.env.GIT_CONFIG_GLOBAL !== undefined;
-  const system = overrides || process.env.GIT_CONFIG_SYSTEM !== undefined;
-  const launcher = global || system ? Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => !/^GIT_/i.test(key) || /^GIT_CONFIG_/i.test(key))) : undefined;
-  // Git before 2.32 ignores GIT_CONFIG_GLOBAL and looks in HOME and XDG_CONFIG_HOME.
-  if (global) env.GIT_CONFIG_GLOBAL = env.HOME = env.XDG_CONFIG_HOME = '/dev/null';
-  env.GIT_CONFIG_NOSYSTEM = system ? '1' : process.env.GIT_CONFIG_NOSYSTEM;
-  if (launcher) prefix.push('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=');
   const run = (args: string[]) => exec('git', [...prefix, ...args], { maxBuffer: 1_000_000, env });
-  // Let Git resolve only the effective ignore file with the launcher's config. Passing arbitrary
-  // config on to add or commit could redirect them. Dropping the ignore file could stage private data.
-  const exclusions = async () => {
-    if (!launcher) return [];
+  // Keep the user's home for local ~/ includes and default attributes and excludes. A replaced
+  // config file must not cause writes to load the system or user defaults in its place.
+  const global = process.env.GIT_CONFIG_GLOBAL !== undefined, system = process.env.GIT_CONFIG_SYSTEM !== undefined;
+  env.GIT_CONFIG_NOSYSTEM = system ? '1' : process.env.GIT_CONFIG_NOSYSTEM;
+  env.GIT_ATTR_NOSYSTEM = process.env.GIT_ATTR_NOSYSTEM;
+  if (global) env.GIT_CONFIG_GLOBAL = '/dev/null';
+  const overridden = global || system || !!process.env.GIT_CONFIG_PARAMETERS || Number(process.env.GIT_CONFIG_COUNT) > 0;
+  const launcher = overridden ? Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^GIT_/i.test(key) || /^GIT_CONFIG_/i.test(key))) : undefined;
+  if (launcher) prefix.push('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=');
+
+  // Only this read-only query sees launcher config. Ask Git to resolve precedence and includes
+  // so ignoring unrelated overrides won't stage private files or reactivate a disabled filter.
+  const configure = async () => {
+    if (!launcher) return;
     // Git for Windows accepts /dev/null but rejects Node's native null device as a config path.
     for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) if (launcher[key] === devNull) launcher[key] = '/dev/null';
-    const fallback = `${launcher.XDG_CONFIG_HOME || '~/.config'}/git/ignore`;
-    const { stdout } = await exec('git', [...prefix, '--work-tree=.', 'config', '--null', '--path',
-      `--default=${fallback}`, '--get', 'core.excludesFile'], { env: launcher });
-    return ['-c', `core.excludesFile=${stdout.slice(0, -1)}`];
+    const { stdout } = await exec('git', [...prefix, '--work-tree=.', 'config', '--null', '--show-scope', '--get-regexp',
+      '^core\\.(attributesfile|excludesfile)$|^filter\\.[^=[:cntrl:]]+\\.(clean|process|required)$'], { env: launcher })
+      .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
+    const fields = stdout.split('\0'), policy = new Map<string, string>();
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const scope = fields[i], pair = fields[i + 1], key = pair.split('\n', 1)[0];
+      if (scope === 'command' || (global && scope === 'global') || (system && scope === 'system')) {
+        policy.set(key, pair.replace('\n', '='));
+      } else policy.delete(key); // A later value already applies to the isolated writes.
+    }
+    // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
+    if (policy.size) env.GIT_CONFIG_PARAMETERS = [...policy.values()].map(pair => "'" + pair.replaceAll("'", "'\\''") + "'").join(' ');
   };
-  return { run, exclusions };
+  return { run, configure };
 }
 
 async function validateCheckpointRepository(directory: string, run: ReturnType<typeof checkpointGit>['run']) {
@@ -90,11 +98,11 @@ async function validateCheckpointRepository(directory: string, run: ReturnType<t
 }
 
 export async function checkpoint(directory: string) {
-  const { run, exclusions } = checkpointGit(directory);
+  const { run, configure } = checkpointGit(directory);
   if (!lstatSync(join(directory, '.git'), { throwIfNoEntry: false })) await run(['--work-tree=.', 'init', '-q', '-b', 'main']);
   await validateCheckpointRepository(directory, run);
-  const excludeConfig = await exclusions();
-  const git = (args: string[]) => run(['--work-tree=.', ...excludeConfig, ...args]);
+  await configure();
+  const git = (args: string[]) => run(['--work-tree=.', ...args]);
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
   // What is no memory and came after the ignore file, which is written once and may be the user's by now, is left out through git's own list.
   const exclude = join(directory, '.git', 'info', 'exclude'), excluded = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';

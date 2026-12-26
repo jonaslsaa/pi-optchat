@@ -35,15 +35,16 @@ function profile(cwd: string) {
   writeFileSync(join(dir, 'notes.txt'), 'first checkpoint');
   return dir;
 }
-async function withEnvironment(overrides: Record<string, string>, run: () => Promise<void>) {
+async function withEnvironment(overrides: NodeJS.ProcessEnv, run: () => Promise<void>) {
   const inherited = Object.keys(process.env).filter(key => key.toUpperCase().startsWith('GIT_'));
   const saved = new Map([...inherited, ...Object.keys(overrides)].map(key => [key, process.env[key]]));
+  const set = (key: string, value: string | undefined) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };
   try {
     for (const key of inherited) delete process.env[key];
-    Object.assign(process.env, overrides);
+    for (const [key, value] of Object.entries(overrides)) set(key, value);
     await run();
     for (const [key, value] of Object.entries(overrides)) assert.equal(process.env[key], value, `keep the caller's ${key}`);
-  } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+  } finally { for (const [key, value] of saved) set(key, value); }
 }
 
 for (const routing of ['application symlink', 'external symlink', 'gitfile', 'file', 'dangling symlink', 'external worktree', 'external commondir', 'bare', 'incomplete', 'malformed'] as const)
@@ -178,6 +179,17 @@ test('checkpoint keeps launch exclusions and drops overridden host exclusions ev
   assert.equal(git(dir, 'ls-files', 'private.txt'), '');
 });
 
+test('host and launcher settings cannot mask the profile’s own worktree redirect', async () => {
+  const cwd = application(), dir = profile(cwd), home = sandbox();
+  git(dir, 'init', '-q', '-b', 'main');
+  git(home, 'config', '--file', join(home, '.gitconfig'), 'core.worktree', '..');
+  git(dir, 'config', 'core.worktree', cwd);
+  const before = snapshot(cwd);
+  await withEnvironment({ HOME: home, GIT_CONFIG_PARAMETERS: "'core.worktree=..'" },
+    () => assert.rejects(checkpoint(dir), /Invalid checkpoint repository/));
+  assert.deepEqual(snapshot(cwd), before);
+});
+
 test('checkpoint keeps the default excludes file when discarding unrelated Git configuration', async () => {
   const dir = profile(application()), xdg = sandbox();
   mkdirSync(join(xdg, 'git')); writeFileSync(join(xdg, 'git', 'ignore'), '/private.txt\n');
@@ -187,6 +199,34 @@ test('checkpoint keeps the default excludes file when discarding unrelated Git c
   assert.equal(git(dir, 'ls-files', 'private.txt'), '');
   assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
 });
+
+test('checkpoint can stage without a home directory or default excludes file', async () => {
+  const dir = profile(application());
+  await withEnvironment({ HOME: undefined, XDG_CONFIG_HOME: undefined, GIT_CONFIG_PARAMETERS: "'core.worktree=../..'" }, () => checkpoint(dir));
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
+for (const source of ['home include', 'user attributes', 'quoted driver', 'disabled driver'] as const)
+  test(`checkpoint retains the launcher's content filtering with ${source}`, async () => {
+    const dir = profile(application()), home = sandbox(), xdg = join(home, '.config');
+    git(dir, 'init', '-q', '-b', 'main');
+    mkdirSync(join(xdg, 'git'), { recursive: true });
+    const attributes = source === 'user attributes' ? join(xdg, 'git', 'attributes') : join(dir, '.gitattributes');
+    writeFileSync(attributes, 'notes.txt filter=save\n');
+    const clean = "sed 's/first/saved/'";
+    if (source === 'home include') {
+      git(home, 'config', '--file', join(home, 'local-config'), 'filter.save.clean', clean);
+      git(dir, 'config', 'include.path', '~/local-config');
+      git(dir, 'config', 'filter.save.required', 'true');
+    } else if (source !== 'quoted driver') git(dir, 'config', 'filter.save.clean', clean);
+    const disabled = source === 'disabled driver';
+    const override = source === 'quoted driver' ? clean : disabled ? '' : undefined;
+    const filter = override === undefined ? '' : " 'filter.save.clean=" + override.replaceAll("'", "'\\''") + "'";
+    await withEnvironment({ HOME: home, XDG_CONFIG_HOME: xdg,
+      GIT_CONFIG_PARAMETERS: "'core.worktree=../..'" + filter }, () => checkpoint(dir));
+    assert.equal(git(dir, 'show', 'HEAD:notes.txt'), disabled ? 'first checkpoint' : 'saved checkpoint');
+    assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), 'first checkpoint');
+  });
 
 for (const routing of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'] as const)
   test(`checkpoint ignores inherited ${routing} when creating and reopening its repository`, async () => {
