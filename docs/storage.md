@@ -12,6 +12,8 @@ If a launcher replaces Git's global or system configuration or supplies per-comm
 
 When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `init.templateDir`), OptChat copies regular `info/exclude`, `info/attributes` and `info/sparse-checkout` files and retains the template’s staging settings, including sparse checkout activation. OptChat leaves out hooks and repository redirects.
 
+On a new profile, `git init` probes the filesystem and can write local settings such as `core.fileMode` that override a launcher’s global defaults. To control executable-bit tracking from the first checkpoint, set `core.fileMode` directly in the template config. OptChat installs that value after `git init`. For later checkpoints, set the desired value in the profile’s `.git/config`. Per-command overrides take precedence.
+
 A template’s explicit `core.excludesFile` and `core.attributesFile` paths must name readable regular files at setup unless disabled with the null device. Keep each rule file at a stable, private location outside the profile and all Git worktrees. In a copy of the template, update the affected setting in its config to the new absolute path. Keeping the same setting preserves Git’s rule precedence. Moving exclusions to `info/exclude` changes their priority. Moving attributes to `info/attributes` can override a redaction filter in `.gitattributes`. Keep external files readable on every host that opens the profile. Git can silently skip a missing file.
 
 Custom template directories must be readable and their config must be self-contained. Setup stops on `include` or `includeIf` because paths and conditions can change after installation. Git still evaluates includes in existing profiles and launcher settings.
