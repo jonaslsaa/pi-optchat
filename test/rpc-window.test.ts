@@ -794,6 +794,24 @@ test('an older owner only receives ordinary spawns, still as bare tasks', async 
   } finally { await window.close(); legacy.close(); }
 });
 
+test('an older owner offering zoom can serve the overview but cannot pass it off as an item', async () => {
+  const name = profile(), id = 'ba5eba11', dir = join(profilePath(name), 'runs', 'remote');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, id + '.optchat.json'), JSON.stringify({ id, machine: 'lab', state: 'running', task: 'build', cwd: '/',
+    parentSession: 'session', model: 'fixture', thinking: 'off', started: 1, depth: 1, guidance: [] }));
+  const legacy = createServer(socket => {
+    const send = wire(socket, frame => {
+      if (frame.kind === 'request') send({ kind: 'reply', id: frame.id, text: frame.action === 'register' ? 'zoom' : 'ordinary overview' });
+    });
+  });
+  await new Promise<void>(resolve => legacy.listen(profileSocket(profilePath(name), 'windows'), resolve));
+  const window = await rpc(name, 'join');
+  try {
+    assert.match(await window.ask('CALL zoom ' + JSON.stringify({ id })) ?? '', /ordinary overview/);
+    assert.match(await window.ask('CALL zoom ' + JSON.stringify({ id, item: 1 })) ?? '', /Update and restart the main window/);
+  } finally { await window.close(); legacy.close(); }
+});
+
 test('a connected window starts, zooms and receives a report from a dedicated RPC worker', async () => {
   const name = profile(), owner = await rpc(name), window = await rpc(name), workspace = join(root, 'worker');
   const path = join(root, 'build.log');
@@ -824,6 +842,12 @@ test('a connected window starts, zooms and receives a report from a dedicated RP
     assert.match(await window.ask(`CALL zoom ${JSON.stringify({ id: run.id })}`) ?? '', /build/);
     const overview = window.sent.at(-1)!.last;
     assert.doesNotMatch(overview, /BUILD_EVIDENCE/);
+    const legacy = await connectWindow(profilePath(name), () => {}, () => {});
+    try {
+      const excerpt = await legacy.request('zoom', JSON.stringify({ id: run.id, page: {} }));
+      assert.match(excerpt ?? '', /head and tail retained/);
+      assert.doesNotMatch(excerpt ?? '', /Read more|BUILD_EVIDENCE/, 'an older reader sees only the clipped overview');
+    } finally { legacy.close(); }
     assert.ok(overview.includes(`[Read more: zoom(${JSON.stringify({ id: run.id, item: 2, offset: 0, limit: 1000 })})]`));
     const read = () => window.ask(`CALL zoom ${JSON.stringify({ id: run.id, item: 2, offset: 2000, limit: 50 })}`);
     const page = await read();

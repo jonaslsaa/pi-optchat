@@ -323,6 +323,19 @@ test('a lost spawn reply retries one opId; a lost event ACK replays one durable 
   assert.match(f.calls.at(-1)!.messages.join(''), /second frozen view/);
 });
 
+test('an older worker can serve the overview but cannot pass it off as an item', async t => {
+  const f = await setup(t);
+  f.bridge(frame => {
+    if (frame.kind === 'ready') delete frame.zoomItems;
+    if (frame.kind === 'request' && frame.operation.action === 'zoom') delete frame.operation.page.item;
+    return false;
+  });
+  const id = await f.start('hold old worker');
+  await until(() => f.release.has('hold old worker'));
+  assert.match((await f.home.page(id, {}))!.page, /hold old worker/);
+  await assert.rejects(async () => await f.home.page(id, { item: 1 }), /older worker/);
+});
+
 test('offline parent notice, bounded tell retry, paged zoom, independent limits and stop/delete over a bridge', async t => {
   const f = await setup(t, 1);
   const disconnect = f.bridge();

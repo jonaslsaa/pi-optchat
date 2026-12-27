@@ -10,7 +10,7 @@ import { batchPeers, windowHandoff, cutOffChildren, RESTARTED } from './prompts.
 import type { probeComputer } from './computer.ts';
 import { computerAvailability, computerTool, requireComputer, openComputerSession, type ComputerTask } from './computer-session.ts';
 import { abortable, HOME_SPAWN, modelsTool, openSubagentSession, SPAWN, type ChildSession, type Task } from './child-session.ts';
-import { memoryTools, transcriptPage } from './tools.ts';
+import { memoryTools, transcriptPage, type TranscriptRequest } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
 import { parseSkillBlocks } from './skills.ts';
 import { noteRefusal } from './limits.ts';
@@ -27,7 +27,7 @@ import { atomicWrite, publishFile } from './store.ts';
 import { UsageLedger } from './usage.ts';
 import { AGENT_OPENED_WINDOW, fullChat, runLabel, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
-import { result, type PageRequest } from './core/tools.ts';
+import { result } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
 import type { Event as RemoteEvent, ResolvedRoot } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
@@ -193,17 +193,20 @@ export class Children {
     const tail = live.streaming ?? live.session.messages.at(-1);
     return tail && !retained.includes(tail) ? [...retained, tail] : retained;
   }
-  page(id: string, page: PageRequest, signal?: AbortSignal, reader?: string) {
+  page(id: string, page: TranscriptRequest, signal?: AbortSignal, reader?: string) {
     const run = this.history.records.get(id);
     if (!run) return;
     if (!run.machine || run.sessionFile && existsSync(run.sessionFile)) {
       const messages = this.transcript(id, reader);
       if (!messages) return;
+      // A call still streaming may change or disappear. Show its excerpt but reserve item numbers for finalized messages.
+      const streaming = this.running.get(id)?.streaming;
+      if (streaming && messages.at(-1) === streaming) return transcriptPage(messages.slice(0, -1), run, page, streaming);
       return transcriptPage(messages, run, page);
     }
     if (!this.history.canRead(reader, id)) return;
     if (!this.remote) throw new Error(`${run.machine} is offline.`);
-    return this.remote.call(run.machine, { action: 'zoom', id, page }, signal).then(page => ({ page }));
+    return this.remote.call(run.machine, { action: 'zoom', id, page: { itemHints: true, ...page } }, signal).then(page => ({ page }));
   }
   project(machine: string, source: RunInfo) {
     const { sessionFile, window, homeWindow, cutOff, ...run } = source;

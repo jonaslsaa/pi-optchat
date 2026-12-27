@@ -5,7 +5,6 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Static } from 'typebox';
 import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import { record } from './core/cache.ts';
-import type { PageRequest } from './core/tools.ts';
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
@@ -14,7 +13,7 @@ import { defaults, loadConfig, memoryDirectory, profilePath, readInstructions } 
 import { allowSearch, IMPORT_GUIDANCE, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
-import { transcriptPage } from './tools.ts';
+import { transcriptPage, type TranscriptRequest } from './tools.ts';
 import { connectWindow, isStringList } from './window-client.ts';
 import { HANDOFF_TIMEOUT, handoffText } from './handoff.ts';
 import { isActiveRun, queuedWindows, queueWindow, readRun, runMessages, unqueueWindow, type FinishReason, type RemoteHandoff, type RemoteWindow } from './runs.ts';
@@ -277,7 +276,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     get completed() { return completed; },
     memory: memory.read,
     /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
-    async page(run: string, page: PageRequest, signal?: AbortSignal) {
+    async page(run: string, page: TranscriptRequest, signal?: AbortSignal) {
       signal?.throwIfAborted();
       if (!/^[\w-]+$/.test(run)) return undefined;
       let info, messages;
@@ -289,12 +288,13 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       await register({ quiet: true });
       if (!connection || !registered) throw new Error('No main window is reachable for remote zoom');
       if (!owns.includes('zoom')) throw new Error('Update and restart the main window to zoom remote agents');
+      if (page.item !== undefined && !owns.includes('zoom-items')) throw new Error('Update and restart the main window to read individual tool items');
       // A short-lived socket lets cancellation abort the owner's lookup without ending this conversation.
       const lookup = await connectWindow(dir, () => {}, () => {});
       signal?.addEventListener('abort', lookup.close, { once: true });
       try {
         signal?.throwIfAborted();
-        const text = await lookup.request('zoom', JSON.stringify({ id: run, page }));
+        const text = await lookup.request('zoom', JSON.stringify({ id: run, page, zoomItems: true }));
         return text === undefined ? undefined : { page: text };
       } finally {
         signal?.removeEventListener('abort', lookup.close);

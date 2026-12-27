@@ -20,7 +20,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
 const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing', 'suspend', 'computer', 'computer-ready'];
-const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
+const ZOOM = Type.Object({ zoomItems: Type.Optional(Type.Boolean()), id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
   item: Type.Optional(Type.Integer({ minimum: 1 })), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
 }) });
 const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]';
@@ -52,7 +52,7 @@ export async function serveWindows(directory: string, children: Children, availa
   } = {}) {
   const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines', 'computer-machine'];
   // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
-  const capabilities = [...actions, 'zoom', 'handoff-meta', 'cancel'].join(' ');
+  const capabilities = [...actions, 'zoom', 'zoom-items', 'handoff-meta', 'cancel'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
   removeStaleSocket(path); // A previous owner can no longer hold the profile lock.
   const ready = () => { if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready'); };
@@ -105,7 +105,7 @@ export async function serveWindows(directory: string, children: Children, availa
             ready();
             const args: unknown = JSON.parse(frame.text ?? 'null');
             if (!Value.Check(ZOOM, args)) throw new Error('An agent ID and page are required');
-            const transcript = await children.page(args.id, args.page, controller.signal);
+            const transcript = await children.page(args.id, args.zoomItems ? args.page : { ...args.page, itemHints: false }, controller.signal);
             send({ kind: 'reply', id: frame.id, text: transcript?.page }); return;
           } else if (frame.action === 'configure') {
             // Another app's settings change (pi-optchat/files' updateConfig), checked again here and applied as the settings page does.

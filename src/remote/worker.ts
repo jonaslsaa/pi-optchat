@@ -219,7 +219,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
       case 'delete': if (children.history.records.has(op.id)) await children.remove(op.id); return 'Deleted.';
       case 'zoom': {
-        const transcript = await children.page(op.id, op.page);
+        const transcript = await children.page(op.id, { ...op.page, itemHints: op.page.itemHints === true });
         if (!transcript) throw new Error(`No run ${op.id}.`);
         return transcript.page;
       }
@@ -268,7 +268,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
           }
         } finally { if (link === socket) syncing = false; }
         lastIdle = idle(); lastWindows = windows();
-        publish({ kind: 'ready', windows: lastWindows, computer: true, ids: [...children.history.records.keys()], idle: lastIdle, contextHash: currentContextHash });
+        publish({ kind: 'ready', zoomItems: true, windows: lastWindows, computer: true, ids: [...children.history.records.keys()], idle: lastIdle, contextHash: currentContextHash });
         outbox.replay(); return;
       }
       if (link !== socket) throw new Error('Worker handshake required.');

@@ -105,45 +105,60 @@ export const fullChat = (id: string) => `Full chat: zoom("${id}")`;
 export const withoutFullChat = (text: string) => text.replace(/\n\nFull chat: zoom\("[\w-]+"\)$/gm, '');
 /** Tool calls and results keep their head and tail in the overview. */
 export const RUN_ITEM_PAGE = 1_000;
+const READ_MORE = '[Read more: zoom(';
 interface TranscriptLine { kind: 'user' | 'talk' | 'tool' | 'echo'; text: string; item?: number }
 /** Tool items are numbered in retained transcript order, independently of provider call IDs. */
-function* transcriptLines(messages: readonly AgentMessage[]): Generator<TranscriptLine> {
+function* transcriptLines(messages: readonly AgentMessage[], selected?: number): Generator<TranscriptLine> {
   const task = messages.find(message => message.role === 'user');
   let item = 0;
   for (const message of messages) {
-    if (message.role === 'user') {
+    if (message.role === 'user' && selected === undefined) {
       const text = textContent(message.content, false);
       const input = message === task && isView(text) ? splitChildTask(text) : undefined;
       yield { kind: 'user', text: input?.withHeader ?? text };
     } else if (message.role === 'toolResult') {
-      yield { kind: 'echo', text: `${message.toolName}: ${textContent(message.content, false)}`, item: ++item };
+      item++;
+      if (selected === undefined || selected === item) yield { kind: 'echo', text: `${message.toolName}: ${textContent(message.content, false)}`, item };
     } else if (message.role === 'assistant') {
       for (const block of message.content) {
-        if (block.type === 'text' && block.text.trim()) yield { kind: 'talk', text: block.text };
-        else if (block.type === 'toolCall') yield { kind: 'tool', text: `${block.name} ${JSON.stringify(block.arguments)}`, item: ++item };
+        if (block.type === 'text' && selected === undefined && block.text.trim()) yield { kind: 'talk', text: block.text };
+        else if (block.type === 'toolCall') {
+          item++;
+          if (selected === undefined || selected === item) yield { kind: 'tool', text: `${block.name} ${JSON.stringify(block.arguments)}`, item };
+        }
       }
-      if (message.stopReason === 'error' || message.stopReason === 'aborted')
+      if (selected === undefined && (message.stopReason === 'error' || message.stopReason === 'aborted'))
         yield { kind: 'echo', text: `Agent ${message.stopReason}: ${message.errorMessage ?? 'No further details'}` };
     }
   }
 }
 /** The usual clipped overview, with an explicit read call where a tool item's middle was omitted. */
-export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo | string) {
+export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo | string, itemHints = true) {
   if (!messages.length && run && typeof run !== 'string' && !isActiveRun(run)) {
     return `No conversation was recorded. Run status: ${run.state}.${run.report ? `\nReport: ${run.report}` : ''}`;
   }
   const id = typeof run === 'string' ? run : run?.id;
   const lines: string[] = [];
   for (const { kind, text, item } of transcriptLines(messages)) {
-    const more = item && text.length > RUN_ITEM_PAGE ? id === undefined ? `\n[full text: item ${item}]`
-      : `\n[Read more: zoom(${JSON.stringify({ id, item, offset: 0, limit: RUN_ITEM_PAGE })})]` : '';
+    const more = itemHints && item && text.length > RUN_ITEM_PAGE ? id === undefined ? `\n[full text: item ${item}]`
+      : `\n${READ_MORE}${JSON.stringify({ id, item, offset: 0, limit: RUN_ITEM_PAGE })})]` : '';
     lines.push(`${kind}|${item ? cap(text, RUN_ITEM_PAGE) : text}${more}`);
   }
   return lines.join('\n');
 }
+/** Leave a complete expansion call for the next page when it would straddle the boundary. */
+export function overviewLimit(text: string, offset: number, limit: number) {
+  const end = offset + limit;
+  if (end >= text.length) return limit;
+  const start = text.lastIndexOf('\n', end - 1) + 1;
+  if (start <= offset || !text.startsWith(READ_MORE, start)) return limit;
+  const newline = text.indexOf('\n', start), after = newline < 0 ? text.length : newline;
+  return after > end && after - start <= limit ? start - offset : limit;
+}
+
 /** One original tool call or result; the caller pages it before returning it to the model. */
 export function runTranscriptItem(messages: readonly AgentMessage[], item: number) {
-  for (const line of transcriptLines(messages)) if (line.item === item) return `${line.kind}|${line.text}`;
+  for (const line of transcriptLines(messages, item)) return `${line.kind}|${line.text}`;
   throw new Error(`No tool item ${item} in this run. Read its transcript for available items.`);
 }
 
