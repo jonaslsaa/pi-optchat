@@ -18,6 +18,8 @@ With the Agents SDK's `PiHarness` this goes in its `harness` factory, which supp
 
 `examples/durable-object` is a Worker built this way, importing `pi-optchat/core` and `pi-optchat/durable` as an app would (linked with `file:../..`, so run `npm run build` in the repo first: the package's `./core` and `./durable` are the built `dist/`), with the counters and endpoints its `proof.mjs` uses: it runs the Worker under `wrangler dev` with real model calls and checks a multi-turn chat, restarts and the cache.
 
+With `PiHarness`, choose matching versions of `@earendil-works/pi-ai` and `@earendil-works/pi-durable` that also satisfy the peer dependencies of your `agents` release. The example pins both to 1.5.2 because [`agents@0.33.0`](https://github.com/cloudflare/agents/blob/agents%400.33.0/packages/agents/package.json) expects 1.5.x. A Worker using Pi Durable's `Harness` directly can use 1.12.0.
+
 ## Child conversations
 
 `memoryExtension.snapshot(task, ctx)` builds a child conversation's first input to submit (not `init` entries): the view with `afterView`'s text, the previous exchange, the run so far (in a tool's `execute`, up to the call that made it), then `task`. It is one text block, `[{ type: 'text', text }]`, so cache marks reach it. Tool calls and results can't go into another conversation as they are, so the exchange and run are `kind: text` lines as memory logs them, images as `[image]` (one kept out of Pi's transcript by its ref).
