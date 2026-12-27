@@ -14,7 +14,7 @@ When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `i
 
 A template’s explicit `core.excludesFile` and `core.attributesFile` paths must name readable regular files at setup unless disabled with the null device. Keep each rule file at a stable, private location outside the profile and all Git worktrees. In a copy of the template, update the affected setting in the config or its included file to the new absolute path. Keeping the same setting preserves Git’s rule precedence. Moving exclusions to `info/exclude` changes their priority. Moving attributes to `info/attributes` can override a redaction filter in `.gitattributes`. Keep external files readable on every host that opens the profile. Git can silently skip a missing file.
 
-OptChat rejects custom templates with `includeIf.hasconfig` because the matching launcher URL can change after setup. Use unconditional rules in the template or supply these conditions through the launcher’s Git configuration on every run.
+OptChat rejects custom templates with `includeIf.hasconfig`, `includeIf.gitdir` or `includeIf.gitdir/i` conditions. The matching rules can change when a launcher changes or a profile moves. Use unconditional rules in the template or supply these conditions through the launcher’s Git configuration on every run.
 
 Git resolves template conditions after creating `main`. A new profile whose template uses `includeIf.onbranch` records this in `.git/optchat-template.main`. Its checkpoints require `main` because other branches could need different staging rules.
 
@@ -24,7 +24,7 @@ You can reach a profile through a directory alias, but the profile needs its own
 
 If `.git` contains `optchat-template.pending` or lacks `HEAD` after setup, close Pi and stop Git operations on the profile. Keep an untouched recovery copy, including `.git`, outside all worktrees. **Recover before rollback.** Older versions ignore the marker and can commit private files. Restoring exclusions cannot undo those commits.
 
-- **Interrupted first initialization.** Only after confirming there is no history or staged work to preserve, move the entire incomplete `.git` outside all worktrees. Restore the intended launcher settings. If setup rejected a template, correct it and verify its external rule files are readable before retrying. Keep the recovery copy and restart the current version to initialize afresh.
+- **Interrupted first initialization.** Only after confirming there is no history or staged work to preserve, move the entire incomplete `.git` outside all worktrees. Restore the intended launcher settings. If setup rejected a template, point `GIT_TEMPLATE_DIR` (or `init.templateDir` when `GIT_TEMPLATE_DIR` is unset) to the corrected copy. Verify that the selected directory and its rule files exist and are readable. Keep the recovery copy and restart the current version to initialize afresh.
 - **Existing history.** Before running Git, restore the profile’s metadata and valid `.git/config` from a verified pre-interruption backup. The recovery copy may contain a broken config. Check for active Git processes and open handles before removing any confirmed stale `.git/config.lock` or `.git/HEAD.lock`.
 
 With restored history, keep Pi closed and any marker in place until all checks pass.

@@ -127,6 +127,17 @@ for (const alias of [false, true]) test(`a nested profile gets its own checkpoin
   assert.equal(readFileSync(join(cwd, 'application.txt'), 'utf8'), 'unstaged application');
 });
 
+test('a profile alias before .. never creates metadata at the lexical path', { skip: process.platform === 'win32' }, async () => {
+  const dir = profile(application()), other = sandbox(), deep = join(dirname(dir), 'deep');
+  mkdirSync(deep);
+  mkdirSync(join(other, 'work'));
+  symlinkSync(deep, join(other, 'alias'), 'dir');
+  const before = snapshot(other);
+  await checkpoint(other + '/alias/../work');
+  assert.deepEqual(snapshot(other), before);
+  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+});
+
 test('a Windows profile can be checkpointed through a differently cased path', { skip: process.platform !== 'win32' }, async () => {
   const dir = profile(application()), alias = dir.toUpperCase();
   assert.notEqual(alias, dir);
@@ -410,6 +421,19 @@ test('an unresolved attribute source names the selection and stops the first che
   assert.equal(git(dir, 'rev-list', '--all', '--count').trim(), '0');
 });
 
+for (const relative of [true, false])
+  test('a template alias before .. follows filesystem traversal (relative ' + relative + ')', { skip: process.platform === 'win32' }, async () => {
+    const dir = profile(application()), root = dirname(dir), physical = join(root, 'physical');
+    mkdirSync(join(physical, 'deep'), { recursive: true });
+    symlinkSync(join(physical, 'deep'), join(root, 'alias'), 'dir');
+    mkdirSync(join(physical, 'template', 'info'), { recursive: true });
+    writeFileSync(join(physical, 'template', 'info', 'exclude'), '/private.txt\n');
+    writeFileSync(join(dir, 'private.txt'), 'keep local');
+    await withEnvironment({ GIT_TEMPLATE_DIR: (relative ? '..' : root) + '/alias/../template' }, () => checkpoint(dir));
+    assert.equal(git(dir, 'ls-files', 'private.txt'), '');
+    assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
+  });
+
 test('template excludes selected on main are resolved after profile initialization', async () => {
   const template = sandbox(), dir = profile(application()), config = join(template, 'config');
   const fallback = join(template, 'fallback-ignore'), selected = join(template, 'main-ignore');
@@ -439,6 +463,17 @@ for (const active of [true, false])
     await withEnvironment({ GIT_TEMPLATE_DIR: template, GIT_CONFIG_PARAMETERS: active ? "'" + remote + "'" : undefined },
       () => assert.rejects(checkpoint(dir), /template.*includeIf\.hasconfig/i));
     await assert.rejects(checkpoint(dir), /template installation did not finish/i);
+    assert.equal(git(dir, 'ls-files'), '');
+  });
+
+for (const condition of ['gitdir', 'gitdir/i'])
+  test('a template includeIf.' + condition + ' could change after a profile move', async () => {
+    const template = sandbox(), dir = profile(application());
+    git(template, 'config', '--file', join(template, 'config'), 'includeIf.' + condition + ':**/restored/**.path', 'selected');
+    writeFileSync(join(template, 'ignore'), '/private.txt\n');
+    writeFileSync(join(dir, 'private.txt'), 'keep local');
+    git(template, 'config', '--file', join(template, 'selected'), 'core.excludesFile', join(template, 'ignore'));
+    await withEnvironment({ GIT_TEMPLATE_DIR: template }, () => assert.rejects(checkpoint(dir), /template.*includeIf\.gitdir/i));
     assert.equal(git(dir, 'ls-files'), '');
   });
 

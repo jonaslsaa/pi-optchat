@@ -39,7 +39,7 @@ function checkpointGit(directory: string) {
   // with the launcher's safe.directory policy, but without inherited repository paths.
   const launcher = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !/^GIT_/i.test(key) || /^GIT_CONFIG_/i.test(key)));
-  launcher.GIT_CEILING_DIRECTORIES = dirname(realpathSync.native(directory));
+  launcher.GIT_CEILING_DIRECTORIES = dirname(directory);
   // Git for Windows accepts /dev/null but rejects Node's native null device as a config path.
   for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) if (launcher[key] === devNull) launcher[key] = '/dev/null';
   const probe = async (option: string) => {
@@ -57,17 +57,17 @@ function checkpointGit(directory: string) {
   const stagingPolicy = async (template?: string) => {
     const values = await config(['--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
       + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^includeif\\.(onbranch|hasconfig):.*\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
+      + '|^includeif\\.(onbranch|hasconfig|gitdir(/i)?):.*\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
     const policy = new Map<string, string>();
     let onBranch = false;
     for (const pair of values.split('\0')) {
       const key = pair.split('\n', 1)[0];
-      // A template snapshot cannot track a launcher URL that changes on a later turn.
-      if (key.startsWith('includeif.hasconfig:')) {
-        if (template) throw new Error('Git template includeIf.hasconfig rules can change after setup. '
+      // A template snapshot cannot track a launcher URL change or a profile move.
+      if (key.startsWith('includeif.onbranch:')) onBranch = true;
+      else if (key.startsWith('includeif.')) {
+        if (template) throw new Error('Git template ' + key.split(':', 1)[0] + ' rules can change after setup. '
           + 'Supply them through the launcher instead and follow docs/storage.md to recover.');
-      } else if (key.startsWith('includeif.onbranch:')) onBranch = true;
-      else if (key) policy.set(key, pair);
+      } else if (key) policy.set(key, pair);
     }
     return { policy, onBranch };
   };
@@ -82,15 +82,16 @@ function checkpointGit(directory: string) {
     if (lines.length) appendFileSync(path, '\n' + lines.join('\n') + '\n', { mode: 0o600 });
   };
 
+  // Leave ".." intact until the filesystem has followed any directory links.
+  const fromProfile = (file: string) => isAbsolute(file) ? file : directory + sep + file;
   // Git normally copies the whole template. Check the actual target through any profile
   // alias so that an omitted companion cannot silently disable an exclusion or filter.
-  const checkTemplateFiles = async (template: string, policy: Map<string, string>) => {
+  const checkTemplateFiles = async (policy: Map<string, string>) => {
     for (const key of ['core.excludesfile', 'core.attributesfile']) {
       if (!policy.has(key)) continue;
-      const file = (await config(['--path', '--get', key], template)).slice(0, -1);
+      const file = (await config(['--local', '--path', '--get', key])).slice(0, -1);
       if (!file || file === '/dev/null' || file === devNull || (process.platform === 'win32' && file.toLowerCase() === 'nul')) continue;
-      // Git lets the filesystem resolve ".." after following any directory links.
-      const target = isAbsolute(file) ? file : directory + sep + file;
+      const target = fromProfile(file);
       try {
         if (!statSync(target).isFile()) throw new Error('Expected a regular file');
         accessSync(target, constants.R_OK);
@@ -139,18 +140,26 @@ function checkpointGit(directory: string) {
       }
       return;
     }
+    let template: string;
+    try { template = realpathSync.native(fromProfile(source)); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      rmSync(pending); // Git ignores a missing template directory.
+      return;
+    }
     // Git needs the initialized HEAD to resolve includeIf.onbranch. Install the selected
     // rules directly in the validated metadata, with no scratch copies in the worktree.
     let onBranch = false;
     mkdirSync(join(metadata, 'info'), { recursive: true });
     for (const file of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'config']) {
-      const path = resolve(directory, source, file), stat = lstatSync(path, { throwIfNoEntry: false });
+      const path = join(template, file), stat = lstatSync(path, { throwIfNoEntry: false });
       if (!stat) continue;
       if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
       if (file === 'config') {
         const settings = await stagingPolicy(path);
-        await checkTemplateFiles(path, settings.policy);
         appendPolicy(join(metadata, file), settings.policy);
+        // Check the installed values while setup is still pending. The source can change.
+        await checkTemplateFiles(settings.policy);
         onBranch = settings.onBranch;
       } else copyFileSync(path, join(metadata, file), constants.COPYFILE_EXCL);
     }
@@ -219,7 +228,8 @@ async function validateCheckpointRepository(directory: string, probe: (option: s
     throw invalid('Git directory, common directory and worktree must match the selected profile.');
 }
 
-export async function checkpoint(directory: string) {
+export async function checkpoint(profilePath: string) {
+  const directory = realpathSync.native(profilePath);
   const { git, prepare, withPolicy } = checkpointGit(directory);
   await prepare();
   await withPolicy(() => saveCheckpoint(directory, git));
