@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { devNull } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -47,7 +47,7 @@ function checkpointGit(directory: string) {
     return stdout.replace(/\n$/, '');
   };
   const config = async (args: string[], template?: string) => {
-    const scope = template ? ['--file', template, '--includes'] : [];
+    const scope = template ? ['--file', template, '--no-includes'] : [];
     const { stdout } = await exec('git', [...fixed, 'config', '--null', ...scope, ...args], { env: launcher })
       .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
     return stdout;
@@ -55,21 +55,19 @@ function checkpointGit(directory: string) {
 
   // Use only settings that determine which content Git stages, even for conditional includes.
   const stagingPolicy = async (template?: string) => {
-    const values = await config(['--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
+    const values = await config(['--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|filemode|symlinks|sparsecheckout(cone)?)$'
       + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^includeif\\.(onbranch|hasconfig|gitdir(/i)?):.*\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
+      + '|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'
+      + (template ? '|^include(if\\..*)?\\.path$' : '')], template);
     const policy = new Map<string, string>();
-    let onBranch = false;
     for (const pair of values.split('\0')) {
       const key = pair.split('\n', 1)[0];
-      // A template snapshot cannot track a launcher URL change or a profile move.
-      if (key.startsWith('includeif.onbranch:')) onBranch = true;
-      else if (key.startsWith('includeif.')) {
-        if (template) throw new Error('Git template ' + key.split(':', 1)[0] + ' rules can change after setup. '
-          + 'Supply them through the launcher instead and follow docs/storage.md to recover.');
-      } else if (key) policy.set(key, pair);
+      // Template includes can resolve differently after installation or on a later save.
+      if (key.startsWith('include')) throw new Error('Git template config must be self-contained. '
+        + 'Replace include and includeIf with direct settings or supply the rules through the launcher. Follow docs/storage.md to recover.');
+      if (key) policy.set(key, pair);
     }
-    return { policy, onBranch };
+    return policy;
   };
   const appendPolicy = (path: string, policy: Map<string, string>) => {
     const quote = (s: string) => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n') + '"';
@@ -104,12 +102,13 @@ function checkpointGit(directory: string) {
 
   const prepare = async () => {
     const metadata = join(directory, '.git'), pending = join(metadata, 'optchat-template.pending');
-    const mainOnly = join(metadata, 'optchat-template.main');
     const existing = lstatSync(metadata, { throwIfNoEntry: false });
-    // A stop between creating .git and writing the marker leaves only an empty directory.
     if (existing?.isDirectory()) {
+      // Init creates HEAD after the marker. Check in this order so a concurrent setup
+      // cannot start between a missing-marker check and a successful HEAD check.
+      const head = lstatSync(join(metadata, 'HEAD'), { throwIfNoEntry: false });
       const marked = lstatSync(pending, { throwIfNoEntry: false });
-      if (marked || !lstatSync(join(metadata, 'HEAD'), { throwIfNoEntry: false })) {
+      if (marked || !head) {
         const reason = marked ? 'Git template installation did not finish.' : 'HEAD is missing. Setup may have stopped before the template marker.';
         throw new Error('Invalid checkpoint repository at ' + metadata + '. ' + reason + ' Close Pi and verify the profile repository. '
           + 'Restore the applicable template rules in .git/info/exclude, .git/info/attributes, .git/info/sparse-checkout and .git/config. '
@@ -132,45 +131,34 @@ function checkpointGit(directory: string) {
       await git(args);
     }
     await validateCheckpointRepository(directory, probe);
-    if (!source) {
-      if (existsSync(mainOnly)) {
-        const { stdout } = await git(['symbolic-ref', '-q', 'HEAD'])
-          .catch(error => { if (error.code === 1) return { stdout: '' }; throw error; });
-        if (stdout.trim() !== 'refs/heads/main') throw new Error('The Git template staging rules for this profile apply only on main.');
-      }
-      return;
-    }
+    if (!source) return;
     let template: string;
-    try { template = realpathSync.native(fromProfile(source)); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      rmSync(pending); // Git ignores a missing template directory.
-      return;
+    try {
+      template = realpathSync.native(fromProfile(source));
+      if (!statSync(template).isDirectory()) throw new Error('Expected a directory');
+      accessSync(template, constants.R_OK | constants.X_OK);
+    } catch (cause) {
+      throw new Error('Git template directory is missing or unreadable at ' + fromProfile(source) + '. '
+        + 'Point GIT_TEMPLATE_DIR or init.templateDir to a readable template and follow docs/storage.md to recover.', { cause });
     }
-    // Git needs the initialized HEAD to resolve includeIf.onbranch. Install the selected
-    // rules directly in the validated metadata, with no scratch copies in the worktree.
-    let onBranch = false;
     mkdirSync(join(metadata, 'info'), { recursive: true });
     for (const file of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'config']) {
       const path = join(template, file), stat = lstatSync(path, { throwIfNoEntry: false });
       if (!stat) continue;
       if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
       if (file === 'config') {
-        const settings = await stagingPolicy(path);
-        appendPolicy(join(metadata, file), settings.policy);
+        const policy = await stagingPolicy(path);
+        appendPolicy(join(metadata, file), policy);
         // Check the installed values while setup is still pending. The source can change.
-        await checkTemplateFiles(settings.policy);
-        onBranch = settings.onBranch;
+        await checkTemplateFiles(policy);
       } else copyFileSync(path, join(metadata, file), constants.COPYFILE_EXCL);
     }
-    // The selected values are a snapshot. A different branch could need other protections.
-    if (onBranch) renameSync(pending, mainOnly);
-    else rmSync(pending);
+    rmSync(pending);
   };
 
   const withPolicy = async (save: () => Promise<void>) => {
     if (!overridden) return save();
-    const { policy } = await stagingPolicy();
+    const policy = await stagingPolicy();
     if (![...policy.keys()].some(key => key.includes('='))) {
       // Git's pre-2.31 quoting works on both old and new Git. Keep filter commands out of argv.
       if (policy.size) env.GIT_CONFIG_PARAMETERS = [...policy.values()]
