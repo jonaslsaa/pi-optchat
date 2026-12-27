@@ -428,20 +428,19 @@ test('template excludes selected on main are resolved after profile initializati
   assert.equal(git(dir, 'ls-files', 'private.txt'), '');
 });
 
-test('template includes see the launcher without copying its unrelated settings', async t => {
-  const template = sandbox(), cwd = application(), dir = profile(cwd), config = join(template, 'config');
-  const remote = 'remote.launch.url=https://example.invalid/profile', ignore = join(template, 'ignore');
-  writeFileSync(ignore, '/private.txt\n');
-  writeFileSync(join(dir, 'private.txt'), 'keep local');
-  git(template, 'config', '--file', config, 'includeIf.hasconfig:remote.*.url:https://example.invalid/**.path', 'selected');
-  git(template, 'config', '--file', join(template, 'selected'), 'core.excludesFile', ignore);
-  if (!git(cwd, '-c', remote, '-c', 'include.path=' + config, 'config', '--list').includes('core.excludesfile=' + ignore))
-    return t.skip('Git lacks includeIf.hasconfig');
-  await withEnvironment({ GIT_TEMPLATE_DIR: template, GIT_CONFIG_PARAMETERS: "'" + remote + "' 'core.eol=lf'" }, () => checkpoint(dir));
-  assert.equal(git(dir, 'ls-files', 'private.txt'), '');
-  assert.equal(git(dir, 'show', 'HEAD:notes.txt'), 'first checkpoint');
-  assert.doesNotMatch(git(dir, 'config', '--local', '--list'), /core\.eol=|remote\.launch\.url=|include\.path=/);
-});
+for (const active of [true, false])
+  test('a template includeIf.hasconfig cannot freeze launcher-specific rules (active ' + active + ')', async () => {
+    const template = sandbox(), dir = profile(application()), config = join(template, 'config');
+    const remote = 'remote.launch.url=https://example.invalid/profile', ignore = join(template, 'ignore');
+    writeFileSync(ignore, '/private.txt\n');
+    writeFileSync(join(dir, 'private.txt'), 'keep local');
+    git(template, 'config', '--file', config, 'includeIf.hasconfig:remote.*.url:https://example.invalid/**.path', 'selected');
+    git(template, 'config', '--file', join(template, 'selected'), 'core.excludesFile', ignore);
+    await withEnvironment({ GIT_TEMPLATE_DIR: template, GIT_CONFIG_PARAMETERS: active ? "'" + remote + "'" : undefined },
+      () => assert.rejects(checkpoint(dir), /template.*includeIf\.hasconfig/i));
+    await assert.rejects(checkpoint(dir), /template installation did not finish/i);
+    assert.equal(git(dir, 'ls-files'), '');
+  });
 
 test('a failed template installation cannot become an unprotected checkpoint on retry', async () => {
   const template = sandbox(), dir = profile(application());
@@ -508,6 +507,17 @@ for (const key of ['core.excludesFile', 'core.attributesFile'] as const)
     assert.equal(git(dir, 'ls-files'), '');
     await assert.rejects(checkpoint(dir), /template installation did not finish/i);
   });
+
+test('a profile alias cannot hide a missing template companion', async () => {
+  const template = sandbox(), dir = profile(application()), alias = join(sandbox(), 'alias');
+  symlinkSync(dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  mkdirSync(join(template, 'info', 'policy'), { recursive: true });
+  writeFileSync(join(template, 'info', 'policy', 'ignore'), '/private.txt\n');
+  git(template, 'config', '--file', join(template, 'config'), 'core.excludesFile', join(alias, '.git', 'info', 'policy', 'ignore'));
+  writeFileSync(join(dir, 'private.txt'), 'keep local');
+  await withEnvironment({ GIT_TEMPLATE_DIR: template }, () => assert.rejects(checkpoint(dir), /template.*core\.excludesfile/i));
+  assert.equal(git(dir, 'ls-files'), '');
+});
 
 for (const conditional of [true, false])
   test('checkpoint checks for branch-specific template rules after a manual switch (conditional ' + conditional + ')', async () => {

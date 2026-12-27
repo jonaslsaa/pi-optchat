@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { devNull } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
 // Each checkpoint stores the whole day log again as a loose object. Git's own auto gc counts loose objects, not bytes, and waits for about 6,700 of them (some 1,000 checkpoints), so the checkpoint packs them itself once they pass this size.
@@ -47,8 +47,8 @@ function checkpointGit(directory: string) {
     return stdout.replace(/\n$/, '');
   };
   const config = async (args: string[], template?: string) => {
-    const include = template ? ['-c', 'include.path=' + template] : [];
-    const { stdout } = await exec('git', [...fixed, ...include, 'config', '--null', ...args], { env: launcher })
+    const scope = template ? ['--file', template, '--includes'] : [];
+    const { stdout } = await exec('git', [...fixed, 'config', '--null', ...scope, ...args], { env: launcher })
       .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
     return stdout;
   };
@@ -57,20 +57,17 @@ function checkpointGit(directory: string) {
   const stagingPolicy = async (template?: string) => {
     const values = await config(['--get-regexp', '^core\\.(attributesfile|excludesfile|ignorecase|sparsecheckout(cone)?)$'
       + '|^core\\.(autocrlf|eol|safecrlf|checkroundtripencoding)$'
-      + '|^includeif\\.onbranch:.*\\.path$|^include\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
-    const pairs = values.split('\0'), policy = new Map<string, string>();
-    // Include the template last so its conditions see the actual repository and launcher.
-    // Only the entries following that include belong in the new repository's config.
-    if (template) {
-      const start = pairs.lastIndexOf('include.path\n' + template);
-      if (start < 0) throw new Error('Git did not read the template config at ' + template);
-      pairs.splice(0, start + 1);
-    }
+      + '|^includeif\\.(onbranch|hasconfig):.*\\.path$|^attr\\.tree$|^filter\\.[^[:cntrl:]]+\\.(clean|process|required)$'], template);
+    const policy = new Map<string, string>();
     let onBranch = false;
-    for (const pair of pairs) {
+    for (const pair of values.split('\0')) {
       const key = pair.split('\n', 1)[0];
-      if (key.startsWith('includeif.onbranch:')) onBranch = true;
-      else if (key && key !== 'include.path') policy.set(key, pair);
+      // A template snapshot cannot track a launcher URL that changes on a later turn.
+      if (key.startsWith('includeif.hasconfig:')) {
+        if (template) throw new Error('Git template includeIf.hasconfig rules can change after setup. '
+          + 'Supply them through the launcher instead and follow docs/storage.md to recover.');
+      } else if (key.startsWith('includeif.onbranch:')) onBranch = true;
+      else if (key) policy.set(key, pair);
     }
     return { policy, onBranch };
   };
@@ -85,21 +82,21 @@ function checkpointGit(directory: string) {
     if (lines.length) appendFileSync(path, '\n' + lines.join('\n') + '\n', { mode: 0o600 });
   };
 
-  // Git normally copies the whole template. An omitted companion file can silently
-  // disable an exclusion or a filter. Leave optional paths outside .git alone.
-  const checkTemplateFiles = async (metadata: string, template: string, policy: Map<string, string>) => {
+  // Git normally copies the whole template. Check the actual target through any profile
+  // alias so that an omitted companion cannot silently disable an exclusion or filter.
+  const checkTemplateFiles = async (template: string, policy: Map<string, string>) => {
     for (const key of ['core.excludesfile', 'core.attributesfile']) {
       if (!policy.has(key)) continue;
-      const configured = await config(['--path', '--get', key], template);
-      const target = resolve(directory, configured.slice(0, -1));
-      for (const root of [metadata, realpathSync.native(metadata)]) {
-        const name = relative(root, target);
-        if (!name || isAbsolute(name) || name === '..' || name.startsWith('..' + sep)) continue;
-        if (!existsSync(target) && lstatSync(join(dirname(template), name), { throwIfNoEntry: false })) {
-          throw new Error('Git template ' + key + ' needs ' + target + ', which OptChat does not install. '
-            + 'Point this setting to a stable, readable file outside the profile and follow docs/storage.md to recover.');
-        }
-        break;
+      const file = (await config(['--path', '--get', key], template)).slice(0, -1);
+      if (!file || file === '/dev/null' || file === devNull || (process.platform === 'win32' && file.toLowerCase() === 'nul')) continue;
+      // Git lets the filesystem resolve ".." after following any directory links.
+      const target = isAbsolute(file) ? file : directory + sep + file;
+      try {
+        if (!statSync(target).isFile()) throw new Error('Expected a regular file');
+        accessSync(target, constants.R_OK);
+      } catch (cause) {
+        throw new Error('Git template ' + key + ' needs a readable regular file at ' + target + '. '
+          + 'Point this setting to a stable, readable file outside the profile and follow docs/storage.md to recover.', { cause });
       }
     }
   };
@@ -152,7 +149,7 @@ function checkpointGit(directory: string) {
       if (!stat.isFile()) throw new Error('Expected a regular Git template file at ' + path);
       if (file === 'config') {
         const settings = await stagingPolicy(path);
-        await checkTemplateFiles(metadata, path, settings.policy);
+        await checkTemplateFiles(path, settings.policy);
         appendPolicy(join(metadata, file), settings.policy);
         onBranch = settings.onBranch;
       } else copyFileSync(path, join(metadata, file), constants.COPYFILE_EXCL);
