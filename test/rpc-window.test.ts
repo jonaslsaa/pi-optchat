@@ -992,9 +992,13 @@ test('main and another window can zoom a live window without reading its previou
     await window.ask('First topic.');
     const first = window.role();
     assert.ok(first?.role === 'window');
+    await window.session.sendCustomMessage({ customType: 'review', content: 'First review.', display: true, details: { private: 'METADATA' } });
+    await window.session.sendCustomMessage({ customType: 'context', content: 'HIDDEN_CONTEXT', display: false });
     await owner.ask('Drain start notice.');
     const live = await owner.ask(`CALL zoom ${JSON.stringify({ id: first.id })}`);
     assert.match(live ?? '', /user\|First topic\.\ntalk\|Reply: First topic\./);
+    assert.match(live ?? '', /user\|\[review\] First review\./);
+    assert.doesNotMatch(live ?? '', /HIDDEN_CONTEXT|METADATA/);
 
     await window.ask('/complete');
     await window.ask('Current topic.');
@@ -1002,10 +1006,11 @@ test('main and another window can zoom a live window without reading its previou
     assert.ok(next?.role === 'window' && next.id !== first.id);
     const zoomed = await peer.ask(`CALL zoom ${JSON.stringify({ id: next.id })}`);
     assert.match(zoomed ?? '', /user\|Current topic\.\ntalk\|Reply: Current topic\./);
-    assert.doesNotMatch(zoomed ?? '', /First topic/);
+    assert.doesNotMatch(zoomed ?? '', /First topic|First review/);
     const saved = await peer.ask(`CALL zoom ${JSON.stringify({ id: first.id })}`);
     assert.match(saved ?? '', /user\|First topic\./);
-    assert.doesNotMatch(saved ?? '', /Current topic/);
+    assert.match(saved ?? '', /user\|\[review\] First review\./);
+    assert.doesNotMatch(saved ?? '', /Current topic|HIDDEN_CONTEXT|METADATA/);
   } finally { await peer.close(); await window.close(); await owner.close(); }
 });
 
@@ -1038,6 +1043,9 @@ test('the main agent can message a connected remote window with tell, keeps it i
       assert.match(outdated ?? '', /older pi-optchat.*Update and restart/);
     } finally { legacy.close(); }
 
+    await window.session.waitForIdle();
+    await window.session.sendCustomMessage({ customType: 'review', content: 'EXTENSION_NOTICE', display: true });
+
     // Wait for both interrupted handoff turns (legacy01 and window) to settle before calling zoom(id).
     let settled = false;
     const off = owner.session.subscribe(event => {
@@ -1051,9 +1059,16 @@ test('the main agent can message a connected remote window with tell, keeps it i
     const handoffInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes('Investigating the release.'))?.last ?? '';
     assert.match(handoffInput, /MAIN AGENT: \[Main agent guidance\]\nSkip the staging check\./);
     assert.doesNotMatch(handoffInput, new RegExp(`USER: \\[${child.id}\\]`), 'child subagent reports are not attributed as USER');
-    const zoomed = await owner.ask(`CALL zoom ${JSON.stringify({ id })}`);
-    assert.match(zoomed ?? '', /user\|\[Main agent guidance\]\nSkip the staging check\./);
-    assert.doesNotMatch(zoomed ?? '', new RegExp(`user\\|\\[${child.id}\\]`), 'child subagent reports are not shown as user in zoom');
+    assert.doesNotMatch(handoffInput, /EXTENSION_NOTICE/, 'a zoom notice is not a user instruction to the fallback summarizer');
+    assert.doesNotMatch(logged(name).join('\n'), /EXTENSION_NOTICE/, 'the owner does not log the notice as user input');
+    await owner.ask(`CALL zoom ${JSON.stringify({ id })}`);
+    // The fixture clips its echoed reply at 400 characters. Inspect the complete tool result.
+    const result = owner.session.messages.findLast(m => m.role === 'toolResult' && m.toolName === 'zoom');
+    assert.ok(result?.role === 'toolResult');
+    const zoomed = textContent(result.content);
+    assert.match(zoomed, /user\|\[Main agent guidance\]\nSkip the staging check\./);
+    assert.doesNotMatch(zoomed, new RegExp(`user\\|\\[${child.id}\\]`), 'child subagent reports are not shown as user in zoom');
+    assert.match(zoomed, /user\|\[review\] EXTENSION_NOTICE/);
   } finally { await window.close(); await owner.close(); }
 });
 

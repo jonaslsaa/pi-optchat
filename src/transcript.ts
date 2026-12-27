@@ -1,5 +1,5 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import type { SessionEntry } from '@earendil-works/pi-coding-agent';
+import type { CustomMessageEntry, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { getCurrentSystemMessage, type SystemMessage } from '@earendil-works/pi-ai';
 import { cap, flat, isView, type Memory } from './core/memory.ts';
 import { completedExchange, logMessage as log, splitChildTask, textContent as text, withView } from './core/messages.ts';
@@ -105,6 +105,11 @@ export const fullChat = (id: string) => `Full chat: zoom("${id}")`;
 export const withoutFullChat = (text: string) => text.replace(/\n\nFull chat: zoom\("[\w-]+"\)$/gm, '');
 /** Tool calls and results in a run transcript keep their head and tail, so a page holds many steps. */
 const STEP = 1_000;
+/** Zoom reads unvalidated session files as well as Pi messages. OptChat handles RPC guidance separately. */
+export function visibleNotice({ display, customType, content }: Pick<CustomMessageEntry, 'display' | 'customType' | 'content'>) {
+  return display === true && typeof customType === 'string' && customType !== REPORT_TYPE && customType !== HANDOFF_TYPE
+    && (typeof content === 'string' || Array.isArray(content));
+}
 /** A subagent's chat for zoom, as `kind|text` lines: its task without the memory view, replies, tool calls and results, and what it was told. */
 export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo) {
   if (!messages.length && run && !isActiveRun(run)) {
@@ -112,7 +117,12 @@ export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo) 
   }
   const task = messages.find(message => message.role === 'user');
   return messages.flatMap(message => {
-    message = asUser(message);
+    if (message.role === 'custom') {
+      if (!visibleNotice(message)) return [];
+      // Read only valid text blocks before tagging. Raw session entries may carry images or malformed blocks.
+      const text = textContent(message.content, false);
+      return [`user|[${message.customType}]${text && ' ' + text}`];
+    }
     if (message.role === 'user') {
       const text = textContent(message.content, false);
       const input = message === task && isView(text) ? splitChildTask(text) : undefined;

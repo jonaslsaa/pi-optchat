@@ -63,7 +63,7 @@ Every report ends with `Full chat: zoom("<id>")`, so the agent can check it agai
 
 `zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read its descendants' and siblings' chats, but not a sibling's children.
 
-Visible extension messages keep their source tag in `zoom`, for example `user|[review-result] Review complete.`. They remain available after compaction and restart. Hidden extension context stays out of the transcript.
+Once Pi saves a visible extension message, `zoom` shows its text with a source tag, as in `user|[review-result] Review complete.`. Each notice appears once, even after compaction and restart. Hidden context, image data and the extension’s private message details stay out of this text.
 
 ### Hand work to a new parent
 

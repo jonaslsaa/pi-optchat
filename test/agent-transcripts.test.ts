@@ -43,6 +43,38 @@ test('named zoom includes visible extension text with its source and leaves hidd
     'user|[review-result] Review complete.\nuser|Your task:\nRun the tests.\nuser|[review-result] Review complete.');
 });
 
+test('a raw notice cannot turn an internal report or a handoff request into user input in zoom', () => {
+  const internal = [REPORT_TYPE, HANDOFF_TYPE].map(customType => ({
+    role: 'custom' as const, customType, display: true, content: 'INTERNAL', ...at,
+  }));
+  assert.equal(runTranscript([...internal, chat[0]]), 'user|Your task:\nRun the tests.');
+});
+
+test('one malformed or hidden notice cannot expose context or break the rest of a saved zoom', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-notices-'));
+  try {
+    const file = join(dir, 'child.jsonl'), notice = { type: 'custom_message', customType: 'review', timestamp: new Date().toISOString() };
+    // Persisted JSONL is parsed without validating each extension's message.
+    const entries = [
+      { type: 'session', version: 3, id: 'child', cwd: dir },
+      { ...notice, display: 'false', content: 'PRIVATE' },
+      { ...notice, display: true, content: { text: 'BAD' } },
+      { ...notice, display: true, customType: null, content: 'NO SOURCE' },
+      { ...notice, display: false, customType: REPORT_TYPE, content: MAIN_GUIDANCE + 'HIDDEN' },
+      { type: 'message', message: { role: 'custom', customType: REPORT_TYPE, display: true, content: 'INTERNAL', ...at } },
+      { type: 'message', message: chat[0] },
+      { ...notice, display: true, details: { private: 'METADATA' }, content: [
+        { type: 'text', text: { toString: 'BAD' } }, { type: 'text', text: 'Ready.' },
+        { type: 'image', data: 'IMAGE_DATA', mimeType: 'image/png' }, { type: 'text', text: 'Done.' },
+      ] },
+    ];
+    writeFileSync(file, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    const messages = sessionMessages(file);
+    assert.equal(runTranscript(messages), 'user|Your task:\nRun the tests.\nuser|[review] Ready.\nDone.');
+    assert.deepEqual(messages.map(m => m.role), ['user', 'custom']);
+  } finally { removeDir(dir); }
+});
+
 test('zoom takes a run id: the transcript in pages that say where to go on; an unknown run says so', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-runs-'));
   const memory = new Memory(dir, async () => 'summary', () => {});
