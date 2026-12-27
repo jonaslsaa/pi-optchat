@@ -794,23 +794,33 @@ test('an older owner only receives ordinary spawns, still as bare tasks', async 
   } finally { await window.close(); legacy.close(); }
 });
 
-test('an older owner offering zoom can serve the overview but cannot pass it off as an item', async () => {
-  const name = profile(), id = 'ba5eba11', dir = join(profilePath(name), 'runs', 'remote');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, id + '.optchat.json'), JSON.stringify({ id, machine: 'lab', state: 'running', task: 'build', cwd: '/',
-    parentSession: 'session', model: 'fixture', thinking: 'off', started: 1, depth: 1, guidance: [] }));
-  const legacy = createServer(socket => {
-    const send = wire(socket, frame => {
-      if (frame.kind === 'request') send({ kind: 'reply', id: frame.id, text: frame.action === 'register' ? 'zoom' : 'ordinary overview' });
+for (const [owner, capabilities] of [['An older owner', 'zoom'], ['A replacement owner on the lookup socket', 'zoom zoom-items']]) {
+  test(owner + ' can serve the overview but cannot pass it off as an item', async t => {
+    const name = profile(), id = 'ba5eba11', dir = join(profilePath(name), 'runs', 'remote');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, id + '.optchat.json'), JSON.stringify({ id, machine: 'lab', state: 'running', task: 'build', cwd: '/',
+      parentSession: 'session', model: 'fixture', thinking: 'off', started: 1, depth: 1, guidance: [] }));
+    let reply = 'ordinary overview';
+    const legacy = createServer(socket => {
+      const send = wire(socket, frame => {
+        if (frame.kind === 'request') send({ kind: 'reply', id: frame.id, text: frame.action === 'register' ? capabilities : reply });
+      });
     });
-  });
-  await new Promise<void>(resolve => legacy.listen(profileSocket(profilePath(name), 'windows'), resolve));
-  const window = await rpc(name, 'join');
-  try {
+    await new Promise<void>(resolve => legacy.listen(profileSocket(profilePath(name), 'windows'), resolve));
+    t.after(() => { legacy.close(); });
+    const window = await rpc(name, 'join');
+    t.after(window.close);
     assert.match(await window.ask('CALL zoom ' + JSON.stringify({ id })) ?? '', /ordinary overview/);
-    assert.match(await window.ask('CALL zoom ' + JSON.stringify({ id, item: 1 })) ?? '', /Update and restart the main window/);
-  } finally { await window.close(); legacy.close(); }
-});
+    const read = () => window.ask('CALL zoom ' + JSON.stringify({ id, item: 1 }));
+    assert.match(await read() ?? '', /Update and restart the main window/);
+    if (capabilities.includes('zoom-items')) {
+      reply = JSON.stringify({ id, item: 2, page: 'wrong item' });
+      assert.match(await read() ?? '', /Invalid tool item response/);
+      reply = JSON.stringify({ id: 'another', item: 1, page: 'wrong run' });
+      assert.match(await read() ?? '', /Invalid tool item response/);
+    }
+  });
+}
 
 test('a connected window starts, zooms and receives a report from a dedicated RPC worker', async () => {
   const name = profile(), owner = await rpc(name), window = await rpc(name), workspace = join(root, 'worker');

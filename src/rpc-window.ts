@@ -288,14 +288,22 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       await register({ quiet: true });
       if (!connection || !registered) throw new Error('No main window is reachable for remote zoom');
       if (!owns.includes('zoom')) throw new Error('Update and restart the main window to zoom remote agents');
-      if (page.item !== undefined && !owns.includes('zoom-items')) throw new Error('Update and restart the main window to read individual tool items');
+      const update = 'Update and restart the main window to read individual tool items';
+      if (page.item !== undefined && !owns.includes('zoom-items')) throw new Error(update);
       // A short-lived socket lets cancellation abort the owner's lookup without ending this conversation.
       const lookup = await connectWindow(dir, () => {}, () => {});
       signal?.addEventListener('abort', lookup.close, { once: true });
       try {
         signal?.throwIfAborted();
         const text = await lookup.request('zoom', JSON.stringify({ id: run, page, zoomItems: true }));
-        return text === undefined ? undefined : { page: text };
+        if (text === undefined) return undefined;
+        if (page.item === undefined) return { page: text };
+        // A replacement owner may predate item support and reply with a plain overview. Verify the actual lookup too.
+        let reply: unknown;
+        try { reply = JSON.parse(text); } catch { throw new Error(update); }
+        if (!record(reply) || reply.id !== run || reply.item !== page.item || typeof reply.page !== 'string')
+          throw new Error('Invalid tool item response from the main window. ' + update);
+        return { page: reply.page };
       } finally {
         signal?.removeEventListener('abort', lookup.close);
         lookup.close();

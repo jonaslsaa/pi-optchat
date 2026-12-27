@@ -137,6 +137,20 @@ test('overview pagination keeps a Read more call together when it fits on the ne
   assert.equal(first.slice(0, first.lastIndexOf('\n[characters ')) + second.slice(0, second.lastIndexOf('\n[characters ')), runTranscript(messages, id));
 });
 
+test('an offset in the last emoji of a clipped excerpt keeps the following Read more call together', async () => {
+  const id = 'feed0000', messages: AgentMessage[] = [{
+    role: 'toolResult', toolCallId: 'x', toolName: 'read', isError: false, ...at, content: [{ type: 'text', text: 'a'.repeat(2000) + '😀' }],
+  }];
+  const overview = runTranscript(messages, id), start = overview.indexOf('😀'), marker = overview.slice(start + '😀\n'.length);
+  assert.match(marker, /^\[Read more: zoom\(.*\)\]$/);
+  const zoom = memoryTools(() => assert.fail('unexpected memory read'), () => messages)[0];
+  const page = async (offset: number) => textContent((await zoom.execute('', { id, offset, limit: marker.length + 2 })).content);
+  const first = await page(start);
+  assert.match(first, /^😀\n\n\[characters /);
+  assert.equal(await page(start + 1), first, 'a page starting on either half makes the same boundary decision');
+  assert.ok((await page(start + '😀\n'.length)).startsWith(marker));
+});
+
 test('tool item numbers distinguish parallel calls and repeated provider call IDs', async () => {
   const messages: AgentMessage[] = [assistant([
     { type: 'toolCall', id: 'same', name: 'first', arguments: { value: 'FIRST_ARGUMENTS' } },

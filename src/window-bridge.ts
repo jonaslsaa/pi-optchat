@@ -106,7 +106,10 @@ export async function serveWindows(directory: string, children: Children, availa
             const args: unknown = JSON.parse(frame.text ?? 'null');
             if (!Value.Check(ZOOM, args)) throw new Error('An agent ID and page are required');
             const transcript = await children.page(args.id, args.zoomItems ? args.page : { ...args.page, itemHints: false }, controller.signal);
-            send({ kind: 'reply', id: frame.id, text: transcript?.page }); return;
+            // Confirm the item on this lookup socket. A previous owner may have answered the window's registration.
+            const text = transcript && args.page.item !== undefined
+              ? JSON.stringify({ id: args.id, item: args.page.item, page: transcript.page }) : transcript?.page;
+            send({ kind: 'reply', id: frame.id, text }); return;
           } else if (frame.action === 'configure') {
             // Another app's settings change (pi-optchat/files' updateConfig), checked again here and applied as the settings page does.
             if (!configure) throw new Error('This Pi takes no settings changes');

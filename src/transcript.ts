@@ -5,6 +5,7 @@ import { cap, flat, isView, type Memory } from './core/memory.ts';
 import { completedExchange, logMessage as log, splitChildTask, textContent as text, withView } from './core/messages.ts';
 import { parseSkillBlocks } from './skill-tokens.ts';
 import { AT_WORK } from './core/prompts.ts';
+import { runPageStart } from './core/tools.ts';
 import { record } from './core/cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
 import { REPORT_RECEIPT } from './pending-reports.ts';
@@ -147,8 +148,8 @@ export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo |
   return lines.join('\n');
 }
 /** Leave a complete expansion call for the next page when it would straddle the boundary. */
-export function overviewLimit(text: string, offset: number, limit: number) {
-  const end = offset + limit;
+export function overviewLimit(text: string, requested: number, limit: number) {
+  const offset = runPageStart(text, requested), end = offset + limit;
   if (end >= text.length) return limit;
   const start = text.lastIndexOf('\n', end - 1) + 1;
   if (start <= offset || !text.startsWith(READ_MORE, start)) return limit;
