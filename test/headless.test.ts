@@ -27,8 +27,8 @@ for (const name of ['work', 'personal']) {
 }
 rememberProfile('personal');
 
-/** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: {
+/** A headless Pi (print, JSON or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
+async function headless(mode: 'print' | 'json' | 'rpc', options: {
   flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory;
   tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string; api?: 'anthropic-messages' | 'openai-completions';
 } = {}) {
@@ -103,7 +103,10 @@ test('--optchat-profile still opens that profile headlessly', async () => {
   } finally { await pi.close(); }
 });
 
-for (const [mode, role] of [['print', 'plain'], ['rpc', 'plain'], ['print', 'owner'], ['rpc', 'owner'], ['rpc', 'window']] as const)
+for (const [mode, role] of [
+  ['print', 'plain'], ['json', 'plain'], ['rpc', 'plain'],
+  ['print', 'owner'], ['json', 'owner'], ['rpc', 'owner'], ['rpc', 'window'],
+] as const)
   for (const api of ['anthropic-messages', 'openai-completions'] as const)
     test(`${mode} ${api} caching follows the session's role (${role})`, async t => {
       if (role === 'window') {
@@ -115,7 +118,7 @@ for (const [mode, role] of [['print', 'plain'], ['rpc', 'plain'], ['print', 'own
       try {
         assert.deepEqual(pi.errors, []);
         const runner = pi.session.extensionRunner;
-        const warming = await runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action: 'warm',
+        const warming = (action: 'warm' | 'stop') => runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action,
           warmCost: 0.01, missCost: 0.1, continuationProbability: 0.5 });
         // A user can paste a view into plain Pi. Keep Pi's original blocks and one-hour TTLs in that case.
         const prefix = '<chat>\n0+1|user: Earlier request\n1+1|talk: Earlier answer\n2+1|user: Continue\n';
@@ -134,10 +137,36 @@ for (const [mode, role] of [['print', 'plain'], ['rpc', 'plain'], ['print', 'own
             ] }],
           }, 'OptChat marks the last whole view block and the end of the request');
         } else assert.deepEqual(output, payload, 'native cache marks, TTLs and blocks stay intact');
-        assert.equal(warming, role === 'plain' ? 'warm' : 'stop', 'only OptChat sessions stop warming');
+        assert.equal(await warming('warm'), role === 'plain' ? 'warm' : 'stop', 'only OptChat sessions stop warming');
+        assert.equal(await warming('stop'), 'stop', 'a native stop decision stands');
         assert.deepEqual(pi.errors, []);
       } finally { await pi.close(); }
     });
+
+test('plain RPC preserves an earlier extension’s cache policy until a profile opens in place', async () => {
+  const text = '<chat>\n0+1|user: Earlier request\n</chat>';
+  const payload = { messages: [{ role: 'user', content: [
+    { type: 'text', text, cache_control: { type: 'ephemeral', ttl: '1h' } },
+  ] }] };
+  const pi = await headless('rpc', { api: 'anthropic-messages', earlier: ext => {
+    ext.on('cache_warming_decision', () => ({ action: 'warm' }));
+    ext.on('before_provider_request', () => structuredClone(payload));
+  } });
+  try {
+    const runner = pi.session.extensionRunner;
+    const warming = () => runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action: 'stop',
+      warmCost: 0.1, missCost: 0.01, continuationProbability: 0.5 });
+    assert.equal(await warming(), 'warm', 'OptChat leaves the earlier override intact');
+    assert.deepEqual(await runner.emitBeforeProviderRequest({}), payload);
+    await pi.ask('/optchat profile work');
+    assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
+    assert.equal(await warming(), 'stop', 'OptChat now manages the cache');
+    assert.deepEqual(await runner.emitBeforeProviderRequest({}), {
+      messages: [{ role: 'user', content: [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] }],
+    });
+    assert.deepEqual(pi.errors, []);
+  } finally { await pi.close(); }
+});
 
 test('the main chat\'s answers save the subscription\'s limits in its profile, and a refused one is noted there; plain Pi saves none', async () => {
   const headers = { 'anthropic-ratelimit-unified-5h-utilization': '0.62', 'anthropic-ratelimit-unified-5h-reset': '1794846600', 'anthropic-ratelimit-unified-5h-status': 'allowed' };
