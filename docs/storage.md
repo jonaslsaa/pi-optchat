@@ -6,6 +6,38 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 
 Each profile folder is a local Git repository, committed after each turn (memory and config; not runs, HTML, or usage). It has no remote, so it is not a backup. To back up, copy the folder while Pi is closed.
 
+Checkpoints ignore inherited Git routing such as `GIT_DIR`, `GIT_INDEX_FILE` and per-command `core.worktree`. Git checks repository ownership and resolves home-relative paths as usual. An attribute tree selected with `GIT_ATTR_SOURCE` or `attr.tree` is resolved in the profile repository. When Git cannot resolve `GIT_ATTR_SOURCE`, such as `HEAD` before the first commit, the checkpoint fails so selected filters cannot be silently skipped. Choose a tree that exists in the profile.
+
+If a launcher replaces Git's global or system configuration or supplies per-command overrides, OptChat preserves the effective excludes, sparse checkout rules, file modes, symlinks, attributes, staging filters, line-ending policy and encoding checks. It also disables hooks and the file monitor for these checkpoints. Pi's environment stays unchanged.
+
+When initializing a profile with a custom Git template (`GIT_TEMPLATE_DIR` or `init.templateDir`), OptChat copies regular `info/exclude`, `info/attributes` and `info/sparse-checkout` files and retains the template’s staging settings, including sparse checkout activation. OptChat leaves out hooks and repository redirects.
+
+On a new profile, `git init` probes the filesystem and can write local settings such as `core.fileMode` that override a launcher’s global defaults. To control executable-bit tracking from the first checkpoint, set `core.fileMode` directly in the template config. OptChat installs that value after `git init`. For later checkpoints, set the desired value in the profile’s `.git/config`. Per-command overrides take precedence.
+
+A template’s explicit `core.excludesFile` and `core.attributesFile` paths must name readable regular files at setup unless disabled with the null device. Keep each rule file at a stable, private location outside the profile and all Git worktrees. In a copy of the template, update the affected setting in its config to the new absolute path. Keeping the same setting preserves Git’s rule precedence. Moving exclusions to `info/exclude` changes their priority. Moving attributes to `info/attributes` can override a redaction filter in `.gitattributes`. Keep external files readable on every host that opens the profile. Git can silently skip a missing file.
+
+Custom template directories must be readable and their config must be self-contained. Setup stops on `include` or `includeIf` because paths and conditions can change after installation. Git still evaluates includes in existing profiles and launcher settings.
+
+Put unconditional rules directly in the template or supply the complete rules through the launcher’s Git configuration on every run. When moving a conditional setting, move its fallback too, in the same order. For example, a local `core.excludesFile` left in the template overrides the launcher’s global setting. Adjust relative include paths to the directory of the config that contains them. Before restarting, verify that Git loads the intended rules and applies the expected exclusions and attributes.
+
+You can reach a profile through a directory alias, but the profile needs its own non-bare repository with a real `.git` directory. If Git points to another worktree, shares a common directory with another repository, or redirects checkpoint writes through linked metadata, OptChat reports a checkpoint error. Check the profile’s Git layout before retrying.
+
+### Recovering an interrupted Git template installation
+
+If `.git` contains `optchat-template.pending` or lacks `HEAD` after setup, close Pi and stop Git operations on the profile. Keep an untouched recovery copy, including `.git`, outside all worktrees. **Recover before rollback.** Older versions ignore the marker and can commit private files. Restoring exclusions cannot undo those commits.
+
+- **Interrupted first initialization.** Only after confirming there is no history or staged work to preserve, move the entire incomplete `.git` outside all worktrees. Restore the intended launcher settings. If setup rejected a template, point `GIT_TEMPLATE_DIR` (or `init.templateDir` when `GIT_TEMPLATE_DIR` is unset) to the corrected copy. Verify that the selected directory and its rule files exist and are readable. Keep the recovery copy and restart the current version to initialize afresh.
+- **Existing history.** Before running Git, restore the profile’s metadata and valid `.git/config` from a verified pre-interruption backup. The recovery copy may contain a broken config. Check for active Git processes and open handles before removing any confirmed stale `.git/config.lock` or `.git/HEAD.lock`.
+
+With restored history, keep Pi closed and any marker in place until all checks pass.
+
+1. Require a real `.git` directory. Reject symlinks and junctions directly inside it and recursively under `info`, `objects`, `refs`, `logs` and `reftable`. Only `.git/config` may link to a regular file inside that same `.git`.
+2. Run `git rev-parse --absolute-git-dir --git-common-dir --show-toplevel --is-bare-repository` in the profile without inherited Git routing. Expect paths resolving to the profile’s `.git`, the same `.git`, the profile itself, then `false`.
+3. Compare against the recovery copy. Recover any newer refs, objects and index state needed to preserve all history and staged changes. Verify nothing is missing.
+4. Restore the template’s staging rules in `.git/info/exclude`, `.git/info/attributes`, `.git/info/sparse-checkout` and `.git/config`. Verify external rule files, exclusions, filters and sparse settings.
+
+Only after these checks, remove `.git/optchat-template.pending` if present and restart Pi.
+
 ## Import generations
 
 An import builds a new memory generation (`memories/<id>/`) and switches `active-memory.json` to it only when the whole tree is ready. Older generations are kept.
