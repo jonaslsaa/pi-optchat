@@ -317,7 +317,7 @@ export default function optchat(pi: ExtensionAPI) {
       active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
-      if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
+      if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, name, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {
         configure: patch => configure(ctx, patch),

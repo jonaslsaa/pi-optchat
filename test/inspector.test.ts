@@ -148,8 +148,11 @@ test('the Activity bar item shows a dot only while summaries or agents are at wo
   const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'test', model: 'test', thinking: 'high' }), () => '', async () => {}, () => {}, dir);
   let total = 0, widget: Component | undefined;
   const fake = { progress: () => ({ done: 0, total, retryIn: undefined }), onChange: () => () => {} };
-  const ctx = { ui: { getEditorComponent: () => () => undefined, setWidget: (_key: string, factory?: (tui: unknown, theme: unknown) => Component) => { widget = factory?.({ requestRender() {} }, { fg: (_tone: string, text: string) => text }); } } };
-  const unmount = mountNavigation(ctx as unknown as ExtensionContext, children, fake, 'f6', () => {});
+  const ctx = { sessionManager: { getSessionId: () => 'parent' }, ui: {
+    getEditorText: () => 'draft', getEditorComponent: () => () => undefined,
+    setWidget: (_key: string, factory?: (tui: unknown, theme: unknown) => Component) => { widget = factory?.({ requestRender() {} }, { fg: (_tone: string, text: string) => text }); },
+  } };
+  const unmount = mountNavigation(ctx as unknown as ExtensionContext, children, fake, 'personal', 'f6', () => {});
   const bar = () => widget?.render(120).join('') ?? '';
   try {
     assert.doesNotMatch(bar(), /●/);

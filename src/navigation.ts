@@ -1,9 +1,10 @@
 import { CustomEditor, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { matchesKey, truncateToWidth, visibleWidth, type KeyId } from '@earendil-works/pi-tui';
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeyId } from '@earendil-works/pi-tui';
 import type { Children } from './agents.ts';
 import type { Memory } from './memory.ts';
 import { inspectorShowing, nextPage, type InspectorPage } from './inspector.ts';
 import { isHandingOff, isRunning } from './runs.ts';
+import { profileHint } from './profile-hint.ts';
 
 /** Configured before extension registration; this also works in legacy terminals with F6. */
 export function inspectorShortcut(value = process.env.OPTCHAT_INSPECT_KEY ?? 'f6'): KeyId {
@@ -31,7 +32,7 @@ export class BarNavigation {
   }
 }
 
-export function mountNavigation(ctx: ExtensionContext, children: Children, memory: Pick<Memory, 'progress' | 'onChange'>, shortcut: string, open: (page: InspectorPage) => void) {
+export function mountNavigation(ctx: ExtensionContext, children: Children, memory: Pick<Memory, 'progress' | 'onChange'>, profile: string, shortcut: string, open: (page: InspectorPage) => void) {
   const navigation = new BarNavigation();
   const previous = ctx.ui.getEditorComponent();
   let redraw = () => {};
@@ -48,7 +49,9 @@ export function mountNavigation(ctx: ExtensionContext, children: Children, memor
   if (!previous) ctx.ui.setEditorComponent(factory);
   ctx.ui.setWidget('optchat-agents', (tui, theme) => {
     redraw = () => tui.requestRender();
+    const reminder = profileHint(ctx);
     return {
+      dispose: reminder.dispose,
       invalidate() {},
       render(width: number) {
         if (inspectorShowing()) return []; // The open panel replaces the editor and this bar.
@@ -57,7 +60,14 @@ export function mountNavigation(ctx: ExtensionContext, children: Children, memor
         const left = `${label('agents', `Agents: ${running} running${paused ? ` · ${paused} interrupted` : ''}${handingOff ? ` · ${handingOff} handing off` : ''} · ${list.length - running - paused - handingOff} saved`)}   ${label('usage', 'Usage')}   ${memory.progress().total || running || handingOff ? theme.fg('accent', '● ') : ''}${label('activity', 'Activity')}`;
         const hint = theme.fg('dim', navigation.selected ? '←→ select · Enter open · Esc input' : `${previous ? '' : '↓ select · '}${shortcut} inspect`);
         const gap = width - visibleWidth(left) - visibleWidth(hint);
-        return [truncateToWidth(gap >= 3 ? `${left}${' '.repeat(gap)}${hint}` : `${left}   ${hint}`, width)];
+        const bar = truncateToWidth(`${left}${' '.repeat(Math.max(3, gap))}${hint}`, width);
+        if (!reminder.visible() || width < '/optchat'.length) return [bar];
+        // Pi joins all extensions' statuses in one line. Keep that space for counts and import warnings.
+        const command = '/optchat profile', text = `${profile} · to switch: ${command}`;
+        const size = visibleWidth(text), room = gap - size;
+        if (room >= 6) return [`${left}${' '.repeat(room - 3)}${theme.fg('dim', text)}   ${hint}`];
+        if (size <= width) return [bar, theme.fg('dim', text)];
+        return [bar, ...wrapTextWithAnsi(theme.fg('dim', command), width)];
       },
     };
   }, { placement: 'belowEditor' });
