@@ -16,6 +16,7 @@ type Link = {
   announcedIdle?: boolean;
   windows?: string[];
   computer?: boolean;
+  zoomItems?: boolean;
   grant?: string;
   tracksContext?: boolean;
   ackedContextHash?: string;
@@ -184,6 +185,7 @@ export class RemoteHome {
           link.tracksContext = typeof frame.contextHash === 'string';
           link.ackedContextHash = link.tracksContext && frame.contextHash ? frame.contextHash : undefined;
           link.computer = frame.computer === true;
+          link.zoomItems = frame.zoomItems === true;
           if (link.computer) this.refreshComputers();
           this.ready.add(socket);
           pulls.next();
@@ -262,6 +264,10 @@ export class RemoteHome {
       const wait = socket ? 30 * 60_000 : operation.action === 'tell' || operation.action === 'interrupt' ? this.retryMs : 30_000;
       timeout = setTimeout(() => reject(new Error(`${machine} ${socket ? 'did not reply' : 'is offline or unreachable'}. ${operation.action} was not confirmed. Check its agents before retrying.`)), wait);
       if (socket) {
+        const link = this.links.get(machine);
+        // An older worker ignores the item selector and would return unrelated overview text.
+        if (operation.action === 'zoom' && operation.page.item !== undefined && !link?.zoomItems)
+          return reject(new Error(machine + ' runs an older worker. Update pi-optchat and restart the worker to read individual tool items.'));
         if (contact) {
           this.contact(machine, true);
           // Background catch-up is also busy. Only a new work request may recreate a deleted replica.
@@ -269,7 +275,6 @@ export class RemoteHome {
         }
         sent = true;
         sentOn = socket;
-        const link = this.links.get(machine);
         let wire: Request = request;
         if (opContextHash && link?.socket === socket) {
           const hasMutating = [...link.inFlightContext.values()].some(Boolean);

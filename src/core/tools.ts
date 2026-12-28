@@ -25,14 +25,18 @@ export function searchPage(memory: Memory, text: string, before?: number) {
 const zoomParameters = Type.Object({ id: Type.Union([Type.Integer({ minimum: 0 }), Type.String({ minLength: 1 })]), n: Type.Optional(Type.Integer({ minimum: 1 })),
   offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })) });
 
-/** A page of a run's transcript, saying where the next one starts. */
-export function runPage(text: string, offset = 0, limit = PAGE) {
+/** A page starting inside a surrogate pair includes both halves. Backing up over an isolated low surrogate can repeat the same page forever. */
+export function runPageStart(text: string, offset: number) {
+  return /[\ud800-\udbff]/.test(text[offset - 1] ?? '') && /[\udc00-\udfff]/.test(text[offset] ?? '') ? offset - 1 : offset;
+}
+
+/** A page of a run's transcript, saying where the next one starts. A host may supply a complete continuation call. */
+export function runPage(text: string, offset = 0, limit = PAGE, continuation = (next: number) => `go on with offset ${next}`) {
   if (offset > text.length) throw new Error(`This transcript has ${text.length} characters; offset must be 0 to ${text.length}.`);
-  // Never split a surrogate pair: a page starts on its first half and ends after its second.
-  const from = /[\udc00-\udfff]/.test(text[offset] ?? '') ? offset - 1 : offset;
+  const from = runPageStart(text, offset);
   let to = Math.min(text.length, from + limit);
-  if (to < text.length && /[\ud800-\udbff]/.test(text[to - 1])) to += to - 1 === from ? 1 : -1;
-  return `${text.slice(from, to)}\n[characters ${from}-${to} of ${text.length}${to < text.length ? `; go on with offset ${to}` : ''}]`;
+  if (runPageStart(text, to) !== to) to += to === from + 1 ? 1 : -1;
+  return `${text.slice(from, to).toWellFormed()}\n[characters ${from}-${to} of ${text.length}${to < text.length ? `; ${continuation(to)}` : ''}]`;
 }
 
 export type GetMemory = (signal?: AbortSignal) => Memory | Promise<Memory>;

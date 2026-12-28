@@ -63,6 +63,12 @@ Every report ends with `Full chat: zoom("<id>")`, so the agent can check it agai
 
 `zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read its descendants' and siblings' chats, but not a sibling's children.
 
+When a tool call or result is clipped, follow its `Read more` call to read just that item. For example, `zoom({"id":"aabbccdd","item":2,"offset":0,"limit":1000})` reads the first 1,000 characters of the second tool item. Each call and each result takes one number in transcript order, starting at 1. These numbers survive compaction and restart. A call still streaming has a preview and gets its number when finalized.
+
+Each page shows its character range and total length. If more text remains, it gives the next call with the same run, item and page size. Offsets count UTF-16 code units from zero within the item, including the tool name and the `tool|` or `echo|` prefix. The end of the range is exclusive. A page keeps a surrogate pair together even with a limit of 1. The default page size is 1,000 characters and the maximum is 25,000. Only text saved in the transcript is available. Thinking blocks and images are omitted.
+
+For remote runs, update and restart the main window and worker to use item reads. Older peers still support the clipped overview.
+
 ### Hand work to a new parent
 
 `spawn({ tasks: [{ task: "Once both reviews finish, address the findings and run the tests." }], adopt: ["aabbccdd", "11223344"] })` starts one coordinator. It receives the workers' IDs and states before its first turn. It can `tell` them, gets their `tell_parent` messages and reports, and waits for them automatically. The old parent stops waiting for them. Messages already sent stay where they went.

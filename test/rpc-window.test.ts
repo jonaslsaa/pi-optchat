@@ -794,10 +794,41 @@ test('an older owner only receives ordinary spawns, still as bare tasks', async 
   } finally { await window.close(); legacy.close(); }
 });
 
+for (const [owner, capabilities] of [['An older owner', 'zoom'], ['A replacement owner on the lookup socket', 'zoom zoom-items']]) {
+  test(owner + ' can serve the overview but cannot pass it off as an item', async t => {
+    const name = profile(), id = 'ba5eba11', dir = join(profilePath(name), 'runs', 'remote');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, id + '.optchat.json'), JSON.stringify({ id, machine: 'lab', state: 'running', task: 'build', cwd: '/',
+      parentSession: 'session', model: 'fixture', thinking: 'off', started: 1, depth: 1, guidance: [] }));
+    let reply = 'ordinary overview';
+    const legacy = createServer(socket => {
+      const send = wire(socket, frame => {
+        if (frame.kind === 'request') send({ kind: 'reply', id: frame.id, text: frame.action === 'register' ? capabilities : reply });
+      });
+    });
+    await new Promise<void>(resolve => legacy.listen(profileSocket(profilePath(name), 'windows'), resolve));
+    t.after(() => { legacy.close(); });
+    const window = await rpc(name, 'join');
+    t.after(window.close);
+    assert.match(await window.ask('CALL zoom ' + JSON.stringify({ id })) ?? '', /ordinary overview/);
+    const read = () => window.ask('CALL zoom ' + JSON.stringify({ id, item: 1 }));
+    assert.match(await read() ?? '', /Update and restart the main window/);
+    if (capabilities.includes('zoom-items')) {
+      reply = JSON.stringify({ id, item: 2, page: 'wrong item' });
+      assert.match(await read() ?? '', /Invalid tool item response/);
+      reply = JSON.stringify({ id: 'another', item: 1, page: 'wrong run' });
+      assert.match(await read() ?? '', /Invalid tool item response/);
+    }
+  });
+}
+
 test('a connected window starts, zooms and receives a report from a dedicated RPC worker', async () => {
   const name = profile(), owner = await rpc(name), window = await rpc(name), workspace = join(root, 'worker');
+  const path = join(root, 'build.log');
+  writeFileSync(path, 'x'.repeat(2000) + 'BUILD_EVIDENCE' + 'y'.repeat(2000));
   const held = Promise.withResolvers<string>();
-  const worker = await rpc('', undefined, 'rpc', false, request => request.endsWith('build') ? held.promise : undefined, { worker: workspace });
+  const worker = await rpc('', undefined, 'rpc', false, (request, role) =>
+    request.endsWith('build') ? `CALL read ${JSON.stringify({ path })}` : role === 'toolResult' ? held.promise : undefined, { worker: workspace });
   const home = createConnection(profileSocket(profilePath(name), 'remote'));
   const satellite = createConnection(profileSocket(workspace, 'remote'));
   try {
@@ -817,11 +848,27 @@ test('a connected window starts, zooms and receives a report from a dedicated RP
     assert.equal(run.parentId, role.id); assert.equal(run.sessionFile, undefined);
     assert.equal(readRuns(workspace)[0].id, run.id);
     assert.equal(existsSync(join(workspace, 'main')), false);
-    await until(() => worker.sent.some(s => s.last.endsWith('build')));
+    await until(() => worker.sent.some(s => s.last.includes('BUILD_EVIDENCE')));
     assert.match(await window.ask(`CALL zoom ${JSON.stringify({ id: run.id })}`) ?? '', /build/);
+    const overview = window.sent.at(-1)!.last;
+    assert.doesNotMatch(overview, /BUILD_EVIDENCE/);
+    const legacy = await connectWindow(profilePath(name), () => {}, () => {});
+    try {
+      const excerpt = await legacy.request('zoom', JSON.stringify({ id: run.id, page: {} }));
+      assert.match(excerpt ?? '', /head and tail retained/);
+      assert.doesNotMatch(excerpt ?? '', /Read more|BUILD_EVIDENCE/, 'an older reader sees only the clipped overview');
+    } finally { legacy.close(); }
+    assert.ok(overview.includes(`[Read more: zoom(${JSON.stringify({ id: run.id, item: 2, offset: 0, limit: 1000 })})]`));
+    const read = () => window.ask(`CALL zoom ${JSON.stringify({ id: run.id, item: 2, offset: 2000, limit: 50 })}`);
+    const page = await read();
+    assert.match(page ?? '', /BUILD_EVIDENCE.*\n\[characters 2000-2050 of /);
+    assert.ok(page?.includes(`continue with zoom(${JSON.stringify({ id: run.id, item: 2, offset: 2050, limit: 50 })})`));
     held.resolve('remote result');
     await until(() => window.sent.some(s => s.last.startsWith(`[${run.id}] remote result`)));
     assert.ok(!owner.sent.some(s => s.last.includes(`[${run.id}]`)));
+    await until(() => !!readRun(profilePath(name), run.id).sessionFile);
+    await window.session.waitForIdle();
+    assert.equal(await read(), page, 'the local copy serves the same page after the worker finishes');
   } finally {
     held.resolve('remote result'); home.destroy(); satellite.destroy();
     await worker.close(); await window.close(); await owner.close();
@@ -945,6 +992,19 @@ test('worker-window mode never falls back to opening a local profile', async t =
     await window.ask('must not run');
     assert.equal(window.sent.length, 0);
   }
+});
+
+test('a connected window pages a local run item and reports a missing item separately from a missing run', async () => {
+  const name = profile(), owner = await rpc(name), window = await rpc(name), peer = await rpc(name);
+  try {
+    await window.ask('CALL models {}');
+    const run = window.role();
+    assert.ok(run?.role === 'window');
+    const read = (item: number) => peer.ask(`CALL zoom ${JSON.stringify({ id: run.id, item })}`);
+    assert.match(await read(1) ?? '', /^Reply: tool\|models \{\}\n\[characters /);
+    assert.match(await read(2) ?? '', /^Reply: echo\|models: /);
+    assert.match(await read(3) ?? '', /No tool item 3/);
+  } finally { await peer.close(); await window.close(); await owner.close(); }
 });
 
 test('remote zoom forwards a single page; aborting an in-flight read leaves the window connected', async t => {

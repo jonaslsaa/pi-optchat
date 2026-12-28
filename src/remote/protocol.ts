@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import type { Task } from '../agents.ts';
-import type { PageRequest } from '../core/tools.ts';
+import type { TranscriptRequest } from '../tools.ts';
 import type { Report } from '../pending-reports.ts';
 import type { ChildReport } from '../report-batch.ts';
 import { bindSocket, profileSocket, type ModelChoice, type ProfileConfig } from '../profiles.ts';
@@ -23,7 +23,7 @@ export type Operation =
   | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context?: Context }
   | { action: 'resume'; id: string; message: string; context?: Context }
   | { action: 'stop' | 'delete' | 'interrupt'; id: string }
-  | { action: 'zoom'; id: string; page: PageRequest };
+  | { action: 'zoom'; id: string; page: TranscriptRequest };
 /** Only work that can start or continue a desktop needs a live, non-replayable request. */
 export const usesDesktop = (op: Operation, records: ReadonlyMap<string, RunInfo>) => op.action === 'computer'
   || (op.action === 'tell' || op.action === 'resume') && records.get(op.id)?.computer === true;
@@ -38,7 +38,7 @@ export type ToWorker = Request | { kind: 'pull'; id: string }
   | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context; known?: Record<string, string> }
   | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string; rollback?: boolean };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
-  | { kind: 'deleted'; id: string } | { kind: 'ready'; computer?: boolean; ids: string[]; idle: boolean; contextHash?: string; windows?: string[] }
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; zoomItems?: boolean; computer?: boolean; ids: string[]; idle: boolean; contextHash?: string; windows?: string[] }
   | { kind: 'idle'; idle: boolean; windows?: string[] };
 
 export function contextHash(context: Context): string {
