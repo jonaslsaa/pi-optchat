@@ -114,3 +114,25 @@ function endBlock(messages: unknown[]) {
   const block: unknown = message.content.findLast((b: unknown) => record(b) && b.type !== 'thinking' && b.type !== 'redacted_thinking');
   return record(block) ? block : undefined;
 }
+
+/** Codex can read a prefix at a previous user-message boundary. End one on a complete view line, moving it
+ * only after another ~8K characters have accumulated. Keep the rest in the original message with its task and
+ * images. Work on the wire payload only: Pi's history and OptChat's transcript still see one user message. */
+export function codexView(payload: unknown, view: string): unknown {
+  if (!record(payload) || !Array.isArray(payload.input) || view.length < 8192) return payload;
+  const input: unknown[] = payload.input;
+  const at = input.findIndex(item => record(item) && item.role === 'user');
+  const user = input[at];
+  if (!record(user) || !Array.isArray(user.content)) return payload;
+  const [block, ...rest] = user.content;
+  // Match the actual injected view, not arbitrary user text that looks like a chat log.
+  if (!record(block) || block.type !== 'input_text' || block.text !== view) return payload;
+  let end = 0;
+  for (let i = view.indexOf('\n'); i >= 0; i = view.indexOf('\n', i + 1)) {
+    if (i + 1 - end >= 8192) end = i + 1;
+  }
+  if (!end) return payload;
+  const head = { role: 'user', content: [{ type: 'input_text', text: view.slice(0, end) }] };
+  const tail = { ...user, content: [{ ...block, text: view.slice(end) }, ...rest] };
+  return { ...payload, input: [...input.slice(0, at), head, tail, ...input.slice(at + 1)] };
+}

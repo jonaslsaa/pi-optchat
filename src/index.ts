@@ -15,7 +15,7 @@ import { createCompressor } from './compactor.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
-import { cachePayload, record } from './core/cache.ts';
+import { cachePayload, codexView, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
 import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
@@ -627,7 +627,10 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
-  pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
+  pi.on('before_provider_request', (event, ctx) => {
+    if (active && view && ctx.model?.api === 'openai-codex-responses') return codexView(event.payload, view);
+    return ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload;
+  });
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
     if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.

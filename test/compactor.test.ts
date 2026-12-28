@@ -12,15 +12,17 @@ import { Refused } from '../src/core/memory.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
 
-/** A fake Anthropic model whose calls answer and finish only when the test says so. */
-async function setup() {
+/** A fake model whose calls answer and finish only when the test says so. */
+async function setup(api: 'anthropic-messages' | 'openai-codex-responses' = 'anthropic-messages') {
+  const requests: Context[] = [];
   const dir = mkdtempSync(join(tmpdir(), 'optchat-compactor-'));
   const calls: { source: string; answer: () => void; finish: () => void; fail: (error?: string, stop?: string) => void }[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', {
-    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'anthropic-messages',
+    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api,
     models: [{ id: 'compactor', name: 'Synthetic compactor', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 1000 }],
     streamSimple(model, context) {
+      requests.push(context);
       const stream = createAssistantMessageEventStream();
       const source = textContent(context.messages.findLast(m => m.role === 'user')?.content).split('\n').at(-2) ?? ''; // the last input line, before </input>
       const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `summary of ${source}` }], api: model.api, provider: model.provider,
@@ -48,7 +50,7 @@ async function setup() {
   // The compactor only sees sources over NODE bytes; the fake model reads just the last line.
   const run = (source: string, context = view, signal = new AbortController().signal) => compress({ context, source: `${'x'.repeat(600)}\n${source}`, part: { l: 0, i: 0 }, images: [] }, signal);
   const settle = () => new Promise(resolve => setTimeout(resolve, 20));
-  return { calls, run, settle, view };
+  return { calls, run, settle, view, requests };
 }
 
 test('parallel calls on a cold view wait until one call has started answering, and a warm view skips the wait', async () => {
@@ -66,6 +68,29 @@ test('parallel calls on a cold view wait until one call has started answering, a
   assert.equal(calls.length, 4, 'a newer view with the same cached prefix starts right away');
   calls[3].answer(); calls[3].finish();
   await warm;
+});
+
+test('Codex primes a shared user message with the first real task, keeping the changing tail with the next task', { timeout: 5000 }, async () => {
+  const { calls, run, settle, view, requests } = await setup('openai-codex-responses');
+  const longer = view.replace('</chat>', '2000+1|user: another line\n</chat>');
+  const replies = [run('a'), run('b', longer)];
+  await settle();
+  assert.equal(calls.length, 1);
+  calls[0].answer();
+  await settle();
+  assert.equal(calls.length, 2);
+  const heads = requests.map((request, i) => {
+    const users = request.messages.filter(m => m.role === 'user');
+    assert.equal(users.length, 2);
+    const head = textContent(users[0].content), tail = users[1].content;
+    assert.ok(Array.isArray(tail) && tail[0].type === 'text');
+    assert.equal(head + tail[0].text, i ? longer : view);
+    return head;
+  });
+  assert.ok(heads[0].startsWith('<chat>\n') && heads[0].endsWith('\n'));
+  assert.equal(heads[0], heads[1]);
+  calls.forEach(c => { c.answer(); c.finish(); });
+  assert.deepEqual(await Promise.all(replies), ['summary of a', 'summary of b']);
 });
 
 test('a call whose view runs past a cold prefix that is being primed waits for that primer', { timeout: 5000 }, async () => {
