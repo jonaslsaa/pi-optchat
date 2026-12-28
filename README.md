@@ -35,7 +35,9 @@ To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data 
 2. Choose **+ Create profile** and name it, for example `work`.
 3. Chat normally.
 
-The footer shows the active profile. Memory follows the profile across directories and Pi sessions. Resumed sessions restore their profile, and `/new` keeps the window's once its session has a message. Other new sessions open `OPTCHAT_PROFILE` if set (`OPTCHAT_PROFILE=work pi`, interactive Pi only), or your only profile, else show the picker with the last-used profile first. `/optchat profile` always shows the picker.
+The footer shows the active profile. Memory follows the profile across directories and Pi sessions. Resumed sessions restore their profile, and `/new` keeps the window's once its session has a message. Other new sessions open `OPTCHAT_PROFILE` if set (`OPTCHAT_PROFILE=work pi`, interactive Pi only), then your saved default, then your only profile, else show the picker with the last-used profile first. `/optchat profile` always shows the picker.
+
+To set a default for future interactive sessions, open `/optchat profile`, select **Default profile**, then a profile. Your current session stays on its profile. Choosing **No saved default** restores automatic selection. OptChat saves the preference in `~/.optchat/default-profile` (under `OPTCHAT_HOME` when set). Switching profiles leaves the preference intact. A removed profile is ignored, and print, JSON and RPC sessions never use the saved default.
 
 ### Headless and RPC
 
