@@ -27,8 +27,8 @@ for (const name of ['work', 'personal']) {
 }
 rememberProfile('personal');
 
-/** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory; tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string } = {}) {
+/** A headless Pi whose model answers "OK to: <prompt>" and records what each call was sent. */
+async function headless(mode: 'print' | 'json' | 'rpc', options: { flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory; tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -73,7 +73,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   };
   const bindings = () => manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []);
   const close = async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); };
-  return { ask, bindings, close, errors, notes, sent, entries: () => manager.getEntries() };
+  return { ask, bindings, close, errors, notes, sent, session, entries: () => manager.getEntries() };
 }
 
 test('a headless run without a binding or --optchat-profile is plain Pi: it answers, and no profile is picked or created', async () => {
@@ -97,6 +97,60 @@ test('--optchat-profile still opens that profile headlessly', async () => {
     assert.deepEqual(pi.errors, []);
     assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
     assert.match(pi.sent[0], /You are OptChat/);
+  } finally { await pi.close(); }
+});
+
+for (const mode of ['print', 'json', 'rpc'] as const) for (const [role, options] of [
+  ['plain Pi', {}], ['explicit profile', { flag: 'work' }], ['saved binding', { bound: 'work' }],
+] as const) {
+  test(`${mode} compaction in ${role}`, async () => {
+    const pi = await headless(mode, options);
+    try {
+      pi.session.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+      await pi.ask('Remember the first step.');
+      await pi.ask('Continue with the next step.');
+      if (role !== 'plain Pi') {
+        assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
+        await assert.rejects(pi.session.compact(), /Compaction cancelled/);
+        assert.match(pi.notes.at(-1) ?? '', /OptChat manages history/);
+        assert.ok(!pi.entries().some(e => e.type === 'compaction'));
+      } else {
+        const result = await pi.session.compact();
+        assert.ok(result.summary.length > 0);
+        assert.deepEqual(pi.entries().filter(e => e.type === 'compaction').map(e => e.summary), [result.summary]);
+        assert.ok(!pi.notes.some(note => note.includes('Pi compaction is disabled')));
+        assert.equal(await pi.ask('Continue after compaction.'), 'OK to: Continue after compaction.');
+        assert.deepEqual(pi.bindings(), [], 'compaction did not activate OptChat');
+      }
+      assert.deepEqual(pi.errors, []);
+    } finally { await pi.close(); }
+  });
+}
+
+test('plain RPC keeps an earlier extension’s summary when Pi automatically compacts before a prompt', async () => {
+  const reasons: string[] = [], summary = 'Earlier work summarized by the host.';
+  const pi = await headless('rpc', { earlier: ext => {
+    ext.on('session_before_compact', ({ reason, preparation }) => {
+      reasons.push(reason);
+      return { compaction: { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+    });
+  } });
+  try {
+    await pi.ask('Long initial context. '.repeat(1000));
+    await pi.ask('Keep this step.');
+    // Let Pi cross the threshold on the next request, without invoking /compact.
+    assert.ok(pi.session.model);
+    pi.session.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: pi.session.model.contextWindow - 4000, keepRecentTokens: 1 } });
+    assert.equal(await pi.ask('Continue.'), 'OK to: Continue.');
+    assert.deepEqual(reasons, ['threshold']);
+    assert.deepEqual(pi.entries().filter(e => e.type === 'compaction').map(e => e.summary), [summary]);
+    const request = pi.sent.at(-1)!;
+    assert.ok(request.includes(summary));
+    assert.ok(request.includes('Keep this step.'));
+    assert.doesNotMatch(request, /Long initial context/);
+    assert.deepEqual(pi.bindings(), []);
+    assert.ok(!pi.notes.some(note => note.includes('Pi compaction is disabled')));
+    assert.deepEqual(pi.errors, []);
   } finally { await pi.close(); }
 });
 
