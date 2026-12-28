@@ -30,7 +30,7 @@ export interface ProfileConfig extends Settings {
 }
 /** A new profile's config. One shared object: copy it, don't change it. */
 export const defaults: ProfileConfig = {
-  compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
+  compactor: { provider: 'anthropic', model: 'claude-sonnet-5-6', thinking: 'medium' },
   subagent: { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high' },
   ...DEFAULT_SETTINGS,
   get computerUse() { return DEFAULT_SETTINGS.computerUse; },

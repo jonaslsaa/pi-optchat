@@ -251,10 +251,10 @@ test('the settings page saves a valid number and explains an invalid one', () =>
   try {
     const config: ProfileConfig = { ...defaults, compactor: { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'low' } };
     saveConfig(dir, config);
-    const page = settingsPage(plain, { profile: 'demo', config, models: [{ name: 'anthropic/claude-sonnet-5-5', thinking: ['low', 'medium'] }], dir }, () => {});
+    const page = settingsPage(plain, { profile: 'demo', config, models: [{ name: 'anthropic/claude-sonnet-5-6', thinking: ['low', 'medium'] }], dir }, () => {});
     const type = (...keys: string[]) => { for (const key of keys) page.handleInput(key); };
     assert.match(page.render(100).join('\n'), /Subagent levels\s+3  default\n/);
-    assert.match(page.render(100).join('\n'), /claude-haiku-4-5 · low  default claude-sonnet-5-5 · medium/, 'a changed model shows its default too');
+    assert.match(page.render(100).join('\n'), /claude-haiku-4-5 · low  default claude-sonnet-5-6 · medium/, 'a changed model shows its default too');
     type('\x1b[B', '\x1b[B', '\r'); // down to Subagent levels, open it
     type('0', '\r');
     assert.match(page.render(100).join('\n'), /must be a whole number of 1 or more/);
