@@ -627,8 +627,11 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
-  pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
-  pi.on('cache_warming_decision', () => ({ action: 'stop' }));
+  // Owners and connected RPC windows send a memory view. In plain Pi even a pasted <chat> is ordinary input.
+  pi.on('before_provider_request', (event, ctx) => {
+    if ((active || rpcWindow) && ctx.model?.api === 'anthropic-messages') return cachePayload(event.payload);
+  });
+  pi.on('cache_warming_decision', () => active || rpcWindow ? { action: 'stop' } : undefined);
   pi.on('session_before_compact', (_event, ctx) => {
     if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.
     ctx.ui.notify('OptChat manages history between turns. Pi compaction is disabled; an exceptionally long single run may require stopping and continuing in a new turn.', 'info');

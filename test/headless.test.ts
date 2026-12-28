@@ -27,13 +27,16 @@ for (const name of ['work', 'personal']) {
 }
 rememberProfile('personal');
 
-/** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory; tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string } = {}) {
+/** A headless Pi (print, JSON or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
+async function headless(mode: 'print' | 'json' | 'rpc', options: {
+  flag?: string; bound?: string; connect?: string; agent?: string; hold?: Promise<void>; earlier?: ExtensionFactory; later?: ExtensionFactory;
+  tools?: string[]; answer?: string; headers?: Record<string, string>; error?: string; api?: 'anthropic-messages' | 'openai-completions';
+} = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
-    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
+    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: options.api ?? 'openai-completions',
     models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
     streamSimple(model, context, call) {
       sent.push(JSON.stringify(context.messages));
@@ -73,7 +76,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   };
   const bindings = () => manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []);
   const close = async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); };
-  return { ask, bindings, close, errors, notes, sent, entries: () => manager.getEntries() };
+  return { ask, bindings, close, errors, notes, sent, session, entries: () => manager.getEntries() };
 }
 
 test('a headless run without a binding or --optchat-profile is plain Pi: it answers, and no profile is picked or created', async () => {
@@ -97,6 +100,71 @@ test('--optchat-profile still opens that profile headlessly', async () => {
     assert.deepEqual(pi.errors, []);
     assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
     assert.match(pi.sent[0], /You are OptChat/);
+  } finally { await pi.close(); }
+});
+
+for (const [mode, role] of [
+  ['print', 'plain'], ['json', 'plain'], ['rpc', 'plain'],
+  ['print', 'owner'], ['json', 'owner'], ['rpc', 'owner'], ['rpc', 'window'],
+] as const)
+  for (const api of ['anthropic-messages', 'openai-completions'] as const)
+    test(`${mode} ${api} caching follows the session's role (${role})`, async t => {
+      if (role === 'window') {
+        const owner = await headless('rpc', { flag: 'work' });
+        t.after(owner.close);
+        assert.deepEqual(owner.errors, []);
+      }
+      const pi = await headless(mode, { api, flag: role === 'plain' ? undefined : 'work', connect: role === 'window' ? 'join' : undefined });
+      try {
+        assert.deepEqual(pi.errors, []);
+        const runner = pi.session.extensionRunner;
+        const warming = (action: 'warm' | 'stop') => runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action,
+          warmCost: 0.01, missCost: 0.1, continuationProbability: 0.5 });
+        // A user can paste a view into plain Pi. Keep Pi's original blocks and one-hour TTLs in that case.
+        const prefix = '<chat>\n0+1|user: Earlier request\n1+1|talk: Earlier answer\n2+1|user: Continue\n';
+        const native = { type: 'ephemeral', ttl: '1h' };
+        const payload = {
+          system: [{ type: 'text', text: 'Instructions', cache_control: native }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: prefix + '</chat>', cache_control: native }] }],
+        };
+        const output = await runner.emitBeforeProviderRequest(structuredClone(payload));
+        if (role !== 'plain' && api === 'anthropic-messages') {
+          assert.deepEqual(output, {
+            system: [{ type: 'text', text: 'Instructions' }],
+            messages: [{ role: 'user', content: [
+              { type: 'text', text: prefix, cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: '</chat>', cache_control: { type: 'ephemeral' } },
+            ] }],
+          }, 'OptChat marks the last whole view block and the end of the request');
+        } else assert.deepEqual(output, payload, 'native cache marks, TTLs and blocks stay intact');
+        assert.equal(await warming('warm'), role === 'plain' ? 'warm' : 'stop', 'only OptChat sessions stop warming');
+        assert.equal(await warming('stop'), 'stop', 'a native stop decision stands');
+        assert.deepEqual(pi.errors, []);
+      } finally { await pi.close(); }
+    });
+
+test('plain RPC preserves an earlier extension’s cache policy until a profile opens in place', async () => {
+  const text = '<chat>\n0+1|user: Earlier request\n</chat>';
+  const payload = { messages: [{ role: 'user', content: [
+    { type: 'text', text, cache_control: { type: 'ephemeral', ttl: '1h' } },
+  ] }] };
+  const pi = await headless('rpc', { api: 'anthropic-messages', earlier: ext => {
+    ext.on('cache_warming_decision', () => ({ action: 'warm' }));
+    ext.on('before_provider_request', () => structuredClone(payload));
+  } });
+  try {
+    const runner = pi.session.extensionRunner;
+    const warming = () => runner.emitCacheWarmingDecision({ type: 'cache_warming_decision', action: 'stop',
+      warmCost: 0.1, missCost: 0.01, continuationProbability: 0.5 });
+    assert.equal(await warming(), 'warm', 'OptChat leaves the earlier override intact');
+    assert.deepEqual(await runner.emitBeforeProviderRequest({}), payload);
+    await pi.ask('/optchat profile work');
+    assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
+    assert.equal(await warming(), 'stop', 'OptChat now manages the cache');
+    assert.deepEqual(await runner.emitBeforeProviderRequest({}), {
+      messages: [{ role: 'user', content: [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] }],
+    });
+    assert.deepEqual(pi.errors, []);
   } finally { await pi.close(); }
 });
 
