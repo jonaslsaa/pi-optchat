@@ -1,6 +1,6 @@
 # OptChat on Pi Durable
 
-`pi-optchat/durable` runs OptChat's memory in a [Pi Durable](https://www.npmjs.com/package/@earendil-works/pi-durable) agent, such as one in a Cloudflare Durable Object behind the Agents SDK's `PiHarness`. It is `SqliteStore`, a `Store` over SQLite (in a Durable Object, the object's), a Pi Durable extension that builds each request from OptChat's view, and `optchatImport` for importing old history. The Worker, its prompts and tools stay in the app. It needs `@earendil-works/pi-durable` 1.5.x or 1.6.x (an optional peer dependency; tested on 1.5.2 and 1.6.0) and imports nothing from Pi's terminal app or Node; `test/core-boundary.test.ts` keeps it that way.
+`pi-optchat/durable` runs OptChat's memory in a [Pi Durable](https://www.npmjs.com/package/@earendil-works/pi-durable) agent, such as one in a Cloudflare Durable Object behind the Agents SDK's `PiHarness`. It is `SqliteStore`, a `Store` over SQLite (in a Durable Object, the object's), a Pi Durable extension that builds each request from OptChat's view, and `optchatImport` for importing old history. The Worker, its prompts and tools stay in the app. It needs `@earendil-works/pi-durable` 1.5.x through 1.12.x (an optional peer dependency) and imports nothing from Pi's terminal app or Node; `test/core-boundary.test.ts` keeps it that way.
 
 ## Wiring it up
 
@@ -17,6 +17,8 @@ memoryExtension.attach(harness, context);
 With the Agents SDK's `PiHarness` this goes in its `harness` factory, which supplies `storage`, `context` and `onWake` and resumes the Harness when an alarm wakes the object. A host without it passes an `onWake` that arms an alarm, and calls `harness.resume()` on open and on each alarm, or a task owed from before an eviction never runs.
 
 `examples/durable-object` is a Worker built this way, importing `pi-optchat/core` and `pi-optchat/durable` as an app would (linked with `file:../..`, so run `npm run build` in the repo first: the package's `./core` and `./durable` are the built `dist/`), with the counters and endpoints its `proof.mjs` uses: it runs the Worker under `wrangler dev` with real model calls and checks a multi-turn chat, restarts and the cache.
+
+With `PiHarness`, choose matching versions of `@earendil-works/pi-ai` and `@earendil-works/pi-durable` that also satisfy the peer dependencies of your `agents` release. The example pins both to 1.5.2 because [`agents@0.33.0`](https://github.com/cloudflare/agents/blob/agents%400.33.0/packages/agents/package.json) expects 1.5.x. A Worker using Pi Durable's `Harness` directly can use 1.12.0.
 
 ## Child conversations
 
