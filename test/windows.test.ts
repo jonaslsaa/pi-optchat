@@ -198,6 +198,23 @@ for (const channel of ['guidance', 'skill guidance', 'parent report'] as const) 
   } finally { gate?.release(); await callback?.catch(() => {}); await f.close(); }
 });
 
+test('live zoom counts each visible extension notice once when it is the latest message', async () => {
+  const f = await fixture();
+  try {
+    const [id] = await f.children.spawn([{ task: 'Review the release.' }], f.dir, undefined, undefined, true);
+    const { session, info } = f.children.live(id)!;
+    await until(() => info.state === 'waiting' && !session.isStreaming);
+    const notice = { customType: 'review-result', content: 'Review complete.', display: true };
+    for (let count = 1; count <= 2; count++) {
+      await session.sendCustomMessage(notice);
+      const { page } = (await f.children.page(id, {}))!;
+      assert.equal(page.split('user|[review-result] Review complete.').length - 1, count);
+    }
+    await session.sendCustomMessage({ customType: 'private-context', content: 'HIDDEN_CONTEXT', display: false });
+    assert.deepEqual(f.children.transcript(id)!.filter(m => m.role === 'custom').map(m => m.customType), ['review-result', 'review-result']);
+  } finally { await f.close(); }
+});
+
 test('an external callback updates the connected lifecycle without manager guidance', async () => {
   const f = await fixture();
   try {
