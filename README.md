@@ -32,18 +32,42 @@ To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data 
 ## Quick start
 
 1. Restart Pi.
-2. Choose **+ Create profile** and name it, for example `work`.
-3. Chat normally.
+2. In the startup picker, choose **+ Create profile** and name it, for example `work`. Inside a Git worktree you can also choose **+ Create project profile**.
+3. Chat normally. The footer shows the active profile.
 
-The footer shows the active profile. Memory follows the profile across directories and Pi sessions. Resumed sessions restore their profile, and `/new` keeps the window's once its session has a message. Other new sessions open `OPTCHAT_PROFILE` if set (`OPTCHAT_PROFILE=work pi`, interactive Pi only), or your only profile, else show the picker with the last-used profile first. `/optchat profile` always shows the picker.
+Run `/optchat profile` to open the picker at any time. Switching starts a fresh session, even if you launched Pi with `--optchat-profile`. Resumed sessions restore their original choice. Once the current session has a message, `/new` keeps the window's choice.
+
+A fresh interactive launch uses `--optchat-profile work` if supplied, then the current worktree's project profile, then `OPTCHAT_PROFILE`, then your saved default. If none applies, Pi opens the picker, even if you have only one global profile.
+
+- Highlight a global profile and press uppercase **D** to mark it **(default)** without switching conversations. This preference lives under `OPTCHAT_HOME` (normally `~/.optchat`) separately from the last-used profile.
+- Select **none** for plain Pi with native tools, prompts, caching and compaction. **Esc** selects **none** when no profile is loaded and otherwise keeps the current profile. A global profile named `none` appears as **none (global)**.
+- Press **D** on **none** to clear the saved default. **none (default)** means startup will ask you to choose when no other preference applies.
+- Profiles held by another Pi show **(in-use)**. If a project or saved default is busy at startup, select it in the picker for connection options, choose another profile, or press **Esc** for plain Pi.
+
+Use `pi --no-optchat` to skip profile discovery, the picker and connections for the entire process, including `/new`. It takes precedence over saved bindings and all other OptChat flags and leaves saved choices unchanged.
 
 ### Headless and RPC
 
-- `pi -p`, `--mode rpc` and other extensions' runners need `--optchat-profile work`; `OPTCHAT_PROFILE` and a lone profile apply to interactive Pi only. Without it (and without a saved profile in a resumed session) the run is plain Pi with no OptChat memory.
-- In hosts that create sessions themselves (Pi Web), send `/optchat profile work` as the first message of a new session.
-- If the profile is open in another Pi, `pi -p` joins it as a connected window by default, and so does an RPC session (one T3 Code thread or OptChat app window per process), with its agent running in its own process; `--optchat-connect auto|join|off` controls this.
+- Print, JSON and RPC sessions use a saved binding, an explicit `--optchat-profile work`, or an existing project profile. Otherwise they run plain Pi. The saved default and `OPTCHAT_PROFILE` apply only to interactive Pi.
+- In an unbound RPC or SDK session, send `/optchat profile work` as the first message to select a global profile.
+- By default, `pi -p` and RPC join a busy profile. The owner runs a joined print task as a subagent. A connected RPC agent runs in its own process. Both read shared memory and send the owner a handoff. Use `--optchat-connect auto|join|off` to control joining. JSON mode never joins.
+- To run a child independently, use `pi --no-optchat -p "your task"`. To give children separate memories, start each in a different worktree with its own project profile.
 
-Details, errors and join rules: [docs/connected-windows.md](docs/connected-windows.md#headless-and-rpc-runs).
+See [headless and RPC runs](docs/connected-windows.md#headless-and-rpc-runs) for connection rules and errors.
+
+### Project profiles
+
+Inside a Git worktree trusted by Pi, `/optchat profile` offers **+ Create project profile**. It creates memory in `.pi/optchat/` at the worktree root and switches to it in a fresh session. The footer uses the worktree directory's name. The picker adds **(this project)** to distinguish it from a same-named global profile.
+
+A fresh launch anywhere in a trusted worktree automatically opens its existing project profile. Ordinary subdirectories share the same memory. Nested repositories and linked worktrees each have their own. Discovery never creates a profile. Project profiles cannot be saved as global defaults, and project defaults from earlier builds are ignored.
+
+When Pi disables project-local files (for example with `--no-approve`), OptChat skips project discovery and creation. Resuming a session already bound to a project reports an error in that mode.
+
+You can switch to a global profile or **none** for a session. The next fresh launch in the project loads its project profile again. A resumed project session keeps its original directory even when launched elsewhere. If its profile is busy and the session already has messages, use `/optchat profile` to start another session.
+
+New project profiles have a `project-id` file. Keep it with the rest of the profile when backing up and restoring. Close all Pi windows using a profile before moving or deleting it. Recreating a profile in the same directory gives it a new ID, so older sessions refuse to open it. Earlier profiles without IDs still work with their original sessions. If creation was interrupted, restore the missing files or move the incomplete directory aside before trying again.
+
+Creation adds `/.pi/optchat/` to Git's local exclude file when needed. Resolve any tracked profile data or conflicting `.gitignore` rules before opening the profile. `.pi`, `.pi/optchat`, and the checkpoint `.git` must be real directories. Keep `config.json`, `AGENTS.md` and any `project-id` as regular files. Back up the profile before removing its worktree.
 
 ## How it works
 
@@ -209,7 +233,7 @@ Details (reload behaviour, handoff limits, attach rules, headless joins): [docs/
 
 ## Storage
 
-Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPTCHAT_HOME`):
+Global profiles live in `~/.optchat/profiles/<name>/` by default. `OPTCHAT_HOME` changes the global root. Project profiles stay in `.pi/optchat/` at the worktree root. Both use the same layout.
 
 | Path | Contents |
 | --- | --- |
@@ -219,6 +243,7 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 | `imports/pending.json` | Resumable import state |
 | `AGENTS.md` | Profile instructions |
 | `config.json` | Main, compactor and subagent models, and settings |
+| `project-id` | Identity saved with Pi sessions for new project profiles |
 | `pending-inputs.json`, `pending-reports.json` | Recovery journals |
 | `runs/` | Subagent sessions and run metadata |
 | `usage.jsonl` | Usage ledger |

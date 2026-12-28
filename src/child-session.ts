@@ -11,7 +11,7 @@ import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { result, searchTool } from './core/tools.ts';
 import { childView } from './child-view.ts';
 import { shrinkToolImages } from './images.ts';
-import { noteLimits } from './limits.ts';
+import { noteLimits, type LimitsTarget } from './limits.ts';
 import type { ChildMemory } from './memory-replica.ts';
 import { THINKING, type ModelChoice } from './profiles.ts';
 import { CONNECTED, delegation, machinesHint, NO_DELEGATION, NOT_CONNECTED, STEERABLE, SUBAGENT } from './prompts.ts';
@@ -109,7 +109,7 @@ export interface ChildSession {
 }
 export interface ChildContext extends ChildSession {
   memory: ChildMemory; registry: ModelRegistry; settings: () => Settings; tools: ToolDefinition[]; builtins: Iterable<string>;
-  instructions: () => string; warn: (message: string) => void; limits?: string; now?: () => number;
+  instructions: () => string; warn: (message: string) => void; limits?: LimitsTarget; now?: () => number;
   createSession?: typeof createAgentSession; cleanup: (session: AgentSession) => Promise<void>;
 }
 

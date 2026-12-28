@@ -21,7 +21,7 @@ import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { connectWindow, updateConfig, wire, type WindowEvent } from '../src/window-client.ts';
 import { removeDir } from './support.ts';
 import { applyMemoryDelta, memoryDelta, memoryManifest, generateWindowTitle, readRun, readRuns, readUsage } from '../src/files.ts';
-import { HANDOFF_REQUEST } from '../src/prompts.ts';
+import { HANDOFF, HANDOFF_REQUEST } from '../src/prompts.ts';
 
 // Short paths: the profile's sockets have a ~103-byte limit on macOS.
 const root = mkdtempSync(process.platform === 'win32' ? join(tmpdir(), 'oc-rpcw-') : '/tmp/oc-rpcw-');
@@ -167,7 +167,7 @@ test('an RPC session on a busy profile joins as a connected window: its own agen
     // Closed without /complete: the compactor gets this conversation's transcript only, not the completed one before it.
     await window.close();
     await until(() => owner.sent.some(s => s.last.includes(`[${next.id}] Connected conversation interrupted`)));
-    const summarized = owner.sent.find(s => s.system.includes('handoff') && s.last.includes('Next topic?'))?.last ?? '';
+    const summarized = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes('Next topic?'))?.last ?? '';
     assert.ok(summarized && !summarized.includes('What colour?'), 'only its own conversation is summarized');
     // Ended before the main agent took a turn: its handoff starts that turn, and the start Pi held for it still comes first.
     await until(() => !owner.session.isStreaming && logged(name).some(text => text.startsWith(`[${next.id}] Connected conversation interrupted`)));
@@ -1048,7 +1048,7 @@ test('the main agent can message a connected remote window with tell, keeps it i
       await window.close();
       await until(() => settled);
     } finally { off(); }
-    const handoffInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes('Investigating the release.'))?.last ?? '';
+    const handoffInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes('Investigating the release.'))?.last ?? '';
     assert.match(handoffInput, /MAIN AGENT: \[Main agent guidance\]\nSkip the staging check\./);
     assert.doesNotMatch(handoffInput, new RegExp(`USER: \\[${child.id}\\]`), 'child subagent reports are not attributed as USER');
     const zoomed = await owner.ask(`CALL zoom ${JSON.stringify({ id })}`);
@@ -1206,7 +1206,7 @@ test('when a remote window\'s /complete handoff turn fails, unread guidance stay
     // The owner falls back to the compactor: the guidance must appear ONLY as undelivered, never as ordinary MAIN AGENT input.
     const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     await until(() => owner.sent.some(handoffOf));
-    const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes('First turn.'))?.last ?? '';
+    const compactorInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes('First turn.'))?.last ?? '';
     assert.match(compactorInput, /Messages queued but NOT delivered to this agent:\n\[Main agent guidance\]\nDo not deploy yet\./);
     assert.doesNotMatch(compactorInput, /MAIN AGENT: \[Main agent guidance\]\nDo not deploy yet\./);
     const delivered = owner.sent.find(handoffOf)!.last;
@@ -1240,7 +1240,7 @@ test('delivered guidance stays in zoom and compactor fallback when an identical 
       await until(() => settled);
     } finally { off(); client.close(); }
 
-    const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes(`AGENT ${id}`))?.last ?? '';
+    const compactorInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes(`AGENT ${id}`))?.last ?? '';
     assert.equal(compactorInput.match(/MAIN AGENT: \[Main agent guidance\]\nDo not deploy yet\./g)?.length, 1, 'earlier delivered guidance stays in compactor evidence');
     assert.match(compactorInput, /Messages queued but NOT delivered to this agent:\n\[Main agent guidance\]\nDo not deploy yet\./, 'late undelivered copy is still reported as undelivered');
     const zoomed = await owner.ask(`CALL zoom ${JSON.stringify({ id })}`);
@@ -1284,7 +1284,7 @@ test('when two steered tells drain across an intermediate stop reply during a fa
       await until(() => settled);
     } finally { off(); }
     assert.equal(handoffCalls, 2, 'Pi ran a second model call after draining the second steer past the first stop reply');
-    const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes(`AGENT ${id}`))?.last ?? '';
+    const compactorInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes(`AGENT ${id}`))?.last ?? '';
     assert.match(compactorInput, /Messages queued but NOT delivered to this agent:[\s\S]*First queued note\.[\s\S]*Second queued note\./);
     assert.doesNotMatch(compactorInput, /MAIN AGENT: \[Main agent guidance\]\nFirst queued note\./);
     assert.doesNotMatch(compactorInput, /MAIN AGENT: \[Main agent guidance\]\nSecond queued note\./);
@@ -1318,7 +1318,7 @@ test('reopening a session after an interrupted /complete keeps subsequent delive
       await until(() => settled);
     } finally { off(); }
 
-    const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes(`AGENT ${id}`))?.last ?? '';
+    const compactorInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes(`AGENT ${id}`))?.last ?? '';
     assert.match(compactorInput, /MAIN AGENT: \[Main agent guidance\]\nA real instruction after reopening\./, 'delivered guidance after reopening stays in compactor evidence');
     const zoomed = await owner.ask(`CALL zoom ${JSON.stringify({ id })}`);
     assert.match(zoomed ?? '', /user\|\[Main agent guidance\]\nA real instruction after reopening\./, 'delivered guidance after reopening stays in zoom');
@@ -1386,7 +1386,7 @@ test('branching back before /complete and adding a new finding keeps it in both 
       await until(() => settled);
     } finally { off(); }
 
-    const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes(`AGENT ${secondId}`))?.last ?? '';
+    const compactorInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes(`AGENT ${secondId}`))?.last ?? '';
     assert.match(compactorInput, /New branch finding: root cause is missing index\./, 'branched finding survives in compactor input');
     const zoomed = await owner.ask(`CALL zoom ${JSON.stringify({ id: secondId })}`);
     assert.match(zoomed ?? '', /New branch finding: root cause is missing index\./, 'branched finding survives in zoom');
@@ -1420,7 +1420,7 @@ test('a verification tool call run during a failing /complete handoff is preserv
       await until(() => settled);
     } finally { off(); }
 
-    const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes(`AGENT ${id}`))?.last ?? '';
+    const compactorInput = owner.sent.find(s => s.system.includes(HANDOFF) && s.last.includes(`AGENT ${id}`))?.last ?? '';
     assert.match(compactorInput, /TOOL CALL: models/, 'verification tool call is kept for the compactor');
     assert.match(compactorInput, /TOOL RESULT \(models, error=false\):/, 'verification tool result is kept for the compactor');
     const zoomed = await owner.ask(`CALL zoom ${JSON.stringify({ id })}`);
@@ -1441,7 +1441,7 @@ test('a remote window whose written /complete handoff is itself JSON is delivere
     await until(() => owner.sent.some(handoffOf));
     const delivered = owner.sent.find(handoffOf)!.last;
     assert.ok(delivered.includes(jsonSummary), 'the JSON handoff text arrives verbatim');
-    assert.ok(!owner.sent.some(s => s.system.includes('handoff') && s.last.includes(`AGENT ${id}`)), 'compactor fallback is not invoked');
+    assert.ok(!owner.sent.some(s => s.system.includes(HANDOFF) && s.last.includes(`AGENT ${id}`)), 'compactor fallback is not invoked');
   } finally { await window.close(); await owner.close(); }
 });
 

@@ -37,13 +37,13 @@ export class PendingReports {
   private items: Item[];
   /** Only this Pi's queue: Esc or a dequeue can clear a steer unseen. */
   private readonly steering = new Set<Report>();
-  constructor(directory: string) {
+  constructor(directory: string, private readonly checkWrite?: () => void) {
     this.file = journal(directory);
     // A crash ended the wait for unfinished siblings: drop the batch markers and deliver what we have.
     this.items = readJournal(this.file).map(s => typeof s === 'string' ? { text: s } : { text: s.text, id: s.id, count: s.count, quiet: s.quiet });
   }
   private save(next: Item[]) {
-    atomicWrite(this.file, JSON.stringify(next));
+    atomicWrite(this.file, JSON.stringify(next), this.checkWrite);
     this.items = next;
     for (const report of this.steering) if (!next.includes(report)) this.steering.delete(report);
   }

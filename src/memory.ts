@@ -6,8 +6,8 @@ import { FileReader, FileStore, storeFor } from './store.ts';
 export class Memory extends CoreMemory {
   readonly directory: string;
   /** Opens the memory in `directory` through the store `storeFor` picks, after its load. */
-  static async open(directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs }: MemoryOptions = {}) {
-    const store = storeFor(directory, warn);
+  static async open(directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs, checkWrite }: MemoryOptions & { checkWrite?: () => void } = {}) {
+    const store = storeFor(directory, warn, checkWrite);
     return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
   }
   /** A directory alone opens a FileStore there. */
