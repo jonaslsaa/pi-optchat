@@ -35,9 +35,10 @@ export interface RunInfo {
   /** A connected window whose agent runs in its own Pi process (an RPC host's second session on a busy profile): `pid` is that
    * process, `session` its live Pi session file, copied when the window ends. The record is all this process has of it. `after`: a window
    * that went on after /complete shares that session with the conversations before it, so only its messages from then on are its.
+   * `afterEntry` identifies the completion marker on this branch when timestamps alone cannot separate the conversations.
    * `persistent`: disconnects suspend the window instead of ending it until `/complete` or an explicit `endWindow`.
    * `completing`: `/complete` has already started, so a disconnect or restart ends it instead of suspending. */
-  window?: { pid: number; session?: string; after?: number; persistent?: boolean; completing?: boolean };
+  window?: { pid: number; session?: string; after?: number; afterEntry?: string; persistent?: boolean; completing?: boolean };
   /** Reports held while a persistent RPC window is suspended, flushed when it reconnects or folded into `handoff.unread` if ended. */
   queuedReports?: QueuedWindowReport[];
   /** `unread`: reports its subagents sent while it was paused, which it never read; its handoff includes them. */
@@ -74,6 +75,7 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.pausedOnClose === undefined || typeof value.pausedOnClose === 'boolean')
     && (value.window === undefined || record(value.window) && typeof value.window.pid === 'number' && (value.window.session === undefined || typeof value.window.session === 'string')
       && (value.window.after === undefined || typeof value.window.after === 'number')
+      && (value.window.afterEntry === undefined || typeof value.window.afterEntry === 'string')
       && (value.window.persistent === undefined || typeof value.window.persistent === 'boolean')
       && (value.window.completing === undefined || typeof value.window.completing === 'boolean'))
     && (value.queuedReports === undefined || Array.isArray(value.queuedReports) && value.queuedReports.every(r => record(r) && typeof r.text === 'string'

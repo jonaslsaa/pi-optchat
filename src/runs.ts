@@ -49,6 +49,7 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
     && Number.isSafeInteger(value.pid) && (value.title === undefined || typeof value.title === 'string')
     && (value.session === undefined || typeof value.session === 'string' && value.session.endsWith('.jsonl'))
     && (value.after === undefined || typeof value.after === 'number')
+    && (value.afterEntry === undefined || typeof value.afterEntry === 'string')
     && (value.receives === undefined || typeof value.receives === 'boolean')
     && (value.persistent === undefined || typeof value.persistent === 'boolean')
     && (value.completing === undefined || typeof value.completing === 'boolean');
@@ -57,8 +58,7 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
 export function runMessages(run: RunInfo): AgentMessage[] {
   const file = run.sessionFile ?? (placement(run) === 'window' ? run.window?.session : undefined);
   if (!file || !existsSync(file)) return [];
-  const messages = sessionMessages(file), after = run.window?.after;
-  return after === undefined ? messages : messages.filter(message => message.timestamp >= after);
+  return sessionMessages(file, run);
 }
 /** What a window that ended with `/complete` sends the owner (or queues for the next one): its handoff text plus any unread guidance/reports. */
 export interface RemoteHandoff { text?: string; undelivered?: string[]; unread?: string[] }
@@ -88,19 +88,40 @@ export function queuedWindows(profileDirectory: string): QueuedWindow[] {
 /** A connected run that has ended but whose handoff summary has not reached the main agent yet. */
 export const isHandingOff = (run: RunInfo) => !isActiveRun(run) && !!run.handoff && !run.handoff.delivered;
 export const CUT_OFF = 'Pi closed before this agent finished. Its partial transcript is retained.';
-const windowOf = (details: unknown) => typeof details === 'object' && details !== null && 'window' in details && typeof details.window === 'string' ? details.window : undefined;
+// An untagged legacy handoff (null) must match untagged reports. No active handoff (undefined) matches none.
+const windowOf = (details: unknown) => typeof details === 'object' && details !== null && 'window' in details && typeof details.window === 'string' ? details.window : null;
 
 /** A queued handoff can arrive after its file was reused. A completion on another branch is not our end.
  * Older windows tagged only the handoff request, not the completion marker itself. */
-export function windowEntries(file: string, id: string, after?: number) {
+export function windowEntries(file: string, { id, window }: RunInfo) {
+  const { after, afterEntry } = window ?? {};
+  const entries = parseSessionEntries(readFileSync(file, 'utf8'));
+  // Only the marker's ancestors belong to the previous conversation. A sibling branch may
+  // have been saved earlier in the file and selected later without reopening the window.
+  const previous = new Set<string>();
+  let ancestor = afterEntry;
+  for (let i = entries.length - 1; ancestor && i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === 'session' || entry.id !== ancestor) continue;
+    previous.add(entry.id);
+    ancestor = entry.parentId ?? undefined;
+  }
   const own = [];
-  let handoff: string | undefined;
-  for (const entry of parseSessionEntries(readFileSync(file, 'utf8'))) {
-    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) handoff = windowOf(entry.details);
+  let handoff: string | null | undefined;
+  for (const entry of entries) {
+    // A reopened branch can inherit delivered guidance. Identify reports drained into an earlier
+    // handoff before filtering out the request by ancestry or time.
+    if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && handoff !== id && windowOf(entry.details) === handoff) continue;
+    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) {
+      handoff = windowOf(entry.details);
+      // Even if the clock stepped back, our handoff request marks the guidance drained after it as unread.
+      if (handoff === id) { own.push(entry); continue; }
+    }
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) {
       if ((windowOf(entry.data) ?? handoff) === id) break;
       handoff = undefined;
     }
+    if (entry.type !== 'session' && previous.has(entry.id)) continue;
     if (entry.type === 'session' || after === undefined || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after) own.push(entry);
   }
   return own;
@@ -114,19 +135,18 @@ export function windowEntries(file: string, id: string, after?: number) {
  * its window ID, so reopening a session after an interrupted `/complete` (no `COMPLETED_TYPE` marker) starts a fresh
  * window ID whose subsequent delivered guidance is always kept.
  */
-export function sessionMessages(file: string): AgentMessage[] {
+export function sessionMessages(file: string, run?: RunInfo): AgentMessage[] {
   // A live agent may still be writing. SessionManager.open can initialize or migrate the file.
-  const entries = parseSessionEntries(readFileSync(file, 'utf8'));
+  const entries = run?.window?.after !== undefined ? windowEntries(file, run) : parseSessionEntries(readFileSync(file, 'utf8'));
   let handoffWindow: string | null | undefined;
   return entries.flatMap(entry => {
-    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details) ?? null; return []; }
+    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details); return []; }
     if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) { handoffWindow = undefined; return []; }
     if (entry.type === 'message') return [entry.message];
     // Main-agent guidance in a remote window is saved as an `optchat-report` custom message (rpc-window.ts); keep only that
     // here so subagent reports aren't misattributed as user messages in handoffs or zoom.
     if (entry.type === 'custom_message' && entry.customType === REPORT_TYPE && textContent(entry.content).startsWith(MAIN_GUIDANCE)) {
-      const reportWindow = windowOf(entry.details);
-      if (handoffWindow !== undefined && (handoffWindow === null ? reportWindow === undefined : reportWindow === handoffWindow)) return [];
+      if (windowOf(entry.details) === handoffWindow) return [];
       return [{ role: 'user' as const, content: entry.content, timestamp: Date.parse(entry.timestamp) }];
     }
     return [];
