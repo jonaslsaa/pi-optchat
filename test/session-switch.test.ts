@@ -90,7 +90,10 @@ test('a blocked /new, /resume, /fork or /clone says why and what lets it through
     }) as ExtensionUIContext['custom'];
     const agents = async (pressed: string[]) => {
       keys = pressed;
-      await owner.session.prompt('/optchat agents');
+      // During agent_settled, prompt() can return before Pi runs the command. Start polling only once the view has handled the keys.
+      const dispatched = Promise.withResolvers<string>();
+      await owner.session.prompt('/optchat agents', { preflightResult: dispatched.resolve });
+      assert.equal(await dispatched.promise, 'handled');
     };
     const owner = await start(join(dir, 'owner'), { custom, select: async (_title, _options, opts) => {
       picking = true;
